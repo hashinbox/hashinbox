@@ -1,11 +1,12 @@
 # 106: The broadcast job, split: a job that decides, a payment usecase that works
 
-Status: proposed (doc only). Behaviour stays the same. Refactor of
+Status: proposed; the watch decision is built in place (`decide_watch` → `WatchAction`, where
+the first draft had `Watched::of`). Behaviour stays the same. Refactor of
 `apps/server/src/usecase/workers/broadcast.rs`; the states are 084's Resolution.
 
 ## Today
 
-One file, 1024 lines, one struct `Broadcast { container, db }`:
+One file with `Broadcast { container, db }`.
 
 | Piece | What it does | Touches |
 |---|---|---|
@@ -16,7 +17,7 @@ One file, 1024 lines, one struct `Broadcast { container, db }`:
 | `index` | the transaction index from the tip now | SDK, node |
 | `record` | one `dsql::begin`: the caller's write + `task::db::update`; then `task.save` | DB write, the job |
 | `send` / `resend` | read the kept row, broadcast it, read the node's answer (`Sent`) | DB read, node |
-| `watch` | read every version's index and the confirmed height, judge (`Watched`) | DB read, pure |
+| `watch` | read every version's index and the confirmed height, then choose a `WatchAction` | DB read, pure |
 | `bump` | loop sign → `replace` write → send → `restore` write on refusal (`Bumped`) | SDK, node, 2 DB writes |
 | `discard` / `renew` | drop expired versions; sign a new one and record it | SDK, DB write |
 | `end` | delete every version's rows and indexes, store the outcome, log `send.end.*` | DB write |
@@ -25,7 +26,7 @@ One file, 1024 lines, one struct `Broadcast { container, db }`:
 - Job state is `Progress` (`models/task_job.rs`): no state → new; `sent: false` → recorded;
   `sent: true` → sent; `outcome` set → ended.
 - Why it is hard to read:
-  - `payment` (150 lines) mixes deciding, calling, logging (about 40 lines of `match` per
+  - `payment` mixes deciding, calling, logging (about 40 lines of `match` per
     event) and Ack mapping.
   - Every step takes `&mut Context`, so the payment work cannot be read or tested
     without the queue.
@@ -47,6 +48,8 @@ owns the transaction (SDK, node, rows). The payment usecase never sees `tasks::C
   `cut`, `next_check`: unchanged.
 - `step(task) -> Ack`: reads `Progress`, picks the step, calls it, maps the result to an
   `Ack`, saves the new `Progress` on `task`. Nothing else.
+- `decide_watch(progress, tracking, versions, height) -> WatchAction`: the next step from one
+  snapshot of the versions, by the first rule that holds. Pure. Built.
 - `saved(task, written) -> Result<Progress, Ack>`: after every payment write, puts the
   committed `Progress` on `task` (`task.save`), so a run cut later never stores a stale state.
 - The bump is three calls in the job (`replace`, `send`, `restore`). Each write is saved
@@ -65,10 +68,9 @@ owns the transaction (SDK, node, rows). The payment usecase never sees `tasks::C
 | `write.rs` | `record`, `replace`, `restore`, `discard`, `renew`, `end` | one DB transaction each, the job state included | DB write |
 | `send.rs` | `send(network, txid) -> Sent`, `resend(network, txid) -> bool` | broadcast the kept bytes, read the node's answer | DB read, node |
 | `send.rs` | `refused(error)` (+ its test) | a refusal as the job's reason | - |
-| `watch.rs` | `watch(network, progress, tracking) -> Watched` | read the versions, then judge | DB read |
-| `watch.rs` | `Watched::of(indexes, height, progress, tracking)` | the judgement, pure | - |
+| `watch.rs` | `watch(network, progress)` | one snapshot: every version's index and the confirmed height | DB read |
 
-- The outcome enums stay as they are: `Sent`, `Watched`, `Bumped` (now built by the job
+- The outcome enums stay as they are: `Sent`, `Bumped` (now built by the job
   from three calls). Each gets a `log(&self, txid)` that emits its own event, so the job
   logs with one line per step.
 - `models/task_job.rs`, `Progress` transitions, build only:
@@ -98,18 +100,14 @@ step(task):
       Unsure(why)      => saved(progress.sent()); again(why)
       Refused(why)     => end(Refused, Fail(why))
       Forgotten        => end(Forgotten, Fail("forgotten"))
-  match payments.watch(network, progress, tracking):
-    Landed(cancel)                 => end(Cancelled, Fail("cancelled"))
-    Landed(_)                      => end(Final, Done)
-    Reverted                       => end(Reverted, Fail("reverted"))
-    Expired { left: true }         => payments.discard(..); again
-    Expired { settled: true }      => end(Expired, Fail("expired: not found only by …"))
-    Expired, no bump left          => end(Expired, Fail("expired"))
-    Expired { versions }           => payments.next + payments.renew; Again(now)
-    Gone                           => end(Forgotten, Fail("forgotten"))
-    Unknown                        => again(None)
-    Missing                        => payments.resend: kept → again; gone → end(Forgotten)
-    BumpDue                        => bump(task); again(why)
+  match decide_watch(progress, tracking, payments.watch(network, progress)):
+    Finish(outcome, None)          => end(outcome, Done)
+    Finish(outcome, why)           => end(outcome, Fail(why))
+    Discard(versions)              => payments.discard(..); again
+    Renew(versions)                => payments.next + payments.renew; Again(now)
+    Wait                           => again(None)
+    Resend                         => payments.resend: kept → again; gone → end(Forgotten)
+    Bump                           => bump(task); again(why)
     Err(e)                         => again(e)
 
 bump(task):
@@ -132,7 +130,7 @@ bump(task):
   node call, each through `dsql::with_conn`: the signer (`keyed`) and the kept row
   (`find_transaction`).
 - `watch.rs` reads one snapshot (`dsql::read`): every version's index and the confirmed
-  height. Then it judges with no connection held.
+  height. Then the job decides with no connection held.
 - The job holds no connection. Its only store write is `task.save` (through `tasks::Store`).
 - One transaction each, every one with `save_progress` inside:
   - `record`: funds check, pending row, legs, index.
@@ -160,8 +158,8 @@ bump(task):
 
 - The existing tests, unchanged except imports: `tests/send.rs`, `tests/check.rs`,
   `tests/events.rs`, `tests/pipe.rs`, `tests/cases/{bumped,lost,watched,split,duplicate}.rs`.
-- `refused`'s unit test moves with it. One new pure test for `Watched::of` (landed,
-  expired left/settled, bump due, missing), with no database.
+- `refused`'s unit test moves with it. One new pure test for `decide_watch` (landed,
+  expired: discard/settled/renew, bump due, missing), with no database.
 - `cargo fmt`, `cargo clippy`, `cargo test -p server`; `scripts/server-layers.py` (the
   payment usecase imports no worker).
 - A grep of event targets and reason strings, before and after: same set.

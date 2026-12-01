@@ -183,35 +183,21 @@ enum Sent {
     Forgotten,
 }
 
-/// Where a payment stands at a check, by the transaction index of each
-/// version sent.
-enum Watched {
-    /// This version (txid) is in a final block.
-    Landed(String),
-    /// A version is in a final block, reverted: only its fee paid.
-    Reverted,
-    /// `versions` can never land ([`TransactionIndex::expired`]); `left`:
-    /// another version is still pending (the current one, or an older one
-    /// while the current was dropped so: the job alone deletes an index).
-    /// `settled`: one of them is missing only by a node's answer
-    /// ([`Why::Settled`]), never renewed: it may have landed.
-    Expired {
-        versions: Vec<TransactionId>,
-        left: bool,
-        settled: bool,
-    },
-    /// The current version's index was given up (a jump), or is gone with
-    /// no version left that is watched.
-    Gone,
-    /// Not known yet: a version found above the final block, or not read
-    /// that far.
-    Unknown,
-    /// The current version is in none of the blocks read since it was sent,
-    /// through the final one.
-    Missing,
-    /// Due a bump ([`TransactionIndex::bump_due`]): missing, its index read
-    /// `bump_after` blocks past its broadcast.
-    BumpDue,
+/// What to do next for a sent payment.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchAction {
+    /// Not known yet: checked again later.
+    Wait,
+    /// Missing, no bump due: the same bytes sent again.
+    Resend,
+    /// Missing for `bump_after` blocks: a higher fee, or a cancel.
+    Bump,
+    /// These versions can never land, another is still pending: dropped.
+    Discard(Vec<TransactionId>),
+    /// These versions can never land, none is left: a new one signed.
+    Renew(Vec<TransactionId>),
+    /// Ended with this outcome; the reason it failed, none when paid.
+    Finish(Outcome, Option<&'static str>),
 }
 
 /// What a bump came to.
@@ -396,7 +382,7 @@ impl Broadcast {
         )
     }
 
-    /// Step 3: where the payment of `progress` stands, by the transaction
+    /// Step 3: what to do next for `progress`, by the transaction
     /// index of each version sent (085): any version may land. A version
     /// expired (Solana) by the height of the newest kept block at or below
     /// the confirmed position ([`TransactionIndex::expired`]); none kept
@@ -406,7 +392,7 @@ impl Broadcast {
         network: &Network,
         progress: &Progress,
         tracking: Tracking,
-    ) -> error::Result<Watched> {
+    ) -> error::Result<WatchAction> {
         let ids = progress.ids(network)?;
         let mut conn = self.db.conn().await?;
         let (indexes, height) = dsql::read(&mut conn, async |tx| {
@@ -427,61 +413,9 @@ impl Broadcast {
         })
         .await?;
         drop(conn);
-        let expired = |index: &TransactionIndex| {
-            height
-                .and_then(|height| u64::try_from(height).ok())
-                .is_some_and(|height| index.expired(height))
-        };
-        let versions: Vec<&TransactionIndex> = indexes.iter().flatten().collect();
-        for version in &versions {
-            let txid = version.transaction.id.clone();
-            match version.status() {
-                TransactionStatus::Final => return Ok(Watched::Landed(txid)),
-                TransactionStatus::Reverted => return Ok(Watched::Reverted),
-                _ => {}
-            }
-        }
-        let (expired, live): (Vec<&TransactionIndex>, Vec<&TransactionIndex>) =
-            versions.into_iter().partition(|index| expired(index));
-        let settled = expired
-            .iter()
-            .any(|index| index.progress.reason.as_deref() == Some(Why::Settled.as_str()));
-        let expired = expired
-            .iter()
-            .map(|index| TransactionId::new(network, &index.transaction.id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let current = indexes.last().and_then(Option::as_ref);
-        let current = current.filter(|current| live.contains(current));
-        let current = match current {
-            Some(current) if expired.is_empty() => current,
-            None if expired.is_empty() && live.is_empty() => return Ok(Watched::Gone),
-            _ => {
-                let left = !live.is_empty();
-                return Ok(Watched::Expired {
-                    versions: expired,
-                    left,
-                    settled,
-                });
-            }
-        };
-        Ok(match current.status() {
-            TransactionStatus::Final => Watched::Landed(progress.txid.clone()),
-            TransactionStatus::Reverted => Watched::Reverted,
-            TransactionStatus::GivenUp => Watched::Gone,
-            TransactionStatus::Unknown => Watched::Unknown,
-            // An earlier version found above the final block may land.
-            TransactionStatus::Missing if live.iter().any(|index| index.found.is_some()) => {
-                Watched::Unknown
-            }
-            // Bumps off (`max_bumps` 0): sent again as it is.
-            _ if tracking.max_bumps > 0
-                && progress.builder.is_some()
-                && current.bump_due(tracking.bump_after) =>
-            {
-                Watched::BumpDue
-            }
-            TransactionStatus::Missing => Watched::Missing,
-        })
+        let height = height.and_then(|height| u64::try_from(height).ok());
+        let versions: Vec<_> = ids.into_iter().zip(indexes).collect();
+        Ok(decide_watch(progress, tracking, &versions, height))
     }
 
     /// Sends pending `txid` again; the answer decides nothing. `false` once
@@ -590,9 +524,6 @@ impl Broadcast {
         progress: &Progress,
         versions: Vec<TransactionId>,
     ) -> error::Result<()> {
-        if versions.is_empty() {
-            return Ok(());
-        }
         let dropped = self.record(task, progress.clone(), async |tx| {
             delete(tx, &versions).await
         });
@@ -890,49 +821,29 @@ impl Broadcast {
         let watching = self.watch(&network, &progress, tracking);
         let watched = watching.instrument(tracing::info_span!("send.watch", txid = %progress.txid));
         let (outcome, ack) = match watched.await {
-            Ok(Watched::Landed(txid)) if progress.cancels.contains(&txid) => {
-                (Outcome::Cancelled, Ack::Fail("cancelled".into()))
-            }
-            Ok(Watched::Landed(_)) => (Outcome::Final, Ack::Done),
-            // Mined, as when landed; the money did not move.
-            Ok(Watched::Reverted) => (Outcome::Reverted, Ack::Fail("reverted".into())),
-            // Another version left: the expired ones dropped, it watched on.
-            Ok(Watched::Expired {
-                versions,
-                left: true,
-                ..
-            }) => {
+            Ok(WatchAction::Finish(outcome, reason)) => (
+                outcome,
+                reason.map_or(Ack::Done, |why| Ack::Fail(why.into())),
+            ),
+            Ok(WatchAction::Discard(versions)) => {
                 let dropped = self.discard(task, &progress, versions).await;
                 return again(dropped.err().map(|error| format!("{error:#}")));
             }
-            // A node's "not found" after an outage may be a node without the
-            // history: a new version could pay twice. Ended for a human.
-            Ok(Watched::Expired { settled: true, .. }) => (
-                Outcome::Expired,
-                Ack::Fail("expired: not found only by a node's answer, not renewed".into()),
-            ),
-            // None left, no bump: the end drops every version.
-            Ok(Watched::Expired { .. }) if progress.bumps >= tracking.max_bumps => {
-                (Outcome::Expired, Ack::Fail("expired".into()))
-            }
             // The new version is sent by the next run, at once.
-            Ok(Watched::Expired { versions, .. }) => {
-                match self.renew(task, &progress, versions).await {
-                    Ok(()) => return Ack::Again(tasks::now(), None),
-                    Err(Stop::Retry(why)) => return again(Some(why)),
-                    Err(Stop::Fail(why)) => (Outcome::Expired, Ack::Fail(why)),
-                }
-            }
-            Ok(Watched::Gone) => (Outcome::Forgotten, Ack::Fail("forgotten".into())),
-            Ok(Watched::Unknown) => return again(None),
-            Ok(Watched::Missing) => match self.resend(&network, &progress.txid).await {
+            Ok(WatchAction::Renew(versions)) => match self.renew(task, &progress, versions).await {
+                Ok(()) => return Ack::Again(tasks::now(), None),
+                Err(Stop::Retry(why)) => return again(Some(why)),
+                Err(Stop::Fail(why)) => (Outcome::Expired, Ack::Fail(why)),
+            },
+            Ok(WatchAction::Wait) => return again(None),
+            Ok(WatchAction::Resend) => match self.resend(&network, &progress.txid).await {
                 Ok(true) => return again(None),
                 Ok(false) => (Outcome::Forgotten, Ack::Fail("forgotten".into())),
                 Err(error) => return again(Some(format!("{error:#}"))),
             },
             // 4. Bump: a replacement at a higher fee in its place, or a
             //    cancel; none (stuck): the same bytes again.
-            Ok(Watched::BumpDue) => {
+            Ok(WatchAction::Bump) => {
                 let bumped = self.bump(task, &network, &progress, tracking).await;
                 let outcome = match &bumped {
                     Ok(Bumped::Sent(_)) => "sent",
@@ -961,6 +872,80 @@ impl Broadcast {
             Err(error) => return again(Some(format!("{error:#}"))),
         };
         self.end(task, progress, outcome, ack).await
+    }
+}
+
+/// What to do next for `progress`, from one snapshot of its versions in the
+/// order sent, each with its index if kept, by the first rule that holds: a
+/// version landed, then expiry, then the current version (the last one).
+fn decide_watch(
+    progress: &Progress,
+    tracking: Tracking,
+    versions: &[(TransactionId, Option<TransactionIndex>)],
+    height: Option<u64>,
+) -> WatchAction {
+    let indexed = || {
+        versions
+            .iter()
+            .filter_map(|(id, index)| Some((id, index.as_ref()?)))
+    };
+    for (_, index) in indexed() {
+        match index.status() {
+            TransactionStatus::Final if progress.cancels.contains(&index.transaction.id) => {
+                return WatchAction::Finish(Outcome::Cancelled, Some("cancelled"));
+            }
+            TransactionStatus::Final => return WatchAction::Finish(Outcome::Final, None),
+            // Mined, as when landed; the money did not move.
+            TransactionStatus::Reverted => {
+                return WatchAction::Finish(Outcome::Reverted, Some("reverted"));
+            }
+            _ => {}
+        }
+    }
+
+    let (expired, live): (Vec<_>, Vec<_>) =
+        indexed().partition(|(_, index)| height.is_some_and(|height| index.expired(height)));
+    if !expired.is_empty() {
+        let ids = expired.iter().map(|&(id, _)| id.clone()).collect();
+        if !live.is_empty() {
+            return WatchAction::Discard(ids);
+        }
+        // A node's "not found" may come from a node without the history.
+        // Renewing could pay twice.
+        if expired
+            .iter()
+            .any(|(_, index)| index.progress.reason.as_deref() == Some(Why::Settled.as_str()))
+        {
+            return WatchAction::Finish(
+                Outcome::Expired,
+                Some("expired: not found only by a node's answer, not renewed"),
+            );
+        }
+        if progress.bumps >= tracking.max_bumps {
+            return WatchAction::Finish(Outcome::Expired, Some("expired"));
+        }
+        return WatchAction::Renew(ids);
+    }
+
+    let current = versions.last().and_then(|(_, index)| index.as_ref());
+    let status = current.map(TransactionIndex::status);
+    if live.is_empty() || status == Some(TransactionStatus::GivenUp) {
+        return WatchAction::Finish(Outcome::Forgotten, Some("forgotten"));
+    }
+    // Not read that far, or an earlier version found above the final block
+    // may land.
+    let found = live.iter().any(|(_, index)| index.found.is_some());
+    if status != Some(TransactionStatus::Missing) || found {
+        return WatchAction::Wait;
+    }
+    // A bump at the limit can still try to cancel.
+    let due = tracking.max_bumps > 0
+        && progress.builder.is_some()
+        && current.is_some_and(|index| index.bump_due(tracking.bump_after));
+    if due {
+        WatchAction::Bump
+    } else {
+        WatchAction::Resend
     }
 }
 
@@ -998,9 +983,130 @@ fn refused(error: &TransactionError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use base::{Reason, TransactionError, TransactionErrorKind};
+    use base::{IndexState, Reason, TransactionError, TransactionErrorKind};
 
-    use super::refused;
+    use super::{
+        Outcome, Progress, Tracking, TransactionIndex, WatchAction, Why, decide_watch, refused,
+    };
+
+    #[test]
+    fn a_payment_watch_chooses_one_action_from_ordered_versions() {
+        let network = crate::tests::support::scripted::network();
+        let progress = Progress {
+            txid: "cancel".into(),
+            sent: true,
+            replaced: vec!["payment".into()],
+            bumps: 1,
+            builder: Some(serde_json::json!({})),
+            cancels: vec!["cancel".into()],
+            outcome: None,
+            reason: None,
+        };
+        let tracking = Tracking {
+            max_bumps: 2,
+            ..Tracking::default()
+        };
+        let index = |id, found, expires_height| TransactionIndex {
+            transaction: base::TransactionId::new(network.clone(), id),
+            broadcasted_at: 0,
+            expires_height,
+            found,
+            reverted: false,
+            progress: base::Progress {
+                indexed_at: Some(1),
+                ..base::Progress::default()
+            },
+            confirmed: Some(1),
+        };
+        let mut settled = index("payment", None, Some(0));
+        settled.progress.reason = Some(Why::Settled.as_str().into());
+        let mut given_up = index("cancel", None, None);
+        given_up.progress.state = IndexState::NoData;
+        let ids = progress.ids(&network).unwrap();
+
+        use WatchAction::{Bump, Discard, Finish, Renew, Resend, Wait};
+        for (case, indexes, height, expected) in [
+            (
+                "first final version wins",
+                [
+                    Some(index("payment", Some(1), None)),
+                    Some(index("cancel", Some(1), None)),
+                ],
+                Some(1),
+                Finish(Outcome::Final, None),
+            ),
+            (
+                "a landed cancel ends as cancelled",
+                [
+                    Some(index("payment", None, None)),
+                    Some(index("cancel", Some(1), None)),
+                ],
+                Some(1),
+                Finish(Outcome::Cancelled, Some("cancelled")),
+            ),
+            (
+                "discard before considering renewal or giving up",
+                [Some(settled.clone()), Some(given_up)],
+                Some(1),
+                Discard(vec![ids[0].clone()]),
+            ),
+            (
+                "missing current index",
+                [Some(index("payment", None, None)), None],
+                Some(1),
+                Wait,
+            ),
+            (
+                "node-only evidence prevents renewal",
+                [Some(settled), None],
+                Some(1),
+                Finish(
+                    Outcome::Expired,
+                    Some("expired: not found only by a node's answer, not renewed"),
+                ),
+            ),
+            (
+                "renewal once no version is left",
+                [Some(index("payment", None, Some(0))), None],
+                Some(1),
+                Renew(vec![ids[0].clone()]),
+            ),
+            (
+                "unknown height",
+                [
+                    Some(index("payment", None, Some(0))),
+                    Some(index("cancel", None, Some(0))),
+                ],
+                None,
+                Resend,
+            ),
+            (
+                "bump due",
+                [
+                    Some(index("payment", None, None)),
+                    Some(index("cancel", None, None)),
+                ],
+                Some(1),
+                Bump,
+            ),
+            (
+                "earlier version found above finality",
+                [
+                    Some(index("payment", Some(2), None)),
+                    Some(index("cancel", None, None)),
+                ],
+                Some(1),
+                Wait,
+            ),
+        ] {
+            let versions: Vec<_> = ids.iter().cloned().zip(indexes).collect();
+            assert_eq!(
+                decide_watch(&progress, tracking, &versions, height),
+                expected,
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn a_refusal_names_its_reason_and_the_nodes_text() {
