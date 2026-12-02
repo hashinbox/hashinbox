@@ -7,9 +7,8 @@ use std::{
 };
 
 use crate::{
-    job::{Id, Job, Status},
-    storage::{Admission, Claim, Store, StoreError},
-    worker::OnLock,
+    job::{Id, Job, Status, holds_place},
+    storage::{Admission, Claim, Store, StoreError, Waiting},
 };
 
 /// Finished jobs kept for [`Store::get`]; older ones are forgotten.
@@ -64,15 +63,6 @@ impl Line {
         }
     }
 
-    /// The first conflicting job blocking `job` at `now`: one running, or
-    /// one ahead of it holding its place.
-    fn blocker(&self, job: &Job, now: u64) -> Option<Id> {
-        self.jobs
-            .values()
-            .find(|other| other.blocks(job, now))
-            .map(|other| other.id)
-    }
-
     /// The unfinished job of `job`'s kind on its topic, if any.
     fn holder(&self, job: &Job) -> Option<Id> {
         self.jobs
@@ -100,11 +90,7 @@ impl Store for MemoryStore {
 
     async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError> {
         let Claim {
-            kind,
-            limit,
-            on_lock,
-            now,
-            until,
+            kind, now, until, ..
         } = claim;
         let mut line = self.line();
         let past: Vec<Job> = line
@@ -116,32 +102,32 @@ impl Store for MemoryStore {
         for job in past {
             line.keep(job.fail("expired".into()));
         }
-        let due: Vec<Id> = line
+        if !claim.needs_selection() {
+            return Ok(Vec::new());
+        }
+        let rows = line
             .jobs
             .values()
-            .filter(|job| job.kind == kind && job.is_due(now))
-            .map(|job| job.id)
+            .filter(|job| holds_place(job.status, job.run_at, job.attempts, now))
+            .map(|job| Waiting {
+                id: job.id,
+                topic: Some(job.topic.clone()),
+                running: job.status == Status::Running,
+                candidate: job.kind == kind && job.is_due(now),
+            })
             .collect();
-        let mut claimed = Vec::new();
-        for id in due {
-            if claimed.len() == limit {
-                break;
-            }
-            let job = line.jobs[&id].clone();
-            if let Some(holder) = line.blocker(&job, now) {
-                if on_lock == OnLock::Skip {
-                    line.keep(job.skip(holder));
-                }
-                continue;
-            }
-            let running = Job {
-                status: Status::Running,
-                run_at: until,
-                attempts: job.attempts.saturating_add(1),
-                ..job
-            };
-            line.keep(running.clone());
-            claimed.push(running);
+        let selection = claim.select(rows);
+        for (id, holder) in selection.skip {
+            let job = line.jobs.remove(&id).expect("selected from this line");
+            line.keep(job.skip(holder));
+        }
+        let mut claimed = Vec::with_capacity(selection.lease.len());
+        for id in selection.lease {
+            let job = line.jobs.get_mut(&id).expect("selected from this line");
+            job.status = Status::Running;
+            job.run_at = until;
+            job.attempts = job.attempts.saturating_add(1);
+            claimed.push(job.clone());
         }
         Ok(claimed)
     }

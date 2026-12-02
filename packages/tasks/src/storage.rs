@@ -12,7 +12,8 @@ use std::{
 use tokio::sync::watch;
 
 use crate::{
-    job::{Id, Job, Status},
+    Topic,
+    job::{Id, Job, Status, precedes},
     worker::OnLock,
 };
 
@@ -82,8 +83,8 @@ pub enum Admission {
 }
 
 /// Where jobs are kept, and the queue's rules over many jobs: what is due,
-/// what may start, what has expired. A durable store runs them in its own
-/// query language; [`MemoryStore`](crate::MemoryStore) is the reference.
+/// what may start, what has expired. The store owns the atomic write;
+/// [`Claim::select`] decides which jobs to lease or skip after expiry.
 /// Times are milliseconds since the Unix epoch.
 ///
 /// Line order is [`Id`] order. Two jobs conflict when their topics do
@@ -104,13 +105,12 @@ pub trait Store: Send + Sync {
     /// unfinished job of its kind has its topic. Atomic.
     async fn enqueue(&self, job: Job, unique: bool) -> Result<Admission, StoreError>;
 
-    /// Marks the jobs of `claim.kind` past their deadline failed `expired`
-    /// ([`Job::is_expired`]); then marks up to `claim.limit` of its jobs
-    /// running until `claim.until`, oldest first, and returns them, their
-    /// attempt counted. A job is claimed when it is due ([`Job::is_due`]) and no
-    /// conflicting job ahead of it holds its place. With [`OnLock::Skip`], a
-    /// due job such a job blocks is marked skipped instead (`skipped: {id}`,
-    /// the holder). Atomic: no job is claimed twice.
+    /// Fails expired jobs of this kind with reason `expired`, then leases up to
+    /// `limit` due, unblocked jobs oldest first. Each lease counts an attempt
+    /// and ends at `until`.
+    /// With [`OnLock::Skip`], a blocked job gives way even at capacity. Its
+    /// reason names the holder (`skipped: {id}`). Later jobs in this claim
+    /// see its place as free. Atomic.
     async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError>;
 
     /// Stores `job` (a run's saved state, or how it ended) only while the
@@ -130,12 +130,78 @@ pub struct Claim<'a> {
     pub kind: &'a str,
     /// At most this many.
     pub limit: usize,
-    /// Whether a job gives way to a newer conflicting one.
+    /// Whether a due job waits or gives way to a job holding its topic.
     pub on_lock: OnLock,
     /// The time due is judged at.
     pub now: u64,
     /// When the claimed runs' lease ends: their `run_at`.
     pub until: u64,
+}
+
+/// The scheduling fields of an unfinished job, keyed as its store keeps it.
+pub struct Waiting<I> {
+    /// Identity and queue order.
+    pub id: I,
+    /// The topic held by this job, if readable.
+    pub topic: Option<Topic>,
+    /// A running job also blocks earlier conflicting jobs.
+    pub running: bool,
+    /// Whether this job is due and belongs to the claiming worker.
+    pub candidate: bool,
+}
+
+impl<I: Copy + Ord> Waiting<I> {
+    fn blocks(&self, job: &Self) -> bool {
+        let (Some(held), Some(wanted)) = (&self.topic, &job.topic) else {
+            return false;
+        };
+        precedes(self.id, self.running, job.id) && held.conflicts(wanted)
+    }
+}
+
+/// Changes to write together before releasing the queue.
+pub struct Selection<I> {
+    /// Jobs to lease in queue order.
+    pub lease: Vec<I>,
+    /// Skipped jobs paired with the holder they yielded to.
+    pub skip: Vec<(I, I)>,
+}
+
+impl Claim<'_> {
+    /// A full worker can still skip a blocked job.
+    #[must_use]
+    pub fn needs_selection(&self) -> bool {
+        self.limit > 0 || self.on_lock == OnLock::Skip
+    }
+
+    /// Leases and skips from the jobs that hold a place after expiry (see [`Store`]).
+    #[must_use]
+    pub fn select<I: Copy + Ord>(&self, mut line: Vec<Waiting<I>>) -> Selection<I> {
+        line.sort_unstable_by_key(|row| row.id);
+        let mut lease = Vec::new();
+        let mut skip = Vec::new();
+        for i in 0..line.len() {
+            let room = lease.len() < self.limit;
+            if !room && self.on_lock == OnLock::Wait {
+                break;
+            }
+            let job = &line[i];
+            if !job.candidate {
+                continue;
+            }
+            let holder = line.iter().find(|other| other.blocks(job));
+            if let Some(holder) = holder {
+                if self.on_lock == OnLock::Skip {
+                    skip.push((job.id, holder.id));
+                    line[i].topic = None;
+                }
+            } else if room {
+                lease.push(job.id);
+                line[i].running = true;
+            }
+        }
+        Selection { lease, skip }
+    }
 }
 
 /// When a kind's queue should look at the store again.

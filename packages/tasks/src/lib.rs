@@ -16,6 +16,6 @@ mod worker;
 pub use executor::{Executor, Queue, Running, Task, Tasks};
 pub use job::{Id, Job, Status, blocks, millis, now};
 pub use memory::MemoryStore;
-pub use storage::{Admission, Changes, Claim, Notifying, Store, StoreError};
+pub use storage::{Admission, Changes, Claim, Notifying, Selection, Store, StoreError, Waiting};
 pub use topic::Topic;
 pub use worker::{Ack, Context, OnLock, Policy, Retry, Worker};

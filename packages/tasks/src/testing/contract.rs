@@ -20,6 +20,9 @@ macro_rules! store_contract {
             a_job_waiting_for_a_fresh_run_holds_no_place_but_a_retry_does,
             a_skip_job_is_skipped_while_a_conflicting_job_holds_its_topic,
             a_claim_expires_its_kind_past_their_deadline,
+            a_skipped_job_releases_its_place_in_the_same_claim,
+            a_claim_skips_blocked_jobs_even_without_a_free_slot,
+            a_skip_names_the_first_holder_still_in_line,
             a_run_whose_lease_ended_is_claimed_again,
             an_update_lands_only_while_its_run_holds_the_job,
             an_update_from_an_older_attempt_is_stale,
@@ -280,4 +283,48 @@ pub async fn an_update_from_an_older_attempt_is_stale(store: &impl Store) {
         store.update(first, 1).await,
         Err(StoreError::Stale)
     ));
+}
+
+pub async fn a_skipped_job_releases_its_place_in_the_same_claim(store: &impl Store) {
+    let held = enqueue(store, job("send", "n.a")).await;
+    assert_eq!(claim(store, "send", 1, OnLock::Wait, 0).await, [held]);
+    let network = enqueue(store, job("work", "n")).await;
+    let wallet = enqueue(store, job("work", "n.b")).await;
+    let granted = claim(store, "work", 1, OnLock::Skip, 0).await;
+    let first = get(store, network).await;
+    let second = get(store, wallet).await;
+    assert_eq!(granted, [wallet]);
+    assert_eq!(first.status, Status::Skipped);
+    assert_eq!(first.reason, Some(format!("skipped: {held}")));
+    assert_eq!(second.status, Status::Running);
+}
+
+pub async fn a_claim_skips_blocked_jobs_even_without_a_free_slot(store: &impl Store) {
+    let held = enqueue(store, job("send", "n.a")).await;
+    assert_eq!(claim(store, "send", 1, OnLock::Wait, 0).await, [held]);
+    let blocked = enqueue(store, job("round", "n")).await;
+    let free = enqueue(store, job("round", "m")).await;
+    assert!(claim(store, "round", 0, OnLock::Skip, 0).await.is_empty());
+    assert_eq!(get(store, blocked).await.status, Status::Skipped);
+    assert_eq!(get(store, free).await.status, Status::Pending);
+    let another = enqueue(store, job("round", "n")).await;
+    assert_eq!(claim(store, "round", 1, OnLock::Skip, 0).await, [free]);
+    assert_eq!(get(store, another).await.status, Status::Skipped);
+}
+
+pub async fn a_skip_names_the_first_holder_still_in_line(store: &impl Store) {
+    let first = enqueue(store, job("send", "n.a")).await;
+    assert_eq!(claim(store, "send", 1, OnLock::Wait, 0).await, [first]);
+    let network = enqueue(store, job("work", "n")).await;
+    let next = enqueue(store, job("send", "n.b")).await;
+    let wallet = enqueue(store, job("work", "n.b")).await;
+    assert!(claim(store, "work", 1, OnLock::Skip, 0).await.is_empty());
+    assert_eq!(
+        get(store, network).await.reason,
+        Some(format!("skipped: {first}"))
+    );
+    assert_eq!(
+        get(store, wallet).await.reason,
+        Some(format!("skipped: {next}"))
+    );
 }

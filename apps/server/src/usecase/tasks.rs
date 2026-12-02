@@ -3,7 +3,7 @@
 //! when to look again.
 
 use error::{ResultExt as _, Wrap as _, ensure};
-use tasks::{Admission, Claim, Id, Job, Notifying, OnLock, Store, StoreError};
+use tasks::{Admission, Claim, Id, Job, Notifying, Store, StoreError};
 
 use crate::{
     db::Db,
@@ -64,8 +64,6 @@ impl Store for Sqlite {
     async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError> {
         let kind = claim.kind.to_owned();
         let (now, until) = (stored(claim.now)?, stored(claim.until)?);
-        let limit = claim.limit;
-        let skip = claim.on_lock == OnLock::Skip;
         let mut conn = self.db.conn().await?;
         // A read first: most looks find nothing due, and a write would
         // queue behind every other writer of the file.
@@ -76,18 +74,18 @@ impl Store for Sqlite {
         // In one write, so no job is claimed twice.
         let rows = dsql::begin(&mut conn, async |tx| {
             task::db::expire(tx, &kind, now).await?;
-            let mut ids = Vec::new();
-            for (id, blocker) in task::db::due(tx, &kind, now).await? {
-                match blocker {
-                    Some(holder) if skip => {
-                        task::db::skip(tx, id, holder, now).await?;
-                    }
-                    Some(_) => {}
-                    None if ids.len() < limit => ids.push(id),
-                    None => {}
-                }
+            if !claim.needs_selection() {
+                return Ok(Vec::new());
             }
-            Ok::<_, error::Error>(task::db::lease(tx, &ids, now, until).await?)
+            let rows = task::db::waiting(tx, &kind, now).await?;
+            let selected = claim.select(rows.into_iter().map(Into::into).collect());
+            for (id, holder) in selected.skip {
+                task::db::skip(tx, id, holder, now).await?;
+            }
+            if selected.lease.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok::<_, error::Error>(task::db::lease(tx, &selected.lease, now, until).await?)
         });
         rows.await?
             .into_iter()

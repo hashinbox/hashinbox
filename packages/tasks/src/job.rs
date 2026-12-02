@@ -149,12 +149,15 @@ impl Job {
 /// store that runs the rule in its own query language.
 #[must_use]
 pub fn blocks(id: Id, status: Status, run_at: u64, attempts: u32, job: Id, now: u64) -> bool {
-    match status {
-        _ if id == job => false,
-        Status::Running => true,
-        Status::Pending => id < job && (run_at <= now || attempts > 0),
-        Status::Done | Status::Idle | Status::Failed | Status::Skipped => false,
-    }
+    holds_place(status, run_at, attempts, now) && precedes(id, status == Status::Running, job)
+}
+
+pub(crate) fn holds_place(status: Status, run_at: u64, attempts: u32, now: u64) -> bool {
+    status == Status::Running || (status == Status::Pending && (run_at <= now || attempts > 0))
+}
+
+pub(crate) fn precedes<I: Ord>(id: I, running: bool, job: I) -> bool {
+    id < job || (running && id != job)
 }
 
 /// Milliseconds since the Unix epoch.
