@@ -554,7 +554,7 @@ fn the_settings_batch_is_the_indexers_step() {
         birthday: 13,
         progress: base::Progress::default(),
     };
-    block_on(base::WalletIndexStore::insert(&*memory, &alice)).unwrap();
+    block_on(base::IndexStore::insert(&*memory, &alice)).unwrap();
     // From block 13 with the tip at 16: two blocks a step, not the default 100.
     script.push([
         Reply::ok("eth_blockNumber", json!("0x10")),

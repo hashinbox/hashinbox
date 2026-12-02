@@ -437,8 +437,7 @@ impl Networked for Indexer {
 mod tests {
     use super::*;
     use crate::{
-        Address, Asset, Birthday, Chain, IndexState, WalletIndex, WalletIndexStore,
-        WalletIndexTarget,
+        Address, Asset, Birthday, Chain, IndexState, IndexStore, WalletIndex, WalletIndexTarget,
         testing::{
             Memory, Served,
             fixtures::{header, quiet},
@@ -467,7 +466,7 @@ mod tests {
         let address = Address::new(network, address);
         let target = WalletIndexTarget::new(Arc::new(chain.clone()), address, asset)
             .with_birthday(Birthday::At(from));
-        WalletIndexStore::insert(memory, &target).await.unwrap();
+        IndexStore::insert(memory, &target).await.unwrap();
     }
 
     const fn at(index: &WalletIndex) -> Option<u64> {
@@ -531,7 +530,7 @@ mod tests {
         indexer.next().await.unwrap();
         let b = memory.wallet_index("b");
         assert_eq!(at(&b), Some(9));
-        let set = |state| WalletIndexStore::set_state(&*memory, &b, state, None);
+        let set = |state| IndexStore::set_state(&*memory, &b, state, None);
         set(IndexState::Paused).await.unwrap();
         idle(&indexer).await;
         assert_eq!(at(&memory.wallet_index("a")), Some(TIP));

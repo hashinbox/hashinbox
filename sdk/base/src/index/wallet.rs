@@ -5,15 +5,10 @@
 
 use std::sync::Arc;
 
-use tracing::Instrument as _;
+use error::{Context as _, Result, ensure};
 
-use error::{Result, ensure};
-
-use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
-use crate::{
-    Address, Addressed, Asset, Balances, Chained, Holding, Indexes, Line, Network, Networked,
-    NotServed,
-};
+use super::{GapCloser, IndexPart, IndexStore, Indexed, IntoIndex, Progress};
+use crate::{Address, Addressed, Asset, Balances, Chained, Holding, Line, Network, Networked};
 
 /// Where a new watch starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,77 +163,10 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
     }
 }
 
-/// Where wallet indexes are kept.
+/// Where wallet indexes are kept: the shared [`IndexStore`] lifecycle plus
+/// wallet-specific gap closure (`settle`, `restart`).
 #[async_trait::async_trait]
-pub trait WalletIndexStore: Send + Sync {
-    /// Keeps the index `index` becomes; one already kept keeps its birthday
-    /// and progress.
-    ///
-    /// # Errors
-    ///
-    /// When the chain refuses the target, or the store cannot write.
-    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()>;
-
-    /// Every index of `network`, whatever its state.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_all(&self, network: &Network) -> Result<Vec<WalletIndex>>;
-
-    /// The lowest [`Indexed::next`] of `network`'s [`IndexState::Indexing`]
-    /// indexes at or above `from` and at or below `through`; with `None`,
-    /// at or above `from`. `None` when no index qualifies. By default
-    /// from [`Self::find_all`].
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_next(
-        &self,
-        network: &Network,
-        from: u64,
-        through: Option<u64>,
-    ) -> Result<Option<u64>> {
-        Ok(lowest_next(&self.find_all(network).await?, from, through))
-    }
-
-    /// `network`'s [`IndexState::Indexing`] indexes whose [`Indexed::next`]
-    /// is below `below`, furthest behind first, at most `limit`. By default
-    /// from [`Self::find_all`].
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_behind(
-        &self,
-        network: &Network,
-        below: u64,
-        limit: usize,
-    ) -> Result<Vec<WalletIndex>> {
-        Ok(behind(self.find_all(network).await?, below, limit))
-    }
-
-    /// Moves the birthday of `index` to `start`, only while it has not
-    /// started (`indexed_at` unset); its `requested_from` stays.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    async fn move_start(&self, index: &WalletIndex, start: u64) -> Result<()>;
-
-    /// Sets the state of `index`, and its reason (`None` clears it).
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    async fn set_state(
-        &self,
-        index: &WalletIndex,
-        state: IndexState,
-        reason: Option<&str>,
-    ) -> Result<()>;
-
+pub trait WalletIndexStore: IndexStore<WalletIndex> {
     /// Settles `index` at `holding`, what the chain says it holds at a
     /// final position `S` (`holding.position`), in one write, no block
     /// kept: at `S`, an `adjustment` of `holding.amount` less the index's
@@ -265,38 +193,17 @@ pub trait WalletIndexStore: Send + Sync {
     async fn restart(&self, index: &WalletIndex, birthday: u64) -> Result<()>;
 }
 
-/// The wallet indexes of one network, as one part of its
-/// [`Indexer`](crate::Indexer): their gaps below the line closed by the
-/// chain's balance ([`Balances`]: a settle) or, without one, by a jump.
-pub struct WalletIndexer {
+/// Gap-closing policy for [`WalletIndexer`]: closes gaps below the line by
+/// reading the chain's balance ([`Balances`]: a settle) or, without one, by
+/// a jump ([`WalletIndexStore::restart`]).
+pub struct WalletCloser {
     store: Arc<dyn WalletIndexStore>,
     chain: Arc<dyn Chained>,
     balances: Option<Arc<dyn Balances>>,
 }
 
-impl WalletIndexer {
-    /// The indexes of `store` on `chain`, settled through `balances` when
-    /// the chain reads them.
-    #[must_use]
-    pub fn new(
-        store: Arc<dyn WalletIndexStore>,
-        chain: Arc<dyn Chained>,
-        balances: Option<Arc<dyn Balances>>,
-    ) -> Self {
-        Self {
-            store,
-            chain,
-            balances,
-        }
-    }
-
-    /// Closes `index`'s gap. With balances, settles it at a final block at
-    /// or above `at`: reads its balance there (`S`) and, once the chain
-    /// answers, writes it ([`WalletIndexStore::settle`]); it reads on from
-    /// `S + 1`. Not answerable yet: it stays as it is for the next step.
-    /// Without (Bitcoin), restarts it at `line`
-    /// ([`WalletIndexStore::restart`]): the gap below is never read.
-    async fn close_one(&self, index: &WalletIndex, line: u64, at: u64) -> Result<()> {
+impl WalletCloser {
+    async fn close_index(&self, index: &WalletIndex, line: u64, at: u64) -> Result<()> {
         let Some(balances) = &self.balances else {
             return self.store.restart(index, line).await;
         };
@@ -309,55 +216,55 @@ impl WalletIndexer {
     }
 }
 
-impl Networked for WalletIndexer {
+impl Networked for WalletCloser {
     fn network(&self) -> &Network {
         self.chain.network()
     }
 }
 
 #[async_trait::async_trait]
-impl Indexes for WalletIndexer {
-    async fn next(&self, from: u64, through: Option<u64>) -> Result<Option<u64>> {
-        self.store.find_next(self.network(), from, through).await
+impl GapCloser for WalletCloser {
+    type Item = WalletIndex;
+    type Store = dyn WalletIndexStore;
+
+    fn store(&self) -> &Self::Store {
+        self.store.as_ref()
     }
 
-    /// Closes the gaps of at most a few indexes whose next block is below
-    /// `line` (`close_one`), at `confirmed`, the confirmed position;
-    /// one failing does not stop the others, and the first failure, naming
-    /// its index, is the answer. Each runs in an `index.close` span
-    /// (`wallet asset`).
-    async fn close(&self, line: u64, confirmed: u64) -> Result<()> {
-        let behind = self.store.find_behind(self.network(), line, CLOSES);
-        let mut failed = None;
-        for index in &behind.await? {
-            let (address, asset) = (&index.address.value, &index.asset.id);
-            let span = tracing::info_span!("index.close", wallet = %address, asset = %asset);
-            let closed = self.close_one(index, line, confirmed).instrument(span);
-            if let Err(error) = closed.await {
-                failed.get_or_insert(error.context(format!("wallet index {address} {asset}")));
-            }
-        }
-        failed.map_or(Ok(()), Err)
+    fn span(&self, index: &Self::Item) -> tracing::Span {
+        tracing::info_span!(
+            "index.close",
+            wallet = %index.address.value,
+            asset = %index.asset.id
+        )
     }
 
-    async fn skip(&self, below: u64, start: u64) -> Result<Skipped> {
-        let mut skipped = Skipped::default();
-        let behind = self.store.find_behind(self.network(), below, usize::MAX);
-        for index in &behind.await? {
-            let Some(position) = index.next() else {
-                continue;
-            };
-            if index.progress.indexed_at.is_none() {
-                self.store.move_start(index, start).await?;
-                skipped.moved = true;
-            } else {
-                let reason = NotServed { position }.to_string();
-                let state = IndexState::NoData;
-                self.store.set_state(index, state, Some(&reason)).await?;
-                skipped.stopped = true;
-            }
-        }
-        Ok(skipped)
+    async fn close_one(&self, index: &Self::Item, line: u64, confirmed: u64) -> Result<()> {
+        self.close_index(index, line, confirmed)
+            .await
+            .with_context(|| format!("wallet index {} {}", index.address.value, index.asset.id))
+    }
+}
+
+/// The wallet indexes of one network, as one part of its
+/// [`Indexer`](crate::Indexer): their gaps below the line closed by the
+/// chain's balance ([`Balances`]: a settle) or, without one, by a jump.
+pub type WalletIndexer = IndexPart<WalletCloser>;
+
+impl WalletIndexer {
+    /// The indexes of `store` on `chain`, settled through `balances` when
+    /// the chain reads them.
+    #[must_use]
+    pub fn new(
+        store: Arc<dyn WalletIndexStore>,
+        chain: Arc<dyn Chained>,
+        balances: Option<Arc<dyn Balances>>,
+    ) -> Self {
+        Self::from(WalletCloser {
+            store,
+            chain,
+            balances,
+        })
     }
 }
 

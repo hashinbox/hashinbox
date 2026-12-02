@@ -7,12 +7,10 @@
 
 use std::sync::Arc;
 
-use tracing::Instrument as _;
-
 use error::{Result, ensure};
 
-use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
-use crate::{Address, Chained, Indexes, Network, Networked, NotServed, Transaction, TransactionId};
+use super::{GapCloser, IndexPart, IndexState, IndexStore, Indexed, IntoIndex, Progress};
+use crate::{Address, Chained, Network, Networked, Transaction, TransactionId};
 
 /// How far the blocks after a transaction's broadcast have been read for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,75 +223,10 @@ pub trait Confirmer: Networked + Send + Sync {
     async fn confirm(&self, id: &TransactionId, at: u64) -> Result<Option<Confirmed>>;
 }
 
-/// Where transaction indexes are kept.
+/// Where transaction indexes are kept: the shared [`IndexStore`] lifecycle
+/// plus transaction-specific settlement, deletion, and in-flight reads.
 #[async_trait::async_trait]
-pub trait TransactionIndexStore: Send + Sync {
-    /// Keeps the index `index` becomes; one already kept stays as it is.
-    ///
-    /// # Errors
-    ///
-    /// When the chain cannot answer, or the store cannot write.
-    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()>;
-
-    /// Every index of `network`, whatever its state.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_all(&self, network: &Network) -> Result<Vec<TransactionIndex>>;
-
-    /// The lowest [`Indexed::next`] of `network`'s [`IndexState::Indexing`]
-    /// indexes at or above `from` and at or below `through`; with `None`,
-    /// at or above `from`. By default from [`Self::find_all`].
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_next(
-        &self,
-        network: &Network,
-        from: u64,
-        through: Option<u64>,
-    ) -> Result<Option<u64>> {
-        Ok(lowest_next(&self.find_all(network).await?, from, through))
-    }
-
-    /// `network`'s [`IndexState::Indexing`] indexes whose [`Indexed::next`]
-    /// is below `below`, furthest behind first, at most `limit`. By default
-    /// from [`Self::find_all`].
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read.
-    async fn find_behind(
-        &self,
-        network: &Network,
-        below: u64,
-        limit: usize,
-    ) -> Result<Vec<TransactionIndex>> {
-        Ok(behind(self.find_all(network).await?, below, limit))
-    }
-
-    /// Moves the `broadcasted_at` of `index` to `start`, only while it has
-    /// not started (`indexed_at` unset).
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    async fn move_start(&self, index: &TransactionIndex, start: u64) -> Result<()>;
-
-    /// Sets the state of `index`, and its reason (`None` clears it).
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    async fn set_state(
-        &self,
-        index: &TransactionIndex,
-        state: IndexState,
-        reason: Option<&str>,
-    ) -> Result<()>;
-
+pub trait TransactionIndexStore: IndexStore<TransactionIndex> {
     /// Settles `index` as the chain's [`Confirmer`] judged it (`confirmed`),
     /// in one write, no block kept: read through `confirmed.position`, the
     /// index continuing from the position after; when mined, found at
@@ -336,7 +269,7 @@ pub trait TransactionIndexStore: Send + Sync {
 pub struct NoTransactionIndexes;
 
 #[async_trait::async_trait]
-impl TransactionIndexStore for NoTransactionIndexes {
+impl IndexStore<TransactionIndex> for NoTransactionIndexes {
     async fn insert(&self, _: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
         Ok(())
     }
@@ -352,7 +285,10 @@ impl TransactionIndexStore for NoTransactionIndexes {
     async fn set_state(&self, _: &TransactionIndex, _: IndexState, _: Option<&str>) -> Result<()> {
         Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl TransactionIndexStore for NoTransactionIndexes {
     async fn settle(&self, _: &TransactionIndex, _: &Confirmed) -> Result<()> {
         Ok(())
     }
@@ -370,14 +306,49 @@ impl TransactionIndexStore for NoTransactionIndexes {
     }
 }
 
-/// The transaction indexes of one network, as one part of its
-/// [`Indexer`](crate::Indexer): their gaps below the line closed by the
-/// chain ([`Confirmer`]: a settle) or, without one, given up.
-pub struct TransactionIndexer {
+/// Gap-closing policy for [`TransactionIndexer`]: closes gaps below the line
+/// through the chain's [`Confirmer`] (a settle) or, without one, gives them
+/// up ([`TransactionIndexStore::give_up`]).
+pub struct TransactionCloser {
     store: Arc<dyn TransactionIndexStore>,
     chain: Arc<dyn Chained>,
     confirmer: Option<Arc<dyn Confirmer>>,
 }
+
+impl Networked for TransactionCloser {
+    fn network(&self) -> &Network {
+        self.chain.network()
+    }
+}
+
+#[async_trait::async_trait]
+impl GapCloser for TransactionCloser {
+    type Item = TransactionIndex;
+    type Store = dyn TransactionIndexStore;
+
+    fn store(&self) -> &Self::Store {
+        self.store.as_ref()
+    }
+
+    fn span(&self, index: &Self::Item) -> tracing::Span {
+        tracing::info_span!("index.close", txid = %index.transaction.id)
+    }
+
+    async fn close_one(&self, index: &Self::Item, _line: u64, confirmed: u64) -> Result<()> {
+        let Some(confirmer) = &self.confirmer else {
+            return self.store.give_up(index).await;
+        };
+        let Some(confirmed) = confirmer.confirm(&index.transaction, confirmed).await? else {
+            return Ok(());
+        };
+        self.store.settle(index, &confirmed).await
+    }
+}
+
+/// The transaction indexes of one network, as one part of its
+/// [`Indexer`](crate::Indexer): their gaps below the line closed by the
+/// chain ([`Confirmer`]: a settle) or, without one, given up.
+pub type TransactionIndexer = IndexPart<TransactionCloser>;
 
 impl TransactionIndexer {
     /// The indexes of `store` on `chain`, settled through `confirmer` when
@@ -388,76 +359,11 @@ impl TransactionIndexer {
         chain: Arc<dyn Chained>,
         confirmer: Option<Arc<dyn Confirmer>>,
     ) -> Self {
-        Self {
+        Self::from(TransactionCloser {
             store,
             chain,
             confirmer,
-        }
-    }
-
-    /// Closes `index`'s gap. With a confirmer, settles it at a final block
-    /// at or above `at`: asks whether it was mined through that block and,
-    /// once the chain answers, writes it ([`TransactionIndexStore::settle`]).
-    /// Not answerable yet: it stays as it is for the next step. Without
-    /// (Bitcoin), gives it up ([`TransactionIndexStore::give_up`]).
-    async fn close_one(&self, index: &TransactionIndex, at: u64) -> Result<()> {
-        let Some(confirmer) = &self.confirmer else {
-            return self.store.give_up(index).await;
-        };
-        let Some(confirmed) = confirmer.confirm(&index.transaction, at).await? else {
-            return Ok(());
-        };
-        self.store.settle(index, &confirmed).await
-    }
-}
-
-impl Networked for TransactionIndexer {
-    fn network(&self) -> &Network {
-        self.chain.network()
-    }
-}
-
-#[async_trait::async_trait]
-impl Indexes for TransactionIndexer {
-    async fn next(&self, from: u64, through: Option<u64>) -> Result<Option<u64>> {
-        self.store.find_next(self.network(), from, through).await
-    }
-
-    /// Closes the gaps of at most a few indexes whose next block is below
-    /// `line` (`close_one`), at `confirmed`, the confirmed position;
-    /// one failing does not stop the others, and the first failure is the
-    /// answer. Each runs in an `index.close` span (`txid`).
-    async fn close(&self, line: u64, confirmed: u64) -> Result<()> {
-        let behind = self.store.find_behind(self.network(), line, CLOSES);
-        let mut failed = None;
-        for index in &behind.await? {
-            let txid = &index.transaction.id;
-            let span = tracing::info_span!("index.close", txid = %txid);
-            if let Err(error) = self.close_one(index, confirmed).instrument(span).await {
-                failed.get_or_insert(error);
-            }
-        }
-        failed.map_or(Ok(()), Err)
-    }
-
-    async fn skip(&self, below: u64, start: u64) -> Result<Skipped> {
-        let mut skipped = Skipped::default();
-        let behind = self.store.find_behind(self.network(), below, usize::MAX);
-        for index in &behind.await? {
-            let Some(position) = index.next() else {
-                continue;
-            };
-            if index.progress.indexed_at.is_none() {
-                self.store.move_start(index, start).await?;
-                skipped.moved = true;
-            } else {
-                let reason = NotServed { position }.to_string();
-                let state = IndexState::NoData;
-                self.store.set_state(index, state, Some(&reason)).await?;
-                skipped.stopped = true;
-            }
-        }
-        Ok(skipped)
+        })
     }
 }
 

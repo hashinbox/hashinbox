@@ -1,8 +1,9 @@
-//! `WalletIndexStore` on the `wallet_index` model; an index's wallet is kept
-//! with it (watch-only when its key is not kept). A settle and a restart
-//! write on the `leg`, `transaction` and `transaction_index` models too.
+//! `IndexStore<WalletIndex>` and `WalletIndexStore` on the `wallet_index`
+//! model; an index's wallet is kept with it (watch-only when its key is not
+//! kept). A settle and a restart write on the `leg`, `transaction` and
+//! `transaction_index` models too.
 
-use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
+use base::{Holding, IndexState, IndexStore, IntoIndex, Network, WalletIndex, WalletIndexStore};
 
 use super::Stores;
 use crate::models::{
@@ -16,7 +17,7 @@ use crate::models::{
 use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 
 #[async_trait::async_trait]
-impl WalletIndexStore for Stores {
+impl IndexStore<WalletIndex> for Stores {
     /// The index first (the chain's reads), then one write: its wallet and
     /// the index.
     async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> ::error::Result<()> {
@@ -88,6 +89,10 @@ impl WalletIndexStore for Stores {
         .await?;
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl WalletIndexStore for Stores {
     /// One write, no block kept: the adjustment at `S` (already kept:
     /// `false`; none when it would be zero), the index continuing from
     /// `S + 1`. Its pending sends stay: each one's transaction index settles

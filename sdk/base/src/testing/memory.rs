@@ -9,7 +9,7 @@ use error::Result;
 
 use crate::{
     Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Holding, Holdings, IndexState,
-    Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
+    IndexStore, Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
     TransactionIndex, TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
 };
 
@@ -197,7 +197,7 @@ impl BlockStore for Memory {
 }
 
 #[async_trait::async_trait]
-impl WalletIndexStore for Memory {
+impl IndexStore<WalletIndex> for Memory {
     async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()> {
         let index = index.index().await?;
         let mut state = self.state();
@@ -239,7 +239,10 @@ impl WalletIndexStore for Memory {
         });
         Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl WalletIndexStore for Memory {
     /// Continues `index` from the position after `holding`'s.
     async fn settle(&self, index: &WalletIndex, holding: &Holding) -> Result<bool> {
         self.wallet(index, |kept| {
@@ -258,7 +261,7 @@ impl WalletIndexStore for Memory {
 }
 
 #[async_trait::async_trait]
-impl TransactionIndexStore for Memory {
+impl IndexStore<TransactionIndex> for Memory {
     async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
         let index = index.index().await?;
         let mut state = self.state();
@@ -300,7 +303,10 @@ impl TransactionIndexStore for Memory {
         });
         Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl TransactionIndexStore for Memory {
     async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> Result<()> {
         self.transaction(index, |kept| {
             kept.progress.indexed_at = Some(confirmed.position);
@@ -370,7 +376,7 @@ mod tests {
             Asset::native(network.clone()),
         )
         .with_birthday(Birthday::At(2));
-        WalletIndexStore::insert(&memory, &target).await.unwrap();
+        IndexStore::insert(&memory, &target).await.unwrap();
         (memory, network)
     }
 

@@ -1,10 +1,11 @@
-//! `TransactionIndexStore` on the `transaction_index` model. Giving one up
-//! forgets its transaction ([`indexes::forget`]); the sends in flight
-//! are the `transaction` model's pending rows.
+//! `IndexStore<TransactionIndex>` and `TransactionIndexStore` on the
+//! `transaction_index` model. Giving one up forgets its transaction
+//! ([`indexes::forget`]); the sends in flight are the `transaction` model's
+//! pending rows.
 
 use base::{
-    Address, Confirmed, IndexState, IntoIndex, Network, Networked as _, TransactionIndex,
-    TransactionIndexStore,
+    Address, Confirmed, IndexState, IndexStore, IntoIndex, Network, Networked as _,
+    TransactionIndex, TransactionIndexStore,
 };
 
 use super::Stores;
@@ -21,7 +22,7 @@ fn id(index: &TransactionIndex) -> error::Result<TransactionId> {
 }
 
 #[async_trait::async_trait]
-impl TransactionIndexStore for Stores {
+impl IndexStore<TransactionIndex> for Stores {
     /// The index first (the chain's reads), then its write.
     async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
         let index = index.index().await?;
@@ -59,7 +60,10 @@ impl TransactionIndexStore for Stores {
         .await?;
         Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl TransactionIndexStore for Stores {
     /// One write, no block kept.
     async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> ::error::Result<()> {
         let id = id(index)?;

@@ -46,9 +46,10 @@ pub use fee::{
     Spend, Spends,
 };
 pub use index::{
-    Birthday, Confirmed, Confirmer, IndexState, Indexed, IntoIndex, NoTransactionIndexes, Progress,
-    Skipped, TransactionIndex, TransactionIndexStore, TransactionIndexTarget, TransactionIndexer,
-    TransactionStatus, WalletIndex, WalletIndexStore, WalletIndexTarget, WalletIndexer,
+    Birthday, Confirmed, Confirmer, GapCloser, IndexPart, IndexState, IndexStore, Indexed,
+    IntoIndex, NoTransactionIndexes, Progress, Skipped, TransactionCloser, TransactionIndex,
+    TransactionIndexStore, TransactionIndexTarget, TransactionIndexer, TransactionStatus,
+    WalletCloser, WalletIndex, WalletIndexStore, WalletIndexTarget, WalletIndexer,
 };
 pub use indexer::{DEFAULT_BATCH, Indexer, Indexes, Next, Stats};
 pub use info::{CachedInfo, InfoClient, NodeInfo};

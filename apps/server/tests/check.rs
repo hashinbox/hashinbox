@@ -19,9 +19,9 @@ use error::ResultExt as _;
 use std::sync::Arc;
 
 use base::{
-    Address, BlockStore, Decimal, FeeLevel, Holding, IndexState, Indexes as _, InputStore as _,
-    Tracking, Transaction, TransactionErrorKind, TransactionIndexStore, TransactionIndexer,
-    TransactionState,
+    Address, BlockStore, Decimal, FeeLevel, Holding, IndexState, IndexStore, Indexes as _,
+    InputStore as _, Tracking, Transaction, TransactionErrorKind, TransactionIndex,
+    TransactionIndexStore, TransactionIndexer, TransactionState, WalletIndex,
     testing::{
         Confirms, Keys, Served,
         fixtures::{block, coin, payment, quiet, run},
@@ -233,7 +233,7 @@ impl Fixture {
 
     /// Moves the start of `txid`'s index to `at`.
     async fn start(&self, txid: &str, at: u64) {
-        let index = TransactionIndexStore::find_all(&self.storage, &network())
+        let index = IndexStore::<TransactionIndex>::find_all(&self.storage, &network())
             .await
             .unwrap()
             .into_iter()
@@ -472,7 +472,7 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
         ]
     };
     confirm(&fixture.db, 5).await;
-    let alice = base::WalletIndexStore::find_all(&fixture.storage, &network())
+    let alice = IndexStore::<WalletIndex>::find_all(&fixture.storage, &network())
         .await
         .unwrap()
         .remove(0);
@@ -526,7 +526,7 @@ async fn a_payment_whose_index_is_not_read_through_the_final_block_waits() {
 #[tokio::test]
 async fn a_payment_whose_index_was_given_up_fails_forgotten() {
     let fixture = Fixture::new().await;
-    let index = TransactionIndexStore::find_all(&fixture.storage, &network())
+    let index = IndexStore::<TransactionIndex>::find_all(&fixture.storage, &network())
         .await
         .unwrap()
         .remove(0);

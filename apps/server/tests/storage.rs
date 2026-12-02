@@ -10,9 +10,9 @@ use std::{
 
 use base::{
     Address, Asset, Birthday, Block, BlockHash, BlockHeader, BlockNotify, BlockParent, BlockStore,
-    Blocks, Chain, Coin, Decimal, Holding, IndexState, Indexer, InputStore, Leg, Line, Network,
-    Next, Progress, Reward, Transaction, TransactionId, TransactionState, WalletIndex,
-    WalletIndexStore, WalletIndexTarget,
+    Blocks, Chain, Coin, Decimal, Holding, IndexState, IndexStore, Indexer, InputStore, Leg, Line,
+    Network, Next, Progress, Reward, Transaction, TransactionId, TransactionIndex,
+    TransactionState, WalletIndex, WalletIndexStore, WalletIndexTarget,
     testing::{
         self, Confirms, Held, Keys, Served,
         fixtures::{block, coin, header, payment, quiet, run},
@@ -78,11 +78,11 @@ pub(super) async fn watch(storage: &Stores, address: &Address, birthday: u64) {
         birthday,
         progress: Progress::default(),
     };
-    WalletIndexStore::insert(storage, &index).await.unwrap();
+    IndexStore::insert(storage, &index).await.unwrap();
 }
 
 async fn indexed_at(storage: &Stores, address: &Address) -> Option<u64> {
-    let all = WalletIndexStore::find_all(storage, &address.network)
+    let all = IndexStore::<WalletIndex>::find_all(storage, &address.network)
         .await
         .unwrap();
     let index = all
@@ -269,7 +269,9 @@ async fn a_new_index_backfills_without_duplicating_other_facts() {
 
     watch(&storage, &bob, 1).await;
     assert_eq!(
-        storage.find_next(&network, 0, Some(2)).await.unwrap(),
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, Some(2))
+            .await
+            .unwrap(),
         Some(1)
     );
     // The indexer refetches from bob's birthday.
@@ -280,7 +282,12 @@ async fn a_new_index_backfills_without_duplicating_other_facts() {
     assert_eq!(found.1.len(), 2, "bob's leg added once");
     assert_eq!(history(&directory, &bob).await, ["x"]);
     assert_eq!(indexed_at(&storage, &bob).await, Some(2));
-    assert_eq!(storage.find_next(&network, 0, Some(2)).await.unwrap(), None);
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, Some(2))
+            .await
+            .unwrap(),
+        None
+    );
 
     // A repeat is a no-op.
     BlockStore::insert(&storage, &rerun).await.unwrap();
@@ -431,17 +438,47 @@ async fn networks_are_isolated() {
 async fn find_next_is_the_lowest_lagging_index() {
     let (storage, _db, _directory) = seeded().await;
     let network = network();
-    assert_eq!(storage.find_next(&network, 0, None).await.unwrap(), None);
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, None)
+            .await
+            .unwrap(),
+        None
+    );
     watch(&storage, &address(&network, "a"), 5).await;
     watch(&storage, &address(&network, "b"), 2).await;
-    assert_eq!(storage.find_next(&network, 0, None).await.unwrap(), Some(2));
-    assert_eq!(storage.find_next(&network, 3, None).await.unwrap(), Some(5));
-    assert_eq!(storage.find_next(&network, 0, Some(1)).await.unwrap(), None);
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, None)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 3, None)
+            .await
+            .unwrap(),
+        Some(5)
+    );
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, Some(1))
+            .await
+            .unwrap(),
+        None
+    );
     BlockStore::insert(&storage, &empty(&network, 2, 6, 0))
         .await
         .unwrap();
-    assert_eq!(storage.find_next(&network, 0, None).await.unwrap(), Some(7));
-    assert_eq!(storage.find_next(&network, 0, Some(6)).await.unwrap(), None);
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, None)
+            .await
+            .unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        IndexStore::<WalletIndex>::find_next(&storage, &network, 0, Some(6))
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -452,7 +489,9 @@ async fn find_behind_is_the_indexing_ones_below_furthest_behind_first() {
         let storage = &storage;
         let network = &network;
         async move {
-            let found = storage.find_behind(network, below, limit).await.unwrap();
+            let found = IndexStore::<WalletIndex>::find_behind(storage, network, below, limit)
+                .await
+                .unwrap();
             found
                 .into_iter()
                 .map(|index| index.address.value)
@@ -805,7 +844,7 @@ async fn a_reorg_keeps_ours_pending_and_deletes_the_rest() {
     BlockStore::insert(&storage, &run(&network, vec![two]))
         .await
         .unwrap();
-    let index = WalletIndexStore::find_all(&storage, &network)
+    let index = IndexStore::<WalletIndex>::find_all(&storage, &network)
         .await
         .unwrap()
         .remove(0);
@@ -1057,7 +1096,7 @@ async fn ids_are_dotted_natural_keys() {
         birthday: 0,
         progress: Progress::default(),
     };
-    assert!(WalletIndexStore::insert(&storage, &dotted).await.is_err());
+    assert!(IndexStore::insert(&storage, &dotted).await.is_err());
 }
 
 /// A transaction `txid` at `order` in its block with `legs`.
@@ -2044,13 +2083,13 @@ async fn prunable(storage: &Stores, db: &Db) {
         watch(storage, &address(&network, name), 0).await;
     }
     index(storage, &chain[..=1]).await;
-    let dave = WalletIndexStore::find_all(storage, &network)
+    let dave = IndexStore::<WalletIndex>::find_all(storage, &network)
         .await
         .unwrap()
         .into_iter()
         .find(|index| index.address.value == "dave")
         .unwrap();
-    WalletIndexStore::set_state(storage, &dave, base::IndexState::Paused, None)
+    IndexStore::set_state(storage, &dave, base::IndexState::Paused, None)
         .await
         .unwrap();
     let mut forked = chain[..=6].to_vec();
@@ -2305,7 +2344,7 @@ pub(super) async fn watch_at(storage: &Stores, indexer: &Indexer, name: &str, fr
     let network = network();
     let target = WalletIndexTarget::new(indexer.chain(), address(&network, name), native(&network));
     let target = target.with_birthday(Birthday::At(from));
-    WalletIndexStore::insert(storage, &target).await.unwrap();
+    IndexStore::insert(storage, &target).await.unwrap();
 }
 
 /// alice, watched from 2 on a chain with balances at 20, final through 15:
@@ -2377,7 +2416,7 @@ async fn a_depth_line_with_final_at_the_tip_reads_blocks_and_settles_only_far_be
         native(&network),
     );
     let target = target.with_birthday(Birthday::At(2)).with_settle(true);
-    WalletIndexStore::insert(&storage, &target).await.unwrap();
+    IndexStore::insert(&storage, &target).await.unwrap();
     assert_eq!(
         progress(&storage).await,
         [("alice".to_owned(), 2, 19, None)]
@@ -2805,7 +2844,7 @@ async fn a_settle_keeps_no_block() {
     for name in ["alice", "bob"] {
         watch(&storage, &address(&network, name), 0).await;
     }
-    let all = WalletIndexStore::find_all(&storage, &network)
+    let all = IndexStore::<WalletIndex>::find_all(&storage, &network)
         .await
         .unwrap();
     let kept = blocks(&directory).await;
@@ -2819,7 +2858,7 @@ async fn a_settle_keeps_no_block() {
 
     assert!(settle(&all[0], 10, 7).await.unwrap());
     assert!(settle(&all[1], 2, 1).await.unwrap());
-    let alice = &WalletIndexStore::find_all(&storage, &network)
+    let alice = &IndexStore::<WalletIndex>::find_all(&storage, &network)
         .await
         .unwrap()[0];
     assert!(!settle(alice, 10, 8).await.unwrap());
@@ -2845,7 +2884,7 @@ async fn a_settle_keeps_no_block() {
 /// Each index of the test network: its address, requested start, birthday
 /// and the block it is indexed through.
 async fn progress(storage: &Stores) -> Vec<(String, u64, u64, Option<u64>)> {
-    WalletIndexStore::find_all(storage, &network())
+    IndexStore::<WalletIndex>::find_all(storage, &network())
         .await
         .unwrap()
         .into_iter()
@@ -2862,13 +2901,13 @@ async fn progress(storage: &Stores) -> Vec<(String, u64, u64, Option<u64>)> {
 
 /// Sets the state of `name`'s index, as pausing or resuming it does.
 async fn set_state(storage: &Stores, name: &str, state: IndexState) {
-    let index = WalletIndexStore::find_all(storage, &network())
+    let index = IndexStore::<WalletIndex>::find_all(storage, &network())
         .await
         .unwrap()
         .into_iter()
         .find(|index| index.address.value == name)
         .unwrap();
-    WalletIndexStore::set_state(storage, &index, state, None)
+    IndexStore::set_state(storage, &index, state, None)
         .await
         .unwrap();
 }
@@ -3513,9 +3552,7 @@ pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: O
         progress: Progress::default(),
         confirmed: None,
     };
-    base::TransactionIndexStore::insert(storage, &index)
-        .await
-        .unwrap();
+    IndexStore::insert(storage, &index).await.unwrap();
 }
 
 /// Each transaction index of the test network: its txid, the position it
@@ -3523,7 +3560,7 @@ pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: O
 pub(super) async fn looked_for(
     storage: &Stores,
 ) -> Vec<(String, Option<u64>, Option<u64>, IndexState)> {
-    base::TransactionIndexStore::find_all(storage, &network())
+    IndexStore::<TransactionIndex>::find_all(storage, &network())
         .await
         .unwrap()
         .into_iter()
@@ -3770,7 +3807,7 @@ async fn a_transaction_index_is_found_or_reverted_by_its_outcome() {
             let mut conn = db.conn().await.unwrap();
             conn.batch_execute(&set).await.unwrap();
         }
-        base::TransactionIndexStore::find_all(&storage, &network)
+        IndexStore::<TransactionIndex>::find_all(&storage, &network)
             .await
             .unwrap()
             .into_iter()
@@ -3846,7 +3883,7 @@ async fn the_indexer_reads_a_transaction_index_on_past_its_expiry() {
         })
         .await
         .expect("a tip and a kept block");
-        let s = base::TransactionIndexStore::find_all(&storage, &network).await;
+        let s = IndexStore::<TransactionIndex>::find_all(&storage, &network).await;
         let s = s.unwrap().remove(0);
         assert_eq!(s.status(), base::TransactionStatus::Missing);
         s.expired(u64::try_from(height).unwrap())
@@ -3867,7 +3904,7 @@ async fn pruning_deletes_the_blocks_a_settled_transaction_index_reached() {
         .await
         .unwrap();
     look_for(&storage, "s", 2, None).await;
-    let s = base::TransactionIndexStore::find_all(&storage, &network)
+    let s = IndexStore::<TransactionIndex>::find_all(&storage, &network)
         .await
         .unwrap()
         .remove(0);
@@ -3950,7 +3987,7 @@ async fn a_transaction_index_behind_the_depth_line_is_given_up_and_its_payment_f
         looked_for(&storage).await,
         [("s".to_owned(), None, None, IndexState::NoData)]
     );
-    let s = base::TransactionIndexStore::find_all(&storage, &network).await;
+    let s = IndexStore::<TransactionIndex>::find_all(&storage, &network).await;
     assert_eq!(s.unwrap()[0].progress.reason.as_deref(), Some("jump"));
     assert_eq!(rows(&directory, "s").await, (vec![], vec![]));
 }
@@ -3979,7 +4016,7 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
         let kept = BlockStore::insert(&storage, &blocks).instrument(span.clone());
         let kept = kept.await.unwrap();
         assert_eq!((kept.matched, kept.legs), (1, 1));
-        let index = WalletIndexStore::find_all(&storage, &network)
+        let index = IndexStore::<WalletIndex>::find_all(&storage, &network)
             .await
             .unwrap();
         // The chain holds what the legs say, then 3 more: a gap.
