@@ -1,6 +1,6 @@
 //! `q`: one row per queued job for its whole life (`init.sql`). The
-//! statements behind `tasks::Store` (`crate::usecase::tasks`), the queue's
-//! rules among them: line order, conflicts, skips, expiry and leases.
+//! statements behind `tasks::Store` (`crate::usecase::tasks`), including expiry,
+//! the scheduling projection and the lease write.
 
 use diesel::{prelude::*, sqlite::Sqlite};
 use error::Context as _;
@@ -22,6 +22,26 @@ pub(crate) struct Task {
     pub(crate) reason: Option<String>,
     pub(crate) input: String,
     pub(crate) state: Option<String>,
+}
+
+/// One row of the claim projection.
+#[derive(Queryable)]
+pub(crate) struct WaitingRow {
+    id: i64,
+    topic: String,
+    running: bool,
+    candidate: bool,
+}
+
+impl From<WaitingRow> for tasks::Waiting<i64> {
+    fn from(row: WaitingRow) -> Self {
+        Self {
+            id: row.id,
+            topic: Topic::parse(&row.topic),
+            running: row.running,
+            candidate: row.candidate,
+        }
+    }
 }
 
 /// Which jobs a page reads: each part narrows it when given.
@@ -199,39 +219,23 @@ pub(crate) mod db {
             .await
     }
 
-    /// `kind`'s jobs due at `now`, oldest first, each with the first
-    /// conflicting job blocking it (`BLOCKS`), if any.
-    pub(crate) async fn due(
+    /// Jobs that can run or hold a topic at `now`, across all worker kinds.
+    pub(crate) async fn waiting(
         conn: &mut Conn,
         kind: &str,
         now: i64,
-    ) -> QueryResult<Vec<(i64, Option<i64>)>> {
-        /// A due job and its blocker.
-        #[derive(QueryableByName)]
-        struct Due {
-            #[diesel(sql_type = BigInt)]
-            id: i64,
-            #[diesel(sql_type = diesel::sql_types::Nullable<BigInt>)]
-            blocker: Option<i64>,
-        }
-
-        let due: Vec<Due> = diesel::sql_query(
-            "SELECT
-                job.id,
-                (SELECT MIN(other.id) FROM q other
-                 WHERE other.status IN (0, 1)
-                   AND CONFLICTS(other.topic, job.topic)
-                   AND BLOCKS(other.id, other.status, other.run_at, other.attempts, job.id, ?2)
-                ) AS blocker
-             FROM q job
-             WHERE job.kind = ?1 AND job.status IN (0, 1) AND job.run_at <= ?2
-             ORDER BY job.id",
-        )
-        .bind::<Text, _>(kind)
-        .bind::<BigInt, _>(now)
-        .load(conn)
-        .await?;
-        Ok(due.into_iter().map(|job| (job.id, job.blocker)).collect())
+    ) -> QueryResult<Vec<super::WaitingRow>> {
+        q::table
+            .filter(unfinished())
+            .filter(q::status.eq(1).or(q::run_at.le(now)).or(q::attempts.gt(0)))
+            .select((
+                q::id,
+                q::topic,
+                q::status.eq(1),
+                q::kind.eq(kind).and(q::run_at.le(now)),
+            ))
+            .load(conn)
+            .await
     }
 
     /// Marks job `id` skipped at `now`, giving way to `holder`.
@@ -375,5 +379,40 @@ pub(crate) mod db {
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
             .load(conn)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tasks::{Claim, OnLock};
+
+    #[test]
+    fn selection_preserves_storage_keys_and_requires_a_readable_topic_to_block() {
+        let row = |id, topic: &str, candidate| {
+            WaitingRow {
+                id,
+                topic: topic.to_owned(),
+                running: false,
+                candidate,
+            }
+            .into()
+        };
+        let claim = Claim {
+            kind: "work",
+            limit: 2,
+            on_lock: OnLock::Skip,
+            now: 0,
+            until: 10,
+        };
+        let selection = claim.select(vec![
+            row(-1, "a", false),
+            row(1, "b.", false),
+            row(2, "a.wallet", true),
+            row(3, "b.wallet", true),
+            row(4, "c.", true),
+        ]);
+        assert_eq!(selection.skip, [(2, -1)]);
+        assert_eq!(selection.lease, [3, 4]);
     }
 }
