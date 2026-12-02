@@ -119,6 +119,11 @@ pub(crate) mod db {
     use super::{Filter, Task};
     use crate::models::schema::q;
 
+    /// SQLite matches this literal predicate to the partial indexes on `q`.
+    fn unfinished() -> diesel::expression::SqlLiteral<Bool> {
+        diesel::dsl::sql("q.status IN (0, 1)")
+    }
+
     /// Inserts `task` stamped `now`; its id, the next place in line.
     pub(crate) async fn insert(conn: &mut Conn, task: &Task, now: i64) -> QueryResult<i64> {
         diesel::insert_into(q::table)
@@ -137,7 +142,7 @@ pub(crate) mod db {
         q::table
             .filter(q::kind.eq(kind))
             .filter(q::topic.eq(topic))
-            .filter(q::status.eq_any([0, 1]))
+            .filter(unfinished())
             .select(q::id)
             .first(conn)
             .await
@@ -168,7 +173,7 @@ pub(crate) mod db {
     pub(crate) async fn any_due(conn: &mut Conn, kind: &str, now: i64) -> QueryResult<bool> {
         let due = q::table
             .filter(q::kind.eq(kind))
-            .filter(q::status.eq_any([0, 1]))
+            .filter(unfinished())
             .filter(q::run_at.le(now));
         diesel::select(diesel::dsl::exists(due))
             .get_result(conn)
@@ -180,6 +185,7 @@ pub(crate) mod db {
     pub(crate) async fn expire(conn: &mut Conn, kind: &str, now: i64) -> QueryResult<usize> {
         let unleased = q::status.eq(0).or(q::status.eq(1).and(q::run_at.le(now)));
         let past = q::table
+            .filter(unfinished())
             .filter(q::kind.eq(kind))
             .filter(q::deadline.lt(now))
             .filter(unleased);
