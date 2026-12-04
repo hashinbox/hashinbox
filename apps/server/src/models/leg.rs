@@ -828,16 +828,19 @@ pub(crate) mod db {
         leg::table.insert_all(conn, rows).await
     }
 
-    /// Deletes the legs of transaction `transaction` of any block but
-    /// `block`, or none (pending): it is mined in `block` now.
+    /// Deletes the legs of `transactions` of any block but `block`, or none
+    /// (pending): they are mined in `block` now. In one statement.
     pub(crate) async fn delete_moved(
         conn: &mut Conn,
         block: impl AsRef<str>,
-        transaction: impl AsRef<str>,
+        transactions: &[&str],
     ) -> QueryResult<usize> {
+        if transactions.is_empty() {
+            return Ok(0);
+        }
         diesel::delete(
             leg::table
-                .filter(leg::transaction.eq(transaction.as_ref()))
+                .filter(leg::transaction.eq_any(transactions))
                 .filter(leg::block.is_null().or(leg::block.ne(block.as_ref()))),
         )
         .execute(conn)

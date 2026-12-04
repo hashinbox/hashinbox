@@ -7,8 +7,8 @@ use base::{Block as BaseBlock, Network};
 use dsql::Conn;
 
 use crate::models::{
-    Block, block, leg, market_candle_1h::MarketCandles1hExchangeAssetMapCached, network_asset,
-    transaction, transaction_index, wallet_index,
+    Block, NetworkAsset, block, leg, market_candle_1h::MarketCandles1hExchangeAssetMapCached,
+    network_asset, transaction, transaction_index, wallet_index,
 };
 
 /// One block as [`keep`] kept it: what its events (`index.block`,
@@ -31,7 +31,7 @@ pub(crate) struct Kept {
 /// block kept. A block conflicting with a kept one at
 /// its position fails the write ([`block::db::insert`]); links need no check:
 /// the run is linked, and the indexer reads forward from the last kept
-/// block.
+/// block. The network's assets are read once for the whole run.
 ///
 /// # Errors
 ///
@@ -44,10 +44,18 @@ pub(crate) async fn keep(
 ) -> error::Result<Vec<Kept>> {
     dsql::begin(conn, async |tx| {
         let mut kept = Vec::with_capacity(run.len());
+        let assets = match run.first() {
+            Some(base) => {
+                let network = &base.network;
+                network_asset::db::find_of_network(tx, network.chain.as_str(), &network.name)
+                    .await?
+            }
+            None => Vec::new(),
+        };
         for base in run {
             let mut block = Block::try_from(base)?;
             block::db::insert(tx, &mut block).await?;
-            kept.push(apply(tx, block, candles).await?);
+            kept.push(apply(tx, block, &assets, candles).await?);
         }
         Ok(kept)
     })
@@ -61,9 +69,10 @@ pub(crate) async fn keep(
 ///    with their legs of the wallet indexes behind it too ([`Block::keep`]);
 /// 2. its legs of the wallet indexes its legs are of are deleted (a block
 ///    kept again writes them again);
-/// 3. each transaction's row is upserted and its legs of no block or
-///    another one (pending, or mined before a reorg) deleted; then the legs
-///    are valued at their assets' latest prices in `candles`
+/// 3. each transaction's row is upserted, then their legs of no block or
+///    another one (pending, or mined before a reorg) deleted in one
+///    statement; then the legs are valued, `assets` being the network's, at
+///    their assets' latest prices in `candles`
 ///    ([`leg::Legs::price`]) and appended to their indexes'
 ///    ([`leg::db::append`]).
 ///
@@ -73,6 +82,7 @@ pub(crate) async fn keep(
 async fn apply(
     conn: &mut Conn,
     mut block: Block,
+    assets: &[NetworkAsset],
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> error::Result<Kept> {
     let transactions = block.transactions.len();
@@ -91,10 +101,10 @@ async fn apply(
     leg::db::delete_in(conn, &block.id, block.position, &legs.indexes()).await?;
     for transaction in &block.transactions {
         transaction::db::upsert(conn, transaction).await?;
-        leg::db::delete_moved(conn, &block.id, &transaction.id).await?;
     }
-    let assets = network_asset::db::find_of_network(conn, &block.chain, &block.network).await?;
-    legs.price(&assets, candles)?;
+    let ids: Vec<&str> = block.transactions.iter().map(|t| t.id.as_ref()).collect();
+    leg::db::delete_moved(conn, &block.id, &ids).await?;
+    legs.price(assets, candles)?;
     leg::db::append(conn, &mut legs, block.position).await?;
     Ok(Kept {
         position: block.position,

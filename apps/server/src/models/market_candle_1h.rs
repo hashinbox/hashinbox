@@ -100,19 +100,7 @@ impl MarketCandles1h {
     /// or the mean of the two middle ones; a close that does not decode is
     /// left out. `None` when none.
     pub(crate) fn close(&self, asset: &str) -> Option<Decimal> {
-        let of_asset = self.iter().filter(|candle| candle.asset == asset);
-        let newest = of_asset.clone().map(|candle| candle.start).max()?;
-        let newest = of_asset.filter(|candle| candle.start == newest);
-        let mut closes: Vec<Decimal> = newest
-            .filter_map(|candle| candle.close.parse().ok())
-            .collect();
-        closes.sort_unstable();
-        let middle = closes.len() / 2;
-        match closes.len() {
-            0 => None,
-            n if n % 2 == 1 => Some(closes.swap_remove(middle)),
-            _ => (&closes[middle - 1] + &closes[middle]).checked_div(&Decimal::from(2_u64)),
-        }
+        median_close(self.iter().filter(|candle| candle.asset == asset))
     }
 
     /// `quote` into its market's candle of its hour (opened if new); that
@@ -125,6 +113,23 @@ impl MarketCandles1h {
         let at = self.0.len();
         self.0.push(MarketCandle1h::open(quote));
         &self.0[at]
+    }
+}
+
+/// The median close of `candles` (one asset's) of their newest hour
+/// ([`MarketCandles1h::close`]).
+fn median_close<'a>(candles: impl Iterator<Item = &'a MarketCandle1h> + Clone) -> Option<Decimal> {
+    let newest = candles.clone().map(|candle| candle.start).max()?;
+    let newest = candles.filter(|candle| candle.start == newest);
+    let mut closes: Vec<Decimal> = newest
+        .filter_map(|candle| candle.close.parse().ok())
+        .collect();
+    closes.sort_unstable();
+    let middle = closes.len() / 2;
+    match closes.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(closes.swap_remove(middle)),
+        _ => (&closes[middle - 1] + &closes[middle]).checked_div(&Decimal::from(2_u64)),
     }
 }
 
@@ -200,7 +205,8 @@ impl MarketCandles1hExchangeAssetMap {
     /// `asset`'s price: the median close of the markets' newest hour of it
     /// ([`MarketCandles1h::close`]).
     pub(crate) fn close(&self, asset: &str) -> Option<Decimal> {
-        self.collection().close(asset)
+        let of_asset = self.0.values().filter_map(|market| market.0.get(asset));
+        median_close(of_asset.flat_map(|candles| candles.iter()))
     }
 }
 
