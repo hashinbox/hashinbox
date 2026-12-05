@@ -21,6 +21,13 @@ pub(crate) struct MarketQuote {
     pub(crate) last_at: Option<i64>,
 }
 
+impl MarketQuote {
+    /// Creates a new MarketQuote instance.
+    pub(crate) fn new(name: String, feed: bool, updated_at: i64, last_at: Option<i64>) -> Self {
+        Self { name, feed, updated_at, last_at }
+    }
+}
+
 /// The quote statements.
 pub(crate) mod db {
     use diesel::{
@@ -32,6 +39,11 @@ pub(crate) mod db {
 
     use super::MarketQuote;
     use crate::models::schema::{market, market_candle_1h};
+
+    /// Builds the select query.
+    fn build_select() -> market::BoxedQuery<'static, Backend, (Text, Bool, BigInt, Nullable<BigInt>)> {
+        select()
+    }
 
     /// A market's columns and its newest candle's `updated_at`.
     fn select() -> market::BoxedQuery<'static, Backend, (Text, Bool, BigInt, Nullable<BigInt>)> {
@@ -46,7 +58,7 @@ pub(crate) mod db {
 
     /// Every market, by name.
     pub(crate) async fn find_all(conn: &mut Conn) -> QueryResult<Vec<MarketQuote>> {
-        select().order(market::name).load(conn).await
+        build_select().order(market::name).load(conn).await
     }
 
     /// Market `name`; not found unless kept.
