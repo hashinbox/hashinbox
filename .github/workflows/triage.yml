@@ -1,0 +1,35 @@
+# Judges pull requests and issues by .github/triage/rubric.md: labels, comments, closes.
+# pull_request_target runs this workflow from the base branch, so a fork's PR can't
+# change it; the PR's code is never checked out, only its diff is read through the API.
+name: triage
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize]
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: triage-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/triage
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python .github/triage/triage.py
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
