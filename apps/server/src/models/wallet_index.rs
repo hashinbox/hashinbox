@@ -10,7 +10,6 @@ use diesel::{
     expression::AsExpression,
     prelude::*,
     sql_types::{BigInt, Nullable, Text},
-    sqlite::Sqlite,
 };
 use error::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -224,11 +223,11 @@ impl WalletIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use dsql::{Conn, prelude::RunQueryDsl};
+    use dsql::{Backend, Conn, prelude::RunQueryDsl};
 
     /// One `wallet_index` row.
     #[derive(Queryable, Selectable, Insertable)]
-    #[diesel(table_name = wallet_index, check_for_backend(Sqlite))]
+    #[diesel(table_name = wallet_index, check_for_backend(Backend))]
     pub(crate) struct Row {
         id: WalletIndexId,
         wallet_id: WalletId,
@@ -268,7 +267,7 @@ pub(crate) mod db {
     /// one object of a wallet read's `indexes` (SQLite builds the same fields
     /// as JSON).
     #[derive(Queryable, QueryableByName, Selectable, Deserialize)]
-    #[diesel(table_name = wallet_index_with_balance, check_for_backend(Sqlite))]
+    #[diesel(table_name = wallet_index_with_balance, check_for_backend(Backend))]
     pub(crate) struct IndexRow {
         id: WalletIndexId,
         wallet_id: WalletId,
@@ -844,7 +843,7 @@ pub(crate) mod db {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) async fn find_by_ids(
         conn: &mut Conn,
         network: &Network,

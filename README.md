@@ -83,6 +83,32 @@ cd apps/server/ui && npx vite         # the dashboard, proxying the API
 
 Open <http://localhost:5173/>.
 
+### PostgreSQL initialization (in progress)
+
+The default build remains SQLite. The `pg` build currently supports initialization,
+settings and the market catalogue, not `serve`. `migration` initializes an empty
+database/schema; it does not upgrade or reseed existing data.
+
+For manual initialization, create an empty PG database named `hashinbox_init`
+with your local PostgreSQL role, then run:
+
+```bash
+HASHINBOX_DB='postgresql://localhost/hashinbox_init' \
+cargo run -p hashinbox --no-default-features --features pg -- migration
+```
+
+For model tests, create a separate empty, disposable database named `hashinbox_test`.
+Do not point tests at the database initialized above: tests initialize the selected
+schema themselves and drop their two tables afterward.
+
+```bash
+HASHINBOX_TEST_DATABASE_URL='postgresql://localhost/hashinbox_test' \
+cargo test -p hashinbox --no-default-features --features pg
+```
+
+Adjust connection strings for your local role and authentication. The current PG
+connector uses `NoTls`: use a local socket/loopback connection or a trusted encrypted
+tunnel. TLS-required servers are not yet supported.
 
 ## Roadmap
 

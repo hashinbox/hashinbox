@@ -96,12 +96,3 @@ VALUES
     ('tron', 'nile', 'https://nile.trongrid.io', 0),
     ('tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
     ('tron', 'mainnet', 'https://api.trongrid.io', 1);
-
--- Every market implementation, its price feed on.
-INSERT INTO market (name, feed, updated_at)
-VALUES
-    ('binance', 1, 0),
-    ('bitstamp', 1, 0),
-    ('coinbase', 1, 0),
-    ('coingecko', 1, 0),
-    ('kraken', 1, 0);

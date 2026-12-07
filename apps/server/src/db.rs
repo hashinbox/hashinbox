@@ -1,16 +1,21 @@
-//! The one SQLite file as one bounded pool ([`Db`], over `dsql`): the
-//! pragmas and SQL functions every connection has, and executing schemas.
-//! It knows no model, no schema and no queue; anything may use it.
+//! The build's database as one bounded pool ([`Db`], over `dsql`), with
+//! application connection setup and the selected initial schema.
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
-//! it. There are no migrations: a new file gets the schema once
-//! ([`Db::open_or_create`]).
+//! it. SQLite `serve` initializes new files; `migration` initializes a schema
+//! with no existing relations. PG currently provides settings and the market
+//! catalogue only.
 
+#[cfg(feature = "sqlite")]
 use std::{path::Path, sync::Arc, time::Duration};
 
-use diesel::{connection::SimpleConnection as _, prelude::*};
-use error::{Context as _, Kind, Wrap as _};
+#[cfg(feature = "sqlite")]
+use diesel::{QueryResult, SqliteConnection, connection::SimpleConnection as _};
+use error::Context as _;
+#[cfg(feature = "sqlite")]
+use error::{Kind, Wrap as _};
 
+dsql::sqlite! {
 /// How long a statement waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,6 +24,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 fn on_connect(connection: &mut SqliteConnection) -> QueryResult<()> {
     connection.batch_execute("PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY;")?;
     register(connection)
+}
 }
 
 diesel::define_sql_function! {
@@ -56,6 +62,7 @@ diesel::define_sql_function! {
     ) -> diesel::sql_types::Bool;
 }
 
+dsql::sqlite! {
 /// `SUM_DECIMAL`'s running sum: `None` once a value does not decode.
 struct SumDecimal(Option<base::Decimal>);
 
@@ -109,8 +116,9 @@ pub(crate) fn register(connection: &mut SqliteConnection) -> QueryResult<()> {
         },
     )
 }
+}
 
-/// The one SQLite file's bounded pool. Clones share the pool.
+/// The selected database's bounded pool. Clones share the pool.
 #[derive(Clone)]
 pub(crate) struct Db {
     pool: dsql::Pool,
@@ -133,12 +141,14 @@ impl Db {
     ///
     /// When the path is relative, the file is not readable, its folder is
     /// not created, the pool does not open or the schema does not apply.
+    #[cfg(feature = "sqlite")]
     pub(crate) async fn open_or_create(path: &Path) -> error::Result<Self> {
         error::ensure!(
             path.is_absolute(),
             InvalidArgument,
             "sqlite path must be absolute"
         );
+        let url = path.to_str().context("sqlite path is not UTF-8")?;
         let new = match std::fs::metadata(path) {
             Ok(file) => file.len() == 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -147,47 +157,97 @@ impl Db {
             ),
         };
         if !new {
-            return Self::open(path);
+            return Self::open(url);
         }
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)
-                .wrap(Kind::Unavailable)
-                .context("sqlite folder was not created")?;
-        }
-        let db = Self::open(path)?;
+        let db = Self::open(url)?;
         db.migrate().await?;
         tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
         Ok(db)
     }
 
-    /// Opens or creates the SQLite file at `path`; applies no schema.
+    /// Opens this build's database without applying a schema. SQLite takes an
+    /// absolute file path; PG takes a connection string.
     ///
     /// # Errors
     ///
     /// When the pool does not open.
-    fn open(path: &Path) -> error::Result<Self> {
-        let url = path.to_str().context("sqlite path is not UTF-8")?;
+    pub(crate) fn open(url: &str) -> error::Result<Self> {
+        error::ensure!(
+            !url.trim().is_empty(),
+            InvalidArgument,
+            "database connection must not be empty"
+        );
+        #[cfg(feature = "sqlite")]
+        {
+            let path = Path::new(url);
+            error::ensure!(
+                path.is_absolute(),
+                InvalidArgument,
+                "sqlite path must be absolute"
+            );
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)
+                    .wrap(Kind::Unavailable)
+                    .context("sqlite folder was not created")?;
+            }
+        }
         let size = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
         let mut config = dsql::Config::new(url);
         config.max_size = size;
-        config.busy_timeout = BUSY_TIMEOUT;
-        config.on_connect = Some(Arc::new(on_connect));
-        let pool = dsql::Pool::open(config).context("sqlite pool did not open")?;
+        #[cfg(feature = "sqlite")]
+        {
+            config.busy_timeout = BUSY_TIMEOUT;
+            config.on_connect = Some(Arc::new(on_connect));
+        }
+        let pool = dsql::Pool::open(config).context("database pool did not open")?;
         Ok(Self { pool })
     }
 
-    /// Creates the schema (`apps/server/init.sql`) and its starting rows
-    /// (`apps/server/seed.sql`) in one write on this (new) file.
+    /// Initializes a database schema that has no existing relations, applying
+    /// this build's schema and seed in one write. It does not upgrade or reseed
+    /// an existing database.
     ///
     /// # Errors
     ///
-    /// When the schema or the rows do not apply.
-    async fn migrate(&self) -> error::Result<()> {
-        use dsql::prelude::SimpleAsyncConnection as _;
+    /// When the database schema already contains relations, or schema/seed
+    /// application fails.
+    pub(crate) async fn migrate(&self) -> error::Result<()> {
+        use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
+
+        #[derive(diesel::QueryableByName)]
+        struct Occupied {
+            #[diesel(sql_type = diesel::sql_types::Bool)]
+            value: bool,
+        }
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            tx.batch_execute(include_str!("../init.sql")).await?;
-            tx.batch_execute(include_str!("../seed.sql")).await
+            let occupied: Occupied = diesel::sql_query(dsql::choose(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema) AS value",
+                "
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class AS relation
+                    JOIN pg_catalog.pg_namespace AS namespace
+                      ON namespace.oid = relation.relnamespace
+                    WHERE namespace.nspname = current_schema()
+                ) AS value",
+            ))
+            .get_result(tx)
+            .await?;
+            error::ensure!(
+                !occupied.value,
+                InvalidArgument,
+                "database schema already contains relations; migration only initializes an empty schema"
+            );
+            tx.batch_execute(dsql::choose(
+                include_str!("../init.lite.sql"),
+                include_str!("../init.pg.sql"),
+            ))
+            .await?;
+            #[cfg(feature = "sqlite")]
+            tx.batch_execute(include_str!("../seed.sql")).await?;
+            tx.batch_execute(include_str!("../seed.markets.sql")).await?;
+            Ok::<_, error::Error>(())
         })
         .await?;
         Ok(())
@@ -202,11 +262,11 @@ impl Db {
         self.pool
             .conn()
             .await
-            .context("sqlite could not lend a connection")
+            .context("database could not lend a connection")
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use diesel::{prelude::*, sql_types::Text};
 

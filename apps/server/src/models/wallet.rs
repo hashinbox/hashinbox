@@ -225,9 +225,8 @@ pub(crate) mod db {
         dsl::sql,
         prelude::*,
         sql_types::{BigInt, Bool, Nullable, Text},
-        sqlite::Sqlite,
     };
-    use dsql::{Conn, Page, prelude::RunQueryDsl};
+    use dsql::{Backend, Conn, Page, prelude::RunQueryDsl};
     use error::ensure;
 
     use super::{Json, Secret, Wallet, WalletId, is_tag};
@@ -238,7 +237,7 @@ pub(crate) mod db {
 
     /// One `wallet` row: a [`Wallet`] with its key, without its indexes.
     #[derive(Queryable, QueryableByName, Selectable)]
-    #[diesel(table_name = wallet, check_for_backend(Sqlite))]
+    #[diesel(table_name = wallet, check_for_backend(Backend))]
     struct Row {
         id: WalletId,
         chain: String,

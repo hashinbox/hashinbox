@@ -1,6 +1,7 @@
 //! `trigger_run`: when a trigger's runs started, and the jobs each queued.
 
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 
 use ::trigger::Stats;
 
@@ -8,7 +9,7 @@ use super::{Json, schema::trigger_run};
 
 /// One run of a trigger.
 #[derive(Clone, Debug, Queryable, Selectable, Insertable)]
-#[diesel(table_name = trigger_run, check_for_backend(Sqlite))]
+#[diesel(table_name = trigger_run, check_for_backend(Backend))]
 pub(crate) struct TriggerRun {
     pub(crate) id: String,
     pub(crate) trigger: String,

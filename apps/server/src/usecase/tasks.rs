@@ -118,7 +118,7 @@ impl Store for Sqlite {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use serde_json::json;
     use tasks::{Status, Topic, testing::claim};

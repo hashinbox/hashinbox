@@ -51,8 +51,8 @@ impl From<&NetworkAsset> for base::AssetConfig {
 /// The `network_asset` table's own statements (its rows are read with their
 /// network, `network::db`).
 pub(crate) mod db {
-    use diesel::{prelude::*, sqlite::Sqlite};
-    use dsql::{Conn, InsertAll as _, prelude::RunQueryDsl};
+    use diesel::prelude::*;
+    use dsql::{Backend, Conn, InsertAll as _, prelude::RunQueryDsl};
     use error::Wrap as _;
 
     use super::{NetworkAsset, NetworkAssetKind};
@@ -60,7 +60,7 @@ pub(crate) mod db {
 
     /// One `network_asset` row but its network.
     #[derive(Queryable, Selectable)]
-    #[diesel(table_name = network_asset, check_for_backend(Sqlite))]
+    #[diesel(table_name = network_asset, check_for_backend(Backend))]
     struct Row {
         asset: String,
         kind: String,

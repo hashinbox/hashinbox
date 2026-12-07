@@ -135,7 +135,7 @@ impl Index {
     }
 
     /// Its steps cut at `step` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) const fn with_step(mut self, step: Duration) -> Self {
         self.step = step;
         self

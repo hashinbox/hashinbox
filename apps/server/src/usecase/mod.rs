@@ -32,7 +32,7 @@ pub(crate) mod workers;
 
 pub(crate) use networks::{Chains, Networks};
 pub(crate) use nodes::Open;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) use nodes::http;
 pub(crate) use transport::{NO_ENABLED_ENDPOINT, Served, Transport};
 

@@ -2,12 +2,9 @@
 //! (its file and its binding), each flag with
 //! an environment fallback. Everything else is in the database.
 
-use std::{
-    env,
-    error::Error,
-    net::SocketAddr,
-    path::{self, PathBuf},
-};
+#[cfg(feature = "sqlite")]
+use std::path::{self, PathBuf};
+use std::{env, error::Error, net::SocketAddr};
 
 use error::{Context as _, Kind, Wrap as _, bail, ensure};
 
@@ -47,17 +44,24 @@ pub(crate) struct Cli {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Run the server; a new database file is created first.
+    /// Run the server (currently supported by the SQLite build).
     Serve(Serve),
+    /// Initialize this build's schema and seed in an empty database.
+    Migration(Storage),
 }
 
-/// The database file.
+/// The selected build's database connection.
 #[derive(clap::Args)]
 pub(crate) struct Storage {
     /// The SQLite file; a relative path resolves against the working
     /// directory.
+    #[cfg(feature = "sqlite")]
     #[arg(long, env = "HASHINBOX_DB", default_value = ".data/hashinbox.db")]
     db: PathBuf,
+    /// The PostgreSQL connection string. The database must already exist.
+    #[cfg(feature = "pg")]
+    #[arg(long, env = "HASHINBOX_DB", hide_env_values = true)]
+    db: String,
 }
 
 /// `serve`'s flags.
@@ -122,6 +126,7 @@ impl Storage {
     /// # Errors
     ///
     /// When the path is empty or does not resolve.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn path(&self) -> error::Result<PathBuf> {
         error::ensure!(
             !self.db.as_os_str().is_empty(),
@@ -131,6 +136,31 @@ impl Storage {
         path::absolute(&self.db)
             .wrap(error::Kind::InvalidArgument)
             .context("storage path is not resolvable against the working directory")
+    }
+
+    /// The connection string for the selected backend, with SQLite paths made
+    /// absolute and PG connection strings left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// When a SQLite path cannot resolve or is not UTF-8, or PG input is empty.
+    pub(crate) fn url(&self) -> error::Result<String> {
+        #[cfg(feature = "sqlite")]
+        {
+            self.path()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| error::Error::invalid_argument("sqlite path is not UTF-8"))
+        }
+        #[cfg(feature = "pg")]
+        {
+            ensure!(
+                !self.db.trim().is_empty(),
+                InvalidArgument,
+                "database connection must not be empty"
+            );
+            Ok(self.db.clone())
+        }
     }
 }
 
@@ -190,6 +220,7 @@ impl Serve {
     /// # Errors
     ///
     /// A level that does not parse.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn stdout_subscriber(&self) -> Result<impl Subscriber + use<>, AnyError> {
         Ok(tracing_subscriber::registry().with(self.stdout()?))
     }

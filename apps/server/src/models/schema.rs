@@ -1,5 +1,5 @@
-//! Diesel's view of `init.sql`, written by hand to match it; `Db::open_or_create`
-//! executes the SQL files on a new file, nothing here creates a table.
+//! Diesel's declarations for `init.lite.sql` and the tables ported to
+//! `init.pg.sql`. `Db::migrate` executes SQL; nothing here creates a table.
 
 diesel::table! {
     block (id) {

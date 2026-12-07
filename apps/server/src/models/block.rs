@@ -8,8 +8,8 @@ use diesel::{
     expression::AsExpression,
     prelude::*,
     sql_types::{BigInt, Text},
-    sqlite::Sqlite,
 };
+use dsql::Backend;
 
 use super::{
     Id, IdError, Leg, id::typed_id, int, leg::Legs, schema::block, transaction::Transaction, uint,
@@ -63,7 +63,7 @@ fn hex_text<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, 
 /// kept transactions in block order and its kept rewards, which are never
 /// read back into it.
 #[derive(Clone, Debug, Insertable, serde::Serialize, utoipa::ToSchema)]
-#[diesel(table_name = block, check_for_backend(Sqlite))]
+#[diesel(table_name = block, check_for_backend(Backend))]
 pub(crate) struct Block {
     /// `{chain}.{network}.{hash}`.
     #[schema(value_type = String)]
@@ -251,7 +251,7 @@ pub(crate) mod db {
 
     /// One `block` row.
     #[derive(Queryable, QueryableByName, Selectable)]
-    #[diesel(table_name = block, check_for_backend(Sqlite))]
+    #[diesel(table_name = block, check_for_backend(Backend))]
     struct Row {
         id: BlockId,
         chain: String,

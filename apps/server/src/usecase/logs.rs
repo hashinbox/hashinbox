@@ -94,7 +94,7 @@ impl Feed {
     }
 
     /// A listener of every entry from now on.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Log> {
         let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         held.sender.subscribe()

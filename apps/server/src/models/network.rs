@@ -160,8 +160,8 @@ impl From<&Network> for base::NetworkConfig {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use diesel::{prelude::*, sqlite::Sqlite};
-    use dsql::{Conn, prelude::RunQueryDsl};
+    use diesel::prelude::*;
+    use dsql::{Backend, Conn, prelude::RunQueryDsl};
 
     use crate::models::{
         Endpoint, EndpointFailure, EndpointStats, Json, int, network_asset,
@@ -171,7 +171,7 @@ pub(crate) mod db {
 
     /// One `network_state` row as the file holds it.
     #[derive(Queryable, Selectable)]
-    #[diesel(table_name = network_state, check_for_backend(Sqlite))]
+    #[diesel(table_name = network_state, check_for_backend(Backend))]
     struct Row {
         chain: String,
         network: String,

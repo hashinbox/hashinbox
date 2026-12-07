@@ -57,6 +57,7 @@ fn quoted(market: &'static str, prices: BTreeMap<String, Decimal>) -> Vec<Quote>
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "sqlite")]
     use std::{
         sync::{
             Arc,
@@ -65,8 +66,11 @@ pub(crate) mod tests {
         time::Duration,
     };
 
+    #[cfg(feature = "sqlite")]
     use super::{Error, Market, quoted};
-    use crate::models::{NetworkAsset, market::Quote, network_asset::NetworkAssetKind};
+    #[cfg(feature = "sqlite")]
+    use crate::models::market::Quote;
+    use crate::models::{NetworkAsset, network_asset::NetworkAssetKind};
 
     /// A native asset of each of `tickers`.
     pub(crate) fn assets(tickers: &[&str]) -> Vec<NetworkAsset> {
@@ -83,6 +87,7 @@ pub(crate) mod tests {
 
     /// A market quoting `price` for every asset, or failing when `None`;
     /// counts its asks.
+    #[cfg(feature = "sqlite")]
     pub(crate) struct Fixed {
         pub(crate) name: &'static str,
         pub(crate) price: Option<&'static str>,
@@ -90,6 +95,7 @@ pub(crate) mod tests {
         pub(crate) asked: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "sqlite")]
     impl Fixed {
         pub(crate) fn new(name: &'static str, price: Option<&'static str>) -> Self {
             Self {
@@ -101,6 +107,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[async_trait::async_trait]
     impl Market for Fixed {
         fn name(&self) -> &'static str {
