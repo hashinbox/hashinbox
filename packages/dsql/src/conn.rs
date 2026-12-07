@@ -1,5 +1,10 @@
 //! The backend's connection and the pool lending it.
 
+#[cfg(feature = "pg")]
+mod pg;
+#[cfg(all(test, feature = "pg"))]
+mod tests;
+
 #[cfg(feature = "sqlite")]
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,6 +92,9 @@ impl Pool {
     /// has `SUM_DECIMAL` (feature `decimal`), then runs
     /// [`Config::on_connect`].
     ///
+    /// PostgreSQL pool setup does not emit Diesel's connection-establishment
+    /// instrumentation events.
+    ///
     /// # Errors
     ///
     /// Internal when the pool cannot be built.
@@ -99,6 +107,13 @@ impl Pool {
             let (busy, hook) = (config.busy_timeout, config.on_connect.clone());
             manager.custom_setup =
                 Box::new(move |url| Box::pin(sqlite::connect(url.to_owned(), busy, hook.clone())));
+        }
+        #[cfg(feature = "pg")]
+        {
+            // TODO: Before PG serve, bound DNS/TCP/TLS/auth/session setup end to end;
+            // wait_timeout only bounds waiting for a pool slot.
+            let tls = pg::tls_connector().wrap(error::Kind::Internal)?;
+            manager.custom_setup = Box::new(move |url| Box::pin(pg::connect(url, tls.clone())));
         }
         let manager = AsyncDieselConnectionManager::new_with_config(config.url, manager);
         let pool = deadpool::Pool::builder(manager)

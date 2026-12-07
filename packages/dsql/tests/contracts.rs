@@ -1,9 +1,10 @@
 //! Persistence contracts on real connections, built separately for each backend.
 //!
 //! SQLite uses private temporary files. PG requires `DSQL_TEST_DATABASE_URL` to a
-//! test database where the user may create schemas; each test owns a private
-//! schema, used by every connection it borrows. Cleanup is attempted after
-//! failures and panics; unconfirmed creation is reported for manual inspection.
+//! test database where the user may create schemas. The PG transport probe only
+//! reads a catalog view. Each other PG test uses a private schema on every
+//! connection it borrows. Cleanup is attempted after failures and panics;
+//! unconfirmed creation is reported for manual inspection.
 
 use std::{panic::AssertUnwindSafe, time::Duration};
 
@@ -414,6 +415,45 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
         Ok(())
     })
     .await;
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn pg_ssl_mode_controls_transport() {
+    use diesel::sql_types::Bool;
+    use tokio_postgres::config::SslMode;
+
+    #[derive(QueryableByName)]
+    struct Transport {
+        #[diesel(sql_type = Bool)]
+        ssl: bool,
+    }
+
+    let url = std::env::var("DSQL_TEST_DATABASE_URL")
+        .expect("set DSQL_TEST_DATABASE_URL to a disposable PostgreSQL test database");
+    let ssl_mode = url
+        .parse::<tokio_postgres::Config>()
+        .unwrap()
+        .get_ssl_mode();
+    let pool = Pool::open(Config::new(url)).unwrap();
+    let transport = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut conn = pool
+            .conn()
+            .await
+            .unwrap_or_else(|error| panic!("open transport probe connection: {error:#}"));
+        diesel::sql_query("SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()")
+            .get_result::<Transport>(&mut conn)
+            .await
+            .expect("read the negotiated transport")
+    })
+    .await
+    .expect("timed out opening the connection or reading pg_stat_ssl");
+
+    match ssl_mode {
+        SslMode::Require => assert!(transport.ssl, "required TLS was not negotiated"),
+        SslMode::Disable => assert!(!transport.ssl, "disabled TLS was negotiated"),
+        _ => {} // Prefer allows either; the server decides whether to offer TLS.
+    }
 }
 
 #[cfg(feature = "pg")]
