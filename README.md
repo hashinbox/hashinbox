@@ -83,6 +83,56 @@ cd apps/server/ui && npx vite         # the dashboard, proxying the API
 
 Open <http://localhost:5173/>.
 
+### PostgreSQL connections in `dsql`
+
+The application uses SQLite. The `dsql` package's `pg` feature opens PostgreSQL
+connections with verified TLS support. Build that package with
+`--no-default-features --features pg`; its SQLite and PostgreSQL backends are
+mutually exclusive.
+
+By default, PostgreSQL has separate 5-second deadlines for waiting for a pool
+slot and for opening and setting up a new connection, not one 5-second total
+checkout budget. Neither limits queries after the pool lends the connection.
+
+Adjust connection strings for your role and authentication. Set `sslmode` in the URL:
+
+- `require`: use for remote PostgreSQL. It refuses plaintext, validates the
+  server's certificate chain against the platform's trust roots, and checks that
+  the certificate matches the URL hostname.
+- `prefer` (default): tries TLS, but allows plaintext if the server does not
+  offer TLS. A TLS verification error fails that connection attempt instead of
+  downgrading it to plaintext.
+- `disable`: use a plaintext connection, e.g. for local development.
+
+The connector does not accept `sslnegotiation=direct`. Omit `sslnegotiation`
+or set `sslnegotiation=postgres` to use PostgreSQL's standard TLS negotiation.
+
+For a private CA, install its root in the system trust store. On Linux,
+`SSL_CERT_FILE=/path/to/ca.pem` overrides the system trust store with a PEM bundle.
+Use the hostname from the server certificate in the URL. To exercise TLS with
+the database contract tests, point them at a TLS-enabled, disposable PostgreSQL
+database where the test role can create schemas:
+
+```bash
+SSL_CERT_FILE=/path/to/ca.pem \
+DSQL_TEST_DATABASE_URL='postgresql://db.example.com/dsql_test?sslmode=require' \
+cargo test -p dsql --no-default-features --features pg,decimal
+```
+
+After that passes, use the same server and URL hostname on Linux. The test
+server should also allow plaintext for the same role so the probe can detect a
+downgrade. Point the client at a valid PEM bundle containing only an unrelated
+CA and run the transport probe with `sslmode=prefer`:
+
+```bash
+env -u SSL_CERT_DIR SSL_CERT_FILE=/path/to/unrelated-ca.pem \
+DSQL_TEST_DATABASE_URL='postgresql://db.example.com/dsql_test?sslmode=prefer' \
+cargo test -p dsql --no-default-features --features pg,decimal --test contracts \
+  -- pg_ssl_mode_controls_transport --exact --nocapture
+```
+
+Expect a TLS certificate error such as `UnknownIssuer`. A passing probe, a
+timeout, or an unrelated connection error does not verify certificate rejection.
 
 ## Roadmap
 
