@@ -9,11 +9,11 @@ mod tests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use error::Wrap as _;
-
+use ::deadpool::managed::{PoolError, TimeoutType};
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod, deadpool,
 };
+use error::Wrap as _;
 
 /// A connection of the backend built: SQLite behind diesel-async's
 /// blocking wrapper (each query on Tokio's blocking pool).
@@ -50,11 +50,15 @@ pub struct Config {
     pub url: String,
     /// Connections open at most.
     pub max_size: usize,
-    /// How long [`Pool::conn`] waits for a free connection before it
+    /// How long [`Pool::conn`] waits for a free pool slot before it
     /// returns an error; a caller that holds one while asking for another
     /// fails instead of waiting forever. Needs Tokio's time driver
     /// (`enable_time`) on the runtime that asks.
     pub wait_timeout: Duration,
+    /// PostgreSQL: how long a new physical connection has to open and finish
+    /// session setup, separate from waiting for a free pool slot.
+    #[cfg(feature = "pg")]
+    pub create_timeout: Duration,
     /// SQLite: how long a statement waits for another connection's lock.
     #[cfg(feature = "sqlite")]
     pub busy_timeout: Duration,
@@ -64,14 +68,17 @@ pub struct Config {
 }
 
 impl Config {
-    /// `url`, at most 4 connections, waited for 5 s; SQLite waits 5 s for a
-    /// lock and runs nothing of the application's own on connect.
+    /// `url`, at most 4 connections, with up to 5 s to wait for a pool slot.
+    /// PostgreSQL allows 5 s to open and set up a new connection. SQLite waits
+    /// 5 s for a lock and runs nothing of the application's own on connect.
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             max_size: 4,
             wait_timeout: Duration::from_secs(5),
+            #[cfg(feature = "pg")]
+            create_timeout: Duration::from_secs(5),
             #[cfg(feature = "sqlite")]
             busy_timeout: Duration::from_secs(5),
             #[cfg(feature = "sqlite")]
@@ -81,8 +88,8 @@ impl Config {
 }
 
 /// The pool: connections opened as they are asked for, up to
-/// [`Config::max_size`], each waited for at most [`Config::wait_timeout`].
-/// Clones share it.
+/// [`Config::max_size`]. [`Config::wait_timeout`] bounds waiting for a free
+/// slot, not opening a new connection. Clones share the pool.
 #[derive(Clone)]
 pub struct Pool(deadpool::Pool<Conn>, Duration);
 
@@ -110,18 +117,17 @@ impl Pool {
         }
         #[cfg(feature = "pg")]
         {
-            // TODO: Before PG serve, bound DNS/TCP/TLS/auth/session setup end to end;
-            // wait_timeout only bounds waiting for a pool slot.
             let tls = pg::tls_connector().wrap(error::Kind::Internal)?;
             manager.custom_setup = Box::new(move |url| Box::pin(pg::connect(url, tls.clone())));
         }
         let manager = AsyncDieselConnectionManager::new_with_config(config.url, manager);
-        let pool = deadpool::Pool::builder(manager)
+        let builder = deadpool::Pool::builder(manager)
             .max_size(config.max_size)
             .wait_timeout(Some(config.wait_timeout))
-            .runtime(::deadpool::Runtime::Tokio1)
-            .build()
-            .wrap(error::Kind::Internal)?;
+            .runtime(::deadpool::Runtime::Tokio1);
+        #[cfg(feature = "pg")]
+        let builder = builder.create_timeout(Some(config.create_timeout));
+        let pool = builder.build().wrap(error::Kind::Internal)?;
         Ok(Self(pool, config.wait_timeout))
     }
 
@@ -129,13 +135,23 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// Unavailable when none is free within [`Config::wait_timeout`], or a
-    /// new connection does not open or set up.
+    /// Unavailable when no slot is free within [`Config::wait_timeout`], or a
+    /// new connection fails to open or finish setup. For PostgreSQL, the separate
+    /// `Config::create_timeout` bounds opening and setup.
     pub async fn conn(&self) -> error::Result<Pooled> {
         self.0.get().await.map_err(|error| {
             let message = match &error {
-                ::deadpool::managed::PoolError::Timeout(_) => {
+                PoolError::Timeout(TimeoutType::Wait) => {
                     format!("no connection within {:?}", self.1)
+                }
+                PoolError::Timeout(TimeoutType::Create) => {
+                    let duration = self.0.timeouts().create;
+                    match duration {
+                        Some(duration) => {
+                            format!("could not create a connection within {duration:?}")
+                        }
+                        None => format!("no connection: {error}"),
+                    }
                 }
                 error => format!("no connection: {error}"),
             };

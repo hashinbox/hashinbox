@@ -83,11 +83,15 @@ cd apps/server/ui && npx vite         # the dashboard, proxying the API
 
 Open <http://localhost:5173/>.
 
-### PostgreSQL initialization (in progress)
+### PostgreSQL initialization
 
 The default build remains SQLite. The `pg` build currently supports initialization,
 settings and the market catalogue, not `serve`. `migration` initializes an empty
 database/schema; it does not upgrade or reseed existing data.
+
+By default, PostgreSQL has separate 5-second deadlines for waiting for a pool
+slot and for opening and setting up a new connection, not one 5-second total
+checkout budget. Neither limits queries after the pool lends the connection.
 
 For manual initialization, create an empty PG database named `hashinbox_init`
 with your local PostgreSQL role, then run:
