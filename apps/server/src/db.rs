@@ -221,9 +221,9 @@ impl Db {
         }
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            let occupied: Occupied = diesel::sql_query(dsql::choose(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_schema) AS value",
-                "
+            let occupied: Occupied = diesel::sql_query(dsql::choose!(
+                [sqlite] => "SELECT EXISTS (SELECT 1 FROM sqlite_schema) AS value",
+                [pg] => "
                 SELECT EXISTS (
                     SELECT 1
                     FROM pg_catalog.pg_class AS relation
@@ -239,9 +239,9 @@ impl Db {
                 InvalidArgument,
                 "database schema already contains relations; migration only initializes an empty schema"
             );
-            tx.batch_execute(dsql::choose(
-                include_str!("../init.lite.sql"),
-                include_str!("../init.pg.sql"),
+            tx.batch_execute(dsql::choose!(
+                [sqlite] => include_str!("../init.lite.sql"),
+                [pg] => include_str!("../init.pg.sql"),
             ))
             .await?;
             #[cfg(feature = "sqlite")]

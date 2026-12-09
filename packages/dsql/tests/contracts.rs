@@ -1,10 +1,11 @@
-//! Persistence contracts on real connections, built separately for each backend.
+//! Backend selection and persistence contracts, built separately for each backend.
 //!
-//! SQLite uses private temporary files. PG requires `DSQL_TEST_DATABASE_URL` to a
-//! test database where the user may create schemas. The PG transport probe only
-//! reads a catalog view. Each other PG test uses a private schema on every
-//! connection it borrows. Cleanup is attempted after failures and panics;
-//! unconfirmed creation is reported for manual inspection.
+//! Persistence tests use real connections. SQLite uses private temporary files.
+//! PG requires `DSQL_TEST_DATABASE_URL` to a test database where the user may create
+//! schemas. The PG transport probe only reads a catalog view. Each other PG
+//! persistence test uses a private schema on every connection it borrows. Cleanup
+//! is attempted after failures and panics; unconfirmed creation is reported for
+//! manual inspection.
 
 use std::{panic::AssertUnwindSafe, time::Duration};
 
@@ -195,6 +196,23 @@ async fn set_number(conn: &mut Conn, value: i64) -> QueryResult<()> {
         .execute(conn)
         .await
         .map(drop)
+}
+
+#[test]
+fn choose_uses_the_built_backend() {
+    let value = dsql::choose!([sqlite] => "sqlite", [pg] => "pg");
+    dsql::sqlite! { assert_eq!(value, "sqlite"); }
+    dsql::pg! { assert_eq!(value, "pg"); }
+}
+
+#[test]
+fn choose_moves_only_the_selected_expression() {
+    let value = String::from("kept");
+    let selected = dsql::choose!(
+        [sqlite] => value,
+        [pg] => value,
+    );
+    assert_eq!(selected, "kept");
 }
 
 #[tokio::test]
@@ -399,9 +417,9 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
         let mut conn = db.conn().await;
         let oversized = format!("1{}", "0".repeat(Decimal::MAX_LEN));
         for value in ["NaN", "Infinity", "-Infinity", &oversized] {
-            let result = diesel::sql_query(dsql::choose(
-                "SELECT ?1 AS amount",
-                "SELECT CAST($1 AS monetary) AS amount",
+            let result = diesel::sql_query(dsql::choose!(
+                [sqlite] => "SELECT ?1 AS amount",
+                [pg] => "SELECT CAST($1 AS monetary) AS amount",
             ))
             .bind::<Text, _>(value)
             .get_result::<AmountValue>(&mut conn)

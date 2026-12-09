@@ -67,9 +67,9 @@ async fn initialization_and_selected_models_use_the_application_database() {
         .await
         .expect("pre-existing view remains")
         .value;
-    let tables = diesel::sql_query(dsql::choose(
-        "SELECT COUNT(*) AS value FROM sqlite_schema WHERE type = 'table'",
-        "
+    let tables = diesel::sql_query(dsql::choose!(
+        [sqlite] => "SELECT COUNT(*) AS value FROM sqlite_schema WHERE type = 'table'",
+        [pg] => "
         SELECT COUNT(*) AS value
         FROM pg_catalog.pg_class AS relation
         JOIN pg_catalog.pg_namespace AS namespace
