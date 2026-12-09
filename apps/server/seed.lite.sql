@@ -1,5 +1,5 @@
--- The networks a new file starts with (`Db::migrate` runs it after
--- `init.sql`, in the same write): their facts, assets and public endpoints.
+-- Initial SQLite data (`Db::migrate` runs it after `init.lite.sql`, in the
+-- same write): networks, assets, public endpoints and markets.
 -- Edit the rows to add, tune or disable a network; `settings` holds a
 -- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
 -- step (`batch`), which public nodes serve without rate-limiting. Ethereum
@@ -96,3 +96,12 @@ VALUES
     ('tron', 'nile', 'https://nile.trongrid.io', 0),
     ('tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
     ('tron', 'mainnet', 'https://api.trongrid.io', 1);
+
+-- Each implemented market starts with its feed on.
+INSERT INTO market (name, feed, updated_at)
+VALUES
+    ('binance', TRUE, 0),
+    ('bitstamp', TRUE, 0),
+    ('coinbase', TRUE, 0),
+    ('coingecko', TRUE, 0),
+    ('kraken', TRUE, 0);

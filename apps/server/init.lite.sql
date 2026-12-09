@@ -389,7 +389,7 @@ LEFT JOIN leg n ON n.id = (
 -- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
 -- `{tx}` filled in (NULL: none). `settings`, the chain's own knobs as a JSON
 -- object (fee limits, poll interval, ...); an absent key is the chain's
--- default. Seeded by `seed.sql`.
+-- default. Seeded by `seed.lite.sql`.
 CREATE TABLE network (
     chain                TEXT    NOT NULL,
     network              TEXT    NOT NULL,
@@ -424,7 +424,7 @@ CREATE TABLE network_asset (
 
 -- A source of market data, and later of swaps: one row per implementation
 -- (`usecase::market`: binance, kraken, coinbase, bitstamp, coingecko),
--- seeded (`seed.sql`). feed: the market job asks it for quotes
+-- seeded (`seed.lite.sql`). feed: the market job asks it for quotes
 -- (market_candle_1h); the user can turn one off. updated_at: Unix ms it was
 -- last changed.
 CREATE TABLE market (
@@ -478,7 +478,7 @@ CREATE TABLE network_index (
 
 -- One RPC node of a network: its URL (keys, headers and `rpc.` settings
 -- written in it), failing over by `position`, lowest first. Seeded by
--- `seed.sql`, changed by verified edits. `id` is an integer, unlike the
+-- `seed.lite.sql`, changed by verified edits. `id` is an integer, unlike the
 -- natural TEXT keys above: a URL holds dots and secrets.
 CREATE TABLE network_endpoint (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,

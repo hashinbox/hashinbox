@@ -244,9 +244,11 @@ impl Db {
                 [pg] => include_str!("../init.pg.sql"),
             ))
             .await?;
-            #[cfg(feature = "sqlite")]
-            tx.batch_execute(include_str!("../seed.sql")).await?;
-            tx.batch_execute(include_str!("../seed.markets.sql")).await?;
+            tx.batch_execute(dsql::choose!(
+                [sqlite] => include_str!("../seed.lite.sql"),
+                [pg] => include_str!("../seed.pg.sql"),
+            ))
+            .await?;
             Ok::<_, error::Error>(())
         })
         .await?;

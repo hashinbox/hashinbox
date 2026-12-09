@@ -1,4 +1,4 @@
--- Shared by both backends; each implemented market starts with its feed on.
+-- Each implemented market starts with its feed on.
 INSERT INTO market (name, feed, updated_at)
 VALUES
     ('binance', TRUE, 0),
