@@ -34,6 +34,11 @@ pub(super) async fn connect(url: &str, tls: MakeRustlsConnect) -> ConnectionResu
         ));
     }
     if config.get_ssl_mode() == SslMode::Disable {
+        // TODO: TLS handoff skips diesel's Start/Finish establishment events,
+        // query events remain. Native setup can preserve the callbacks for Disable.
+        // Pending decision: use preserving native establishment for `sslmode=disable`
+        // or explicitly accept the the loss of its establishment events.
+        // TLS-only API context: https://github.com/diesel-rs/diesel_async/discussions/184
         let (client, connection) = config.connect(NoTls).await.map_err(connect_error)?;
         Conn::try_from_client_and_connection(client, connection).await
     } else {

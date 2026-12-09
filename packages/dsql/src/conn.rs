@@ -47,6 +47,13 @@ pub type Pooled = deadpool::Object<Conn>;
 /// How [`Pool::open`] opens the database.
 pub struct Config {
     /// The database: a SQLite file path, or a Postgres URL.
+    ///
+    /// PostgreSQL defaults to `sslmode=prefer`, which permits plaintext if the
+    /// server does not offer TLS. `sslmode=require` refuses plaintext, while
+    /// `sslmode=disable` uses plaintext. Negotiated TLS verifies the certificate
+    /// chain and hostname against the platform trust roots. TLS handshake or
+    /// certificate errors never fall back to plaintext. `sslnegotiation=direct`
+    /// is rejected; omit it or use `sslnegotiation=postgres`.
     pub url: String,
     /// Connections open at most.
     pub max_size: usize,
@@ -97,10 +104,10 @@ impl Pool {
     /// The pool of `config`; opens no connection yet. Each SQLite connection
     /// runs `busy_timeout`, `journal_mode = WAL` and `foreign_keys = ON`,
     /// has `SUM_DECIMAL` (feature `decimal`), then runs
-    /// [`Config::on_connect`].
+    /// `Config::on_connect`.
     ///
-    /// PostgreSQL pool setup does not emit Diesel's connection-establishment
-    /// instrumentation events.
+    /// See [`Config::url`] for PostgreSQL TLS modes and trust. Pool setup does
+    /// not emit Diesel's connection-establishment instrumentation events on PG.
     ///
     /// # Errors
     ///
