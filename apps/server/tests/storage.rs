@@ -1660,6 +1660,31 @@ async fn spendable(db: &Db, id: &str) -> Decimal {
         .unwrap()
 }
 
+/// Alice and bob watched, and alice funded with 6 in block 0, confirmed.
+async fn alice_with_6(network: &Network) -> (Stores, Db, tempfile::TempDir) {
+    let (storage, db, directory) = seeded().await;
+    for name in ["alice", "bob"] {
+        watch(&storage, &address(network, name), 0).await;
+    }
+    let funding = payment(network, "f", "alice", 6, None);
+    BlockStore::insert(
+        &storage,
+        &run(network, vec![block(network, 0, 0, vec![funding])]),
+    )
+    .await
+    .unwrap();
+    confirm(&db, 0).await;
+    (storage, db, directory)
+}
+
+/// `legs` as pending transaction `txid`, not yet in a block.
+fn pending_of(network: &Network, txid: &str, legs: Vec<Leg>) -> Transaction {
+    let mut transaction = mined(network, txid, 0, legs);
+    transaction.state = TransactionState::Pending;
+    transaction.order = None;
+    transaction
+}
+
 /// A send to oneself holds what it sends until it lands: what
 /// comes back arrives only once it ran, so it backs nothing before. Of two
 /// the balance backs one of, the second is refused, and what the sender can
@@ -1669,24 +1694,10 @@ async fn a_self_send_holds_what_it_sends_so_a_second_one_is_refused_short() {
     use crate::models::transaction::Refused;
     let network = network();
     let alice = "bitcoin.regtest.alice.native";
-    let (storage, db, directory) = seeded().await;
-    for name in ["alice", "bob"] {
-        watch(&storage, &address(&network, name), 0).await;
-    }
-    let funding = payment(&network, "f", "alice", 6, None);
-    BlockStore::insert(
-        &storage,
-        &run(&network, vec![block(&network, 0, 0, vec![funding])]),
-    )
-    .await
-    .unwrap();
-    confirm(&db, 0).await;
+    let (_storage, db, directory) = alice_with_6(&network).await;
     let to_self = |txid: &str, spent: u32| {
         let legs = send(&network, "alice", "alice", 3, 1, coin(&network, "f", spent));
-        let mut transaction = mined(&network, txid, 0, legs);
-        transaction.state = TransactionState::Pending;
-        transaction.order = None;
-        transaction
+        pending_of(&network, txid, legs)
     };
     // 3 and its fee of 1 out; the 3 back in backs nothing yet.
     record(&db, &to_self("s1", 3)).await;
@@ -1713,18 +1724,7 @@ async fn a_send_with_change_takes_its_whole_input() {
     use crate::models::transaction::Refused;
     let network = network();
     let alice = "bitcoin.regtest.alice.native";
-    let (storage, db, _directory) = seeded().await;
-    for name in ["alice", "bob"] {
-        watch(&storage, &address(&network, name), 0).await;
-    }
-    let funding = payment(&network, "f", "alice", 6, None);
-    BlockStore::insert(
-        &storage,
-        &run(&network, vec![block(&network, 0, 0, vec![funding])]),
-    )
-    .await
-    .unwrap();
-    confirm(&db, 0).await;
+    let (storage, db, _directory) = alice_with_6(&network).await;
     // Spends the coin of `value` whole, as Bitcoin's legs are: 1 to bob, the
     // rest less a fee of 1 back to alice as a new coin.
     let with_change = |txid: &str, spent: Coin, value: u64| {
@@ -1749,10 +1749,7 @@ async fn a_send_with_change_takes_its_whole_input() {
                 amount: Decimal::from(1_u64),
             },
         ];
-        let mut transaction = mined(&network, txid, 0, legs);
-        transaction.state = TransactionState::Pending;
-        transaction.order = None;
-        transaction
+        pending_of(&network, txid, legs)
     };
     // The confirmed coin of 6: all of it is held until the change lands.
     record(&db, &with_change("a", coin(&network, "f", 0), 6)).await;
