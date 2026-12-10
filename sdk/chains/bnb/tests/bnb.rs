@@ -52,7 +52,7 @@ fn usdt() -> Asset {
     }
 }
 
-/// BSC mainnet as `seed.lite.sql` stores it, `settings` as given.
+/// BSC mainnet as `init.lite.sql` stores it, `settings` as given.
 fn stored(settings: Value) -> NetworkConfig {
     let asset = |asset: &str, kind, contract: Option<&str>, ticker: &str| AssetConfig {
         asset: asset.to_owned(),

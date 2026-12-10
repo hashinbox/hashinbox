@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::{
     config::{AnyError, Cli},
-    db::Db,
+    db::{Db, Storage},
     models::{Json, block::BlockId, market, setting},
 };
 
@@ -51,7 +51,10 @@ struct Count {
 #[tokio::test]
 async fn initialization_and_selected_models_use_the_application_database() {
     let (url, _directory) = database_url();
-    let empty = Db::open(&url).expect("empty application database");
+    let storage = Storage {
+        db: url.as_str().into(),
+    };
+    let empty = Db::open_pool(&storage).expect("empty application database");
     let mut conn = empty.conn().await.expect("empty database connection");
     conn.batch_execute("CREATE VIEW hashinbox_initialization_sentinel AS SELECT 'kept' AS marker;")
         .await
@@ -101,7 +104,7 @@ async fn initialization_and_selected_models_use_the_application_database() {
     crate::run(cli)
         .await
         .expect("initialize the empty database");
-    let db = Db::open(&url).expect("application database");
+    let db = Db::open(&storage).await.expect("application database");
 
     let outcome = AssertUnwindSafe(async {
         let mut writer = db.conn().await?;
@@ -168,10 +171,7 @@ async fn initialization_and_selected_models_use_the_application_database() {
 
         let repeated = Cli::try_parse_from(["hashinbox", "migration", "--db", &url])?;
         assert!(crate::run(repeated).await.is_err());
-        #[cfg(feature = "sqlite")]
-        let reopened = Db::open_or_create(std::path::Path::new(&url)).await?;
-        #[cfg(feature = "pg")]
-        let reopened = Db::open(&url)?;
+        let reopened = Db::open(&storage).await?;
         let mut conn = reopened.conn().await?;
         assert_eq!(setting::instance(&mut conn).await?, "Server \"β\"");
         assert!(!market::db::get(&mut conn, "kraken").await?.feed);
@@ -195,7 +195,7 @@ async fn initialization_and_selected_models_use_the_application_database() {
     drop(db);
     #[cfg(feature = "pg")]
     {
-        let cleanup = Db::open(&url).expect("cleanup connection");
+        let cleanup = Db::open(&storage).await.expect("cleanup connection");
         cleanup
             .conn()
             .await
@@ -213,7 +213,10 @@ async fn initialization_and_selected_models_use_the_application_database() {
 #[tokio::test]
 async fn ids_and_json_keep_their_text_representation() -> Result<(), AnyError> {
     let (url, _directory) = database_url();
-    let db = Db::open(&url)?;
+    let storage = Storage {
+        db: url.as_str().into(),
+    };
+    let db = Db::open_pool(&storage)?;
     let mut conn = db.conn().await?;
     let id = BlockId::parse("test.net.00a1")?;
     let decoded: BlockId = diesel::select((&id).into_sql::<Text>())

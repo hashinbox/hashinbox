@@ -23,7 +23,7 @@ use crate::{
         },
     },
     usecase::{
-        market::{Market, tests::Fixed},
+        market::{Market, tests::fixed::Fixed},
         sdk::Stores,
         workers::market::Candles,
     },

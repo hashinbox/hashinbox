@@ -1,5 +1,5 @@
 //! `market`: a source of market data (later of swaps too), one row per
-//! implementation (`usecase::market`), seeded by `seed.lite.sql` or `seed.pg.sql`.
+//! implementation (`usecase::market`), seeded by `init.lite.sql` or `init.pg.sql`.
 //! Its `feed` says whether the market job asks it for quotes; a [`Quote`] is what
 //! one answers.
 

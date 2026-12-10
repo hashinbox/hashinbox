@@ -2431,7 +2431,7 @@ async fn markets_list_set_read_candles_and_log() {
 
     use crate::{
         models::market_candle_1h::MarketCandles1hExchangeAssetMapCached,
-        usecase::{market::tests::Fixed, workers::market::Candles},
+        usecase::{market::tests::fixed::Fixed, workers::market::Candles},
     };
 
     let (_, db, _directory) = seeded().await;

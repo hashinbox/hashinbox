@@ -34,7 +34,6 @@ use api::AppState;
 use base::Container;
 use config::{AnyError, Cli, Command};
 use tasks::Executor;
-#[cfg(feature = "sqlite")]
 use tracing::instrument::WithSubscriber as _;
 use usecase::{market, workers};
 
@@ -55,7 +54,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
         None => error::bail!("usage: hashinbox serve | migration | --openapi (see --help)"),
 
         Some(Command::Migration(storage)) => {
-            let db = db::Db::open(&storage.url()?)?;
+            let db = db::Db::open_pool(&storage)?;
             db.migrate().await?;
             if cfg!(feature = "pg") {
                 println!(
@@ -81,12 +80,9 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
     // The one subscriber: stdout, and the `log` table and its live feed.
     // The file, created when new; logged on stdout alone, as its `log`
     // table may not exist yet.
-    #[cfg(feature = "sqlite")]
-    let db = db::Db::open_or_create(&config.storage.path()?)
+    let db = db::Db::open(&config.storage)
         .with_subscriber(config.stdout_subscriber()?)
         .await?;
-    #[cfg(feature = "pg")]
-    let db = db::Db::open(&config.storage.url()?)?;
     let logs = usecase::logs::feed();
     tracing::subscriber::set_global_default(config.subscriber(&db, logs.clone())?)?;
 

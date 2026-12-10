@@ -3,7 +3,10 @@
 
 use dsql::prelude::SimpleAsyncConnection as _;
 
-use crate::{db::Db, usecase::sdk::Stores};
+use crate::{
+    db::{Db, Storage},
+    usecase::sdk::Stores,
+};
 
 /// The file's name in its directory.
 pub(crate) const FILE: &str = "test.db";
@@ -11,9 +14,10 @@ pub(crate) const FILE: &str = "test.db";
 /// A new file with every schema applied, and the directory that holds it.
 pub(crate) async fn fresh() -> (Db, tempfile::TempDir) {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let db = Db::open_or_create(&directory.path().join(FILE))
-        .await
-        .expect("the file is created");
+    let storage = Storage {
+        db: directory.path().join(FILE),
+    };
+    let db = Db::open(&storage).await.expect("the file is created");
     (db, directory)
 }
 
