@@ -46,6 +46,7 @@ import {
   type Wallet,
 } from '@hashinbox/client';
 import { api } from '@/api/client';
+import { HashinboxMark } from '@/_components/logo';
 import { Toast } from '@/_components/toast';
 import { TotpDialog } from '@/_components/totp';
 import { LogsDrawer } from '@/_components/logs/drawer';
@@ -67,7 +68,7 @@ import { Wallets } from '@/pages/wallets/page';
 import { go, segments } from '@/route';
 import { fail, notify, useApp, type Root } from '@/store/app';
 import { useCan, useSession } from '@/store/session';
-import { display } from '@/theme';
+import { brand, display } from '@/theme';
 
 type View =
   | 'dashboard'
@@ -358,8 +359,18 @@ export function Layout() {
               href="/"
               underline="none"
               color="text.primary"
-              sx={{ fontFamily: display, fontWeight: 600, fontSize: 17, letterSpacing: '-.01em' }}
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 1.25,
+                fontFamily: brand,
+                fontSize: 15,
+                letterSpacing: '-.01em',
+                whiteSpace: 'nowrap',
+              }}
             >
+              {/* The website's header logo: the mark, then the name. */}
+              <HashinboxMark height={24} aria-hidden />
               {name}
             </Link>
             {wide && views.length > 0 && (

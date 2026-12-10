@@ -62,8 +62,7 @@ function Watermark() {
         color: 'text.primary',
       }}
     >
-      {/* Faint as a whole, so the surface needs a bigger step to show: 0.08 box, 0.04 triangles. */}
-      <HashinboxMark opacity={0.08} surface={0.5} style={{ width: '100%', height: '100%' }} />
+      <HashinboxMark opacity={0.08} style={{ width: '100%', height: '100%' }} />
     </Box>
   );
 }

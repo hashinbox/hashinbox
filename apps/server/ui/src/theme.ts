@@ -9,6 +9,8 @@ export const display =
 export const mono =
   'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
 const text = display;
+/** The website's wordmark face, for the name beside the logo only; served from /assets/fonts. */
+export const brand = `Michroma, ${display}`;
 
 export function theme(mode: 'light' | 'dark'): Theme {
   const light = mode === 'light';
@@ -60,6 +62,12 @@ export function theme(mode: 'light' | 'dark'): Theme {
     components: {
       MuiCssBaseline: {
         styleOverrides: {
+          '@font-face': {
+            fontFamily: 'Michroma',
+            fontWeight: 400,
+            fontDisplay: 'swap',
+            src: 'url(/assets/fonts/michroma-latin.woff2) format("woff2")',
+          },
           body: { WebkitFontSmoothing: 'antialiased' },
           '::selection': { background: ink, color: paper },
         },
@@ -94,18 +102,33 @@ export function theme(mode: 'light' | 'dark'): Theme {
           notchedOutline: { borderColor: rule },
         },
       },
+      // As the website's menu: a soft pill behind the hovered and the open tab, no ripple.
       MuiTab: {
+        defaultProps: { disableRipple: true },
         styleOverrides: {
           root: {
             textTransform: 'none',
             minWidth: 0,
-            paddingInline: 12,
+            minHeight: 0,
+            alignSelf: 'center',
+            padding: '8px 13px',
+            borderRadius: 999,
             color: mute,
-            '&.Mui-selected': { color: ink },
+            transition: 'color .15s, background .15s',
+            '&:hover, &.Mui-selected': {
+              color: ink,
+              background: `color-mix(in srgb, ${ink} 8%, transparent)`,
+            },
           },
         },
       },
-      MuiTabs: { styleOverrides: { indicator: { display: 'none' } } },
+      MuiTabs: {
+        styleOverrides: {
+          root: { minHeight: 0, alignSelf: 'center' },
+          list: { gap: 2 },
+          indicator: { display: 'none' },
+        },
+      },
       MuiTable: { defaultProps: { size: 'small' } },
       MuiTableCell: {
         styleOverrides: {

@@ -3,11 +3,10 @@ import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import type { ReactNode } from 'react';
 import { HashinboxMark } from '@/_components/logo';
-import { Shader } from '@/_components/shader';
+import { brand } from '@/theme';
 
 /**
- * The logged-out page: a black-and-white shader scene with the instance's
- * name, and a panel holding the form (an overline, a title, a line,
+ * The logged-out page: the website's cube field with the instance's name, and a panel holding the form (an overline, a title, a line,
  * then it). On a phone the scene folds into a band above the form.
  */
 export function Welcome({
@@ -40,8 +39,16 @@ export function Welcome({
           color: '#fff',
         }}
       >
-        <Shader />
-        {/* A soft dark wash behind the text keeps it readable over the light. */}
+        {/* The website's cube field, fading in from the right. */}
+        <Box
+          aria-hidden
+          sx={{
+            position: 'absolute',
+            inset: 0,
+            background: 'url(/assets/art/welcome.webp) right center / cover no-repeat',
+          }}
+        />
+        {/* A soft dark wash behind the text keeps it readable over the cubes. */}
         <Box
           aria-hidden
           sx={{
@@ -58,7 +65,10 @@ export function Welcome({
           <Box sx={{ display: 'flex', height: { xs: 32, md: 52 } }}>
             <HashinboxMark height={52} color="#fff" style={{ height: '100%', width: 'auto' }} />
           </Box>
-          <Typography variant="h1" sx={{ fontSize: { xs: 30, md: 44 } }}>
+          <Typography
+            variant="h1"
+            sx={{ fontFamily: brand, fontWeight: 400, fontSize: { xs: 26, md: 38 } }}
+          >
             {name}
           </Typography>
           <Typography sx={{ maxWidth: 320, color: 'rgba(255,255,255,.66)' }}>
