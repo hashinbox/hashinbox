@@ -13,8 +13,8 @@ use crate::models::{
     uint, wallet, wallet_index,
     wallet_index::WalletIndexId,
 };
-use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 use crate::usecase::accounting;
+use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Stores {
@@ -101,41 +101,40 @@ impl WalletIndexStore for Stores {
     /// when the balance was adjusted, `index.settle.adjusted` (warn).
     async fn settle(&self, index: &WalletIndex, holding: &Holding) -> ::error::Result<bool> {
         let mut conn = self.db.conn().await?;
-        let settled =
-            accounting::write(&mut conn, &index.address.network, async |tx| {
-                let id = WalletIndexId::of(&index.address, &index.asset)?;
-                let position = int(holding.position)?;
-                let actual = wallet_index::db::get_progress(tx, &id).await?;
-                if actual != *index {
-                    if actual
-                        .progress
-                        .indexed_at
-                        .is_some_and(|at| at >= holding.position)
-                        && leg::db::is_kept(
-                            tx,
-                            leg::LegId::Adjustment(id.as_ref(), position, 0)
-                                .id()?
-                                .as_ref(),
-                        )
-                        .await?
-                    {
-                        // Another settle won. Do not rewrite newer progress.
-                        return Ok(None);
-                    }
-                    error::bail!(Aborted, "wallet index changed; retry the step");
+        let settled = accounting::write(&mut conn, &index.address.network, async |tx| {
+            let id = WalletIndexId::of(&index.address, &index.asset)?;
+            let position = int(holding.position)?;
+            let actual = wallet_index::db::get_progress(tx, &id).await?;
+            if actual != *index {
+                if actual
+                    .progress
+                    .indexed_at
+                    .is_some_and(|at| at >= holding.position)
+                    && leg::db::is_kept(
+                        tx,
+                        leg::LegId::Adjustment(id.as_ref(), position, 0)
+                            .id()?
+                            .as_ref(),
+                    )
+                    .await?
+                {
+                    // Another settle won. Do not rewrite newer progress.
+                    return Ok(None);
                 }
-                let stored = leg::db::get_total(tx, &id, position).await?;
-                let amount = &holding.amount - &stored;
-                if amount != base::Decimal::zero() {
-                    let adjustment = Leg::adjustment(position, &id, 0, &amount)?;
-                    if leg::db::is_kept(tx, &adjustment.id).await? {
-                        return Ok(None);
-                    }
-                    leg::db::append(tx, &mut Legs::from(vec![adjustment]), position).await?;
+                error::bail!(Aborted, "wallet index changed; retry the step");
+            }
+            let stored = leg::db::get_total(tx, &id, position).await?;
+            let amount = &holding.amount - &stored;
+            if amount != base::Decimal::zero() {
+                let adjustment = Leg::adjustment(position, &id, 0, &amount)?;
+                if leg::db::is_kept(tx, &adjustment.id).await? {
+                    return Ok(None);
                 }
-                wallet_index::db::settle(tx, &id, position).await?;
-                Ok(Some((stored, amount)))
-            });
+                leg::db::append(tx, &mut Legs::from(vec![adjustment]), position).await?;
+            }
+            wallet_index::db::settle(tx, &id, position).await?;
+            Ok(Some((stored, amount)))
+        });
         let Some((stored_total, adjustment)) = settled.await? else {
             return Ok(false);
         };

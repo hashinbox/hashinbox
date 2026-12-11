@@ -12,8 +12,9 @@
 use std::collections::BTreeMap;
 
 use base::{Address, Chain, Network};
-use diesel::{prelude::*,
+use diesel::{
     dsl::sql,
+    prelude::*,
     sql_types::{BigInt, Bool},
 };
 use dsql::Backend;
