@@ -1,5 +1,5 @@
-//! Diesel's declarations for `init.lite.sql` and the tables ported to
-//! `init.pg.sql`. `Db::migrate` executes SQL; nothing here creates a table.
+//! Diesel's declarations for `init.lite.sql` and `init.pg.sql`.
+//! `Db::migrate` executes SQL; nothing here creates a table.
 
 diesel::table! {
     block (id) {
@@ -42,19 +42,19 @@ diesel::table! {
         kind -> Integer,
         address -> Text,
         asset -> Text,
-        amount -> Text,
+        amount -> dsql::sql_types::Amount,
         coin_txid -> Nullable<Text>,
         coin_index -> Nullable<BigInt>,
         wallet_index_id -> Text,
         position -> Nullable<BigInt>,
         seq -> Nullable<BigInt>,
-        total -> Nullable<Text>,
-        total_received -> Nullable<Text>,
-        total_sent -> Nullable<Text>,
+        total -> Nullable<dsql::sql_types::Amount>,
+        total_received -> Nullable<dsql::sql_types::Amount>,
+        total_sent -> Nullable<dsql::sql_types::Amount>,
         archived_at -> Nullable<BigInt>,
-        amount_usd -> Nullable<Text>,
-        total_received_usd -> Nullable<Text>,
-        total_sent_usd -> Nullable<Text>,
+        amount_usd -> Nullable<dsql::sql_types::Amount>,
+        total_received_usd -> Nullable<dsql::sql_types::Amount>,
+        total_sent_usd -> Nullable<dsql::sql_types::Amount>,
     }
 }
 
@@ -68,6 +68,13 @@ diesel::table! {
         secret -> Nullable<Binary>,
         tags -> Text,
         external_id -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    wallet_tag (wallet_id, tag) {
+        wallet_id -> Text,
+        tag -> Text,
     }
 }
 
@@ -129,25 +136,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// Read-only view `transaction_with_legs`: a `transaction` row and its
-    /// legs as a JSON array.
-    transaction_with_legs (id) {
-        id -> Text,
-        block -> Nullable<Text>,
-        chain -> Text,
-        network -> Text,
-        txid -> Text,
-        order -> Nullable<BigInt>,
-        state -> Integer,
-        reason -> Nullable<Text>,
-        bytes -> Binary,
-        broadcasted_at -> Nullable<BigInt>,
-        position -> Nullable<BigInt>,
-        legs -> Text,
-    }
-}
-
-diesel::table! {
     /// Read-only view `wallet_index_with_balance`: a `wallet_index` row with
     /// its wallet's chain, network, address and tags, progress and balances.
     wallet_index_with_balance (id) {
@@ -167,13 +155,13 @@ diesel::table! {
         indexed_through -> Nullable<BigInt>,
         behind_tip -> Nullable<BigInt>,
         finality_at -> Nullable<BigInt>,
-        balance_confirmed -> Nullable<Text>,
-        balance_confirmed_received -> Nullable<Text>,
-        balance_confirmed_sent -> Nullable<Text>,
-        balance_confirmed_received_usd -> Nullable<Text>,
-        balance_confirmed_sent_usd -> Nullable<Text>,
-        balance_confirmed_spendable -> Nullable<Text>,
-        balance_pending -> Nullable<Text>,
+        balance_confirmed -> Nullable<dsql::sql_types::Amount>,
+        balance_confirmed_received -> Nullable<dsql::sql_types::Amount>,
+        balance_confirmed_sent -> Nullable<dsql::sql_types::Amount>,
+        balance_confirmed_received_usd -> Nullable<dsql::sql_types::Amount>,
+        balance_confirmed_sent_usd -> Nullable<dsql::sql_types::Amount>,
+        balance_confirmed_spendable -> Nullable<dsql::sql_types::Amount>,
+        balance_pending -> Nullable<dsql::sql_types::Amount>,
     }
 }
 
@@ -315,23 +303,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// Read-only view `trigger_run_with_jobs`: each run with each send job it
-    /// queued (`position` in the order queued), the job as it is now; NULL
-    /// job parts when no longer kept, one row of NULLs for a run that queued
-    /// none.
-    trigger_run_with_jobs (run, position) {
-        run -> Text,
-        trigger -> Text,
-        started_at -> BigInt,
-        stats -> Text,
-        position -> Nullable<BigInt>,
-        job -> Nullable<BigInt>,
-        status -> Nullable<Integer>,
-        reason -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
     market (name) {
         name -> Text,
         feed -> Bool,
@@ -344,10 +315,10 @@ diesel::table! {
         market -> Text,
         asset -> Text,
         start -> BigInt,
-        open -> Text,
-        high -> Text,
-        low -> Text,
-        close -> Text,
+        open -> dsql::sql_types::Amount,
+        high -> dsql::sql_types::Amount,
+        low -> dsql::sql_types::Amount,
+        close -> dsql::sql_types::Amount,
         updated_at -> BigInt,
     }
 }
@@ -406,6 +377,7 @@ diesel::joinable!(transactions -> block (block));
 diesel::joinable!(trigger_run -> triggers (trigger));
 diesel::joinable!(leg -> transactions (transaction));
 diesel::joinable!(leg -> block (block));
+diesel::joinable!(wallet_tag -> wallet (wallet_id));
 diesel::joinable!(wallet_index -> wallet (wallet_id));
 diesel::joinable!(network_endpoint_route -> network_endpoint (endpoint_id));
 diesel::joinable!(network_endpoint_failure -> network_endpoint (endpoint_id));
@@ -418,6 +390,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     network_index,
     leg,
     wallet,
+    wallet_tag,
     wallet_index,
     triggers,
     trigger_run,
@@ -430,8 +403,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     market_candle_1h,
     q,
     wallet_index_with_balance,
-    transaction_with_legs,
-    trigger_run_with_jobs,
     user_key,
     users
 );

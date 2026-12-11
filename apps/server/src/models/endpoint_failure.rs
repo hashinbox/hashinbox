@@ -107,6 +107,16 @@ pub(crate) mod db {
         endpoint_id: i64,
         page: Page<i64>,
     ) -> QueryResult<EndpointFailures> {
+        page_query(endpoint_id, page)
+            .load::<EndpointFailure>(conn)
+            .await
+            .map(Into::into)
+    }
+
+    pub(crate) fn page_query(
+        endpoint_id: i64,
+        page: Page<i64>,
+    ) -> network_endpoint_failure::BoxedQuery<'static, Backend> {
         let mut query = network_endpoint_failure::table
             .filter(network_endpoint_failure::endpoint_id.eq(endpoint_id))
             .into_boxed();
@@ -116,9 +126,5 @@ pub(crate) mod db {
         query
             .order(network_endpoint_failure::id.desc())
             .limit(page.limit)
-            .select(EndpointFailure::as_select())
-            .load(conn)
-            .await
-            .map(Into::into)
     }
 }

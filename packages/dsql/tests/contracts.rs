@@ -493,3 +493,55 @@ async fn top_level_pg_reads_reject_writes() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn locked_rejects_an_ambient_read_or_write() {
+    database(1, async |db| {
+        let mut conn = db.conn().await;
+        async fn rejects(tx: &mut Conn) -> QueryResult<()> {
+            let result = dsql::locked(tx, 17, async |_| -> error::Result<()> {
+                panic!("ambient transaction admitted")
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(result.kind, error::Kind::FailedPrecondition);
+            Ok(())
+        }
+        dsql::read(&mut conn, rejects).await?;
+        dsql::begin(&mut conn, rejects).await
+    })
+    .await;
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn locked_owns_one_key_until_rollback_and_bounds_contention() {
+    database(2, async |db| {
+        let (mut a, mut b) = (db.conn().await, db.conn().await);
+        let key = i64::from(std::process::id()) << 32;
+        let result: error::Result<()> = dsql::locked(&mut a, key, async |tx| {
+            set_number(tx, 91).await?;
+            // A different key commits immediately and sees only committed data.
+            dsql::locked(&mut b, key + 1, async |other| {
+                assert_eq!(number(other).await?, 10);
+                Ok(())
+            })
+            .await?;
+            let busy = dsql::locked(&mut b, key, async |_| Ok(()))
+                .await
+                .unwrap_err();
+            assert_eq!(busy.kind, error::Kind::Unavailable);
+            error::bail!(Aborted, "abort the holder")
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind, error::Kind::Aborted);
+        dsql::locked(&mut b, key, async |tx| {
+            assert_eq!(number(tx).await?, 10);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        Ok(())
+    })
+    .await;
+}

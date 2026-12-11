@@ -280,18 +280,21 @@ pub(crate) async fn add_endpoints(
 ) -> Result<Nodes, Error> {
     verify(container, network, &added).await?;
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
-        dsql::begin(c, async |tx| {
-            let mut nodes = stored(tx, network).await?.urls();
-            nodes.extend(added);
-            let nodes = RpcEndpoints::new(nodes);
-            nodes.validate()?;
-            endpoint::db::upsert(tx, network, &nodes).await
-        })
-        .await
-    })
-    .await?;
+    dsql::with_conn(db, async |c| append(c, network, &added).await).await?;
     connected(container, db, queue, network).await
+}
+
+async fn append(
+    conn: &mut Conn,
+    network: &base::Network,
+    added: &[rpc::Endpoint],
+) -> error::Result<()> {
+    endpoint::db::modify(conn, network, |current| {
+        let mut nodes = current.urls();
+        nodes.extend_from_slice(added);
+        Ok(RpcEndpoints::new(nodes))
+    })
+    .await
 }
 
 /// Makes `nodes` `network`'s list: each asked first, then stored and in use.
@@ -310,13 +313,7 @@ pub(crate) async fn replace_endpoints(
 ) -> Result<Nodes, Error> {
     verify(container, network, nodes.nodes()).await?;
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
-        dsql::begin(c, async |tx| {
-            endpoint::db::upsert(tx, network, &nodes).await
-        })
-        .await
-    })
-    .await?;
+    dsql::with_conn(db, async |c| endpoint::db::upsert(c, network, &nodes).await).await?;
     connected(container, db, queue, network).await
 }
 
@@ -341,12 +338,9 @@ pub(crate) async fn add_endpoints_each(
     // Stored before connected: a restart never forgets a change in use.
     dsql::with_conn(db, async |c| {
         dsql::begin(c, async |tx| {
+            // BTreeMap order gives concurrent bulk edits the same lock order.
             for (network, added) in &lists {
-                let mut nodes = stored(tx, network).await?.urls();
-                nodes.extend(added.iter().cloned());
-                let nodes = RpcEndpoints::new(nodes);
-                nodes.validate()?;
-                endpoint::db::upsert(tx, network, &nodes).await?;
+                append(tx, network, added).await?;
             }
             Ok::<_, error::Error>(())
         })
@@ -378,8 +372,7 @@ pub(crate) async fn remove_endpoint(
     container.service(network)?;
     // Stored before connected: a restart never forgets a change in use.
     dsql::with_conn(db, async |c| {
-        dsql::begin(c, async |tx| {
-            let nodes = stored(tx, network).await?;
+        endpoint::db::modify(c, network, |nodes| {
             ensure!(
                 nodes.iter().any(|node| node.id == id),
                 NotFound,
@@ -391,9 +384,9 @@ pub(crate) async fn remove_endpoint(
                 "a network keeps at least one node"
             );
             let kept = nodes.iter().filter(|node| node.id != id);
-            let nodes = RpcEndpoints::new(kept.map(|node| node.url.clone()).collect());
-            nodes.validate()?;
-            endpoint::db::upsert(tx, network, &nodes).await
+            Ok(RpcEndpoints::new(
+                kept.map(|node| node.url.clone()).collect(),
+            ))
         })
         .await
     })
@@ -508,7 +501,7 @@ pub(crate) async fn replace_routes(
     container.service(network)?;
     // Stored before connected: a restart never forgets a change in use.
     let stored = dsql::with_conn(db, async |c| {
-        dsql::begin(c, async |tx| {
+        endpoint::db::edit(c, network, async |tx| {
             let endpoints = stored(tx, network).await?;
             routes.within(&endpoints)?;
             endpoint_route::db::update(tx, &endpoints.ids(), &routes).await

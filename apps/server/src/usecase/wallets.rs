@@ -90,24 +90,19 @@ pub(crate) async fn create(
         Wallet::try_from(&*wallet)
     }?;
     row.external_id = new.external_id;
-    let written = dsql::begin(conn, async |tx| {
-        let kept = wallet::db::get(tx, &row.id).await.optional()?;
-        let other = kept.and_then(|kept| kept.external_id);
-        if other.is_some() && row.external_id.is_some() && other != row.external_id {
-            return Ok::<_, error::Error>(None);
-        }
+    dsql::begin(conn, async |tx| {
         let created = wallet::db::insert(tx, &row).await?;
-        Ok(Some((
-            created,
-            wallet::db::get(tx, &row.id).await.optional()?,
-        )))
+        let kept = wallet::db::get(tx, &row.id).await?;
+        // An overlapping writer may have claimed this address. Refuse its
+        // other external_id inside the transaction so no key import survives.
+        ensure!(
+            row.external_id.is_none() || kept.external_id == row.external_id,
+            AlreadyExists,
+            "the wallet is kept with another external_id"
+        );
+        Ok((created, kept))
     })
-    .await?;
-    let Some((created, wallet)) = written else {
-        bail!(AlreadyExists, "the wallet is kept with another external_id");
-    };
-    let wallet = wallet.ok_or_else(|| Error::not_found("wallet is unknown"))?;
-    Ok((created, wallet))
+    .await
 }
 
 /// Tags wallet `id` with `tag` (`add`; twice keeps one tag), or untags it.
@@ -210,15 +205,25 @@ pub(crate) async fn reconcile(
         FailedPrecondition,
         "this chain reads no balance to reconcile with"
     );
-    let stats = service.indexer.stats();
-    let (Some(confirmed), Some(line)) = (stats.confirmed, stats.line) else {
-        bail!(
-            Unavailable,
-            "the indexer has not read the chain's final block yet"
-        );
-    };
-    let (confirmed, below) = (int(confirmed)?, int(line.saturating_sub(1))?);
-    let (changed, found) = dsql::begin(conn, async |tx| {
+    let (changed, found) = super::accounting::write(conn, &address.network, async |tx| {
+        let stats = service.indexer.stats();
+        let (Some(confirmed), Some(line)) = (stats.confirmed, stats.line) else {
+            bail!(
+                Unavailable,
+                "the indexer has not read the chain's final block yet"
+            );
+        };
+        let (confirmed, below) = (int(confirmed)?, int(line.saturating_sub(1))?);
+        if let Some(saved) = crate::models::network_index::db::get_confirmed(tx, &address.network)
+            .await
+            .optional()?
+        {
+            ensure!(
+                saved == confirmed,
+                Aborted,
+                "indexer final block changed; retry reconciliation"
+            );
+        }
         let changed = wallet_index::db::reconcile(tx, &index, below).await?;
         if changed > 0 {
             leg::db::delete_above(tx, &index, confirmed).await?;

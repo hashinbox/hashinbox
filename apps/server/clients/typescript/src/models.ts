@@ -1267,11 +1267,7 @@ export interface TagList {
   tags: string[];
 }
 
-/**
- * A kept transaction: its `transaction` row and its kept legs. The API
- * shows it as is. Read in one query: its legs come as a JSON array SQLite
- * builds (`legs`).
- */
+/** A kept transaction with its watched legs in transaction order. */
 export interface Transaction {
   /** Its block; null while pending. */
   block?: string | null;

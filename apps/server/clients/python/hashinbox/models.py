@@ -2490,10 +2490,7 @@ class TagList:
 
 @dataclass(frozen=True, kw_only=True)
 class Transaction:
-    """A kept transaction: its `transaction` row and its kept legs. The API
-    shows it as is. Read in one query: its legs come as a JSON array SQLite
-    builds (`legs`).
-    """
+    """A kept transaction with its watched legs in transaction order."""
 
     # Its block; null while pending.
     block: str | None = None

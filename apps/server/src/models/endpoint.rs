@@ -107,15 +107,68 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
+    /// Serialize edits to a network's nodes and routes, even before its first
+    /// node exists. Take the lock before reading the list used for a decision.
+    pub(crate) async fn edit<T>(
+        conn: &mut Conn,
+        network: &Network,
+        work: impl AsyncFnOnce(&mut Conn) -> error::Result<T>,
+    ) -> error::Result<T> {
+        dsql::begin(conn, async |tx| {
+            // SQLite's BEGIN IMMEDIATE already excludes other writers.
+            #[cfg(feature = "sqlite")]
+            let _ = network;
+            #[cfg(feature = "pg")]
+            {
+                use crate::models::schema::network as parent;
+                parent::table
+                    .find((network.chain.as_str(), &network.name))
+                    .select(parent::enabled)
+                    .for_no_key_update()
+                    .first::<bool>(tx)
+                    .await?;
+            }
+            work(tx).await
+        })
+        .await
+    }
+
+    /// Read the current list under its lock, then validate and write the edit.
+    pub(crate) async fn modify(
+        conn: &mut Conn,
+        network: &Network,
+        change: impl FnOnce(&Endpoints) -> error::Result<RpcEndpoints>,
+    ) -> error::Result<()> {
+        edit(conn, network, async |tx| {
+            let stored = crate::models::network::db::get(tx, network).await?;
+            let nodes = change(&stored.endpoints)?;
+            nodes.validate()?;
+            replace(tx, network, &nodes).await
+        })
+        .await
+    }
+
     /// Makes `endpoints` the stored ones of `network`, in their order: a URL
     /// already stored keeps its id (and routes), one no longer listed is
-    /// deleted with its routes. Upserts, one statement each (SQLite takes no
-    /// batch upsert from diesel), in the caller's transaction.
+    /// deleted with its routes. Initialize each new node's stats in the caller's
+    /// transaction, without resetting an existing node's counters.
     ///
     /// # Errors
     ///
     /// When a write fails.
     pub(crate) async fn upsert(
+        conn: &mut Conn,
+        network: &Network,
+        endpoints: &RpcEndpoints,
+    ) -> error::Result<()> {
+        edit(conn, network, async |tx| {
+            replace(tx, network, endpoints).await
+        })
+        .await
+    }
+
+    /// Apply a complete list once the parent network is locked.
+    async fn replace(
         conn: &mut Conn,
         network: &Network,
         endpoints: &RpcEndpoints,
@@ -129,8 +182,9 @@ pub(crate) mod db {
             .filter(network_endpoint::url.ne_all(&urls))
             .execute(conn)
             .await?;
+        let now = crate::models::int(tasks::now())?;
         for (position, url) in urls.iter().enumerate() {
-            diesel::insert_into(network_endpoint::table)
+            let id: i64 = diesel::insert_into(network_endpoint::table)
                 .values((
                     network_endpoint::chain.eq(network.chain.as_str()),
                     network_endpoint::network.eq(&network.name),
@@ -145,8 +199,10 @@ pub(crate) mod db {
                 ))
                 .do_update()
                 .set(network_endpoint::position.eq(excluded(network_endpoint::position)))
-                .execute(conn)
+                .returning(network_endpoint::id)
+                .get_result(conn)
                 .await?;
+            crate::models::endpoint_stats::db::ensure(conn, id, now).await?;
         }
         Ok(())
     }

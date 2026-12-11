@@ -9,7 +9,7 @@ use std::{
 use diesel::{QueryResult, SqliteConnection, connection::SimpleConnection as _};
 use error::{Context as _, Kind, Wrap as _};
 
-use super::{Db, blocks_utils, conflicts_utils, sum_decimal_utils};
+use super::{Db, blocks_utils, conflicts_utils};
 
 pub(super) const OCCUPIED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_schema) AS value";
 pub(super) const INIT_SQL: &str = include_str!("../../init.lite.sql");
@@ -87,39 +87,13 @@ fn on_connect(connection: &mut SqliteConnection) -> QueryResult<()> {
     register(connection)
 }
 
-/// `SUM_DECIMAL`'s running sum: `None` once a value does not decode.
-struct SumDecimal(Option<base::Decimal>);
-
-impl Default for SumDecimal {
-    fn default() -> Self {
-        Self(Some(base::Decimal::zero()))
-    }
-}
-
-impl diesel::sqlite::SqliteAggregateFunction<String> for SumDecimal {
-    type Output = Option<String>;
-
-    fn step(&mut self, amount: String) {
-        self.0 = self
-            .0
-            .take()
-            .zip(amount.parse::<base::Decimal>().ok())
-            .map(|(sum, amount)| sum + amount);
-    }
-
-    fn finalize(sum: Option<Self>) -> Option<String> {
-        sum.unwrap_or_default().0.map(|sum| sum.to_string())
-    }
-}
-
-/// Registers the SQL functions every connection has (`SUM_DECIMAL`,
-/// `CONFLICTS`, `BLOCKS`).
+/// Registers the queue functions (`CONFLICTS`, `BLOCKS`). The dsql pool
+/// already installed its exact monetary aggregate.
 ///
 /// # Errors
 ///
 /// When SQLite refuses one.
 fn register(connection: &mut SqliteConnection) -> QueryResult<()> {
-    sum_decimal_utils::register_impl::<SumDecimal, _>(connection)?;
     conflicts_utils::register_impl(connection, |a: String, b: String| {
         tasks::Topic::parse(&a)
             .zip(tasks::Topic::parse(&b))
@@ -139,39 +113,4 @@ fn register(connection: &mut SqliteConnection) -> QueryResult<()> {
             )
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use diesel::{prelude::*, sql_types::Text};
-
-    #[derive(QueryableByName)]
-    struct Sum {
-        #[diesel(sql_type = Text)]
-        sum: String,
-    }
-
-    /// The sum of `values` (a JSON list of texts) by `SUM_DECIMAL`.
-    fn sum(values: &str) -> QueryResult<String> {
-        let mut connection = SqliteConnection::establish(":memory:").unwrap();
-        super::register(&mut connection)?;
-        diesel::sql_query(
-            "
-            SELECT SUM_DECIMAL(value) AS sum
-            FROM json_each(?1)",
-        )
-        .bind::<Text, _>(values)
-        .get_result::<Sum>(&mut connection)
-        .map(|row| row.sum)
-    }
-
-    #[test]
-    fn sum_decimal_is_exact_and_null_on_a_bad_value() {
-        assert_eq!(
-            sum(r#"["18446744073709551616", "18446744073709551617"]"#).unwrap(),
-            "36893488147419103233"
-        );
-        assert_eq!(sum("[]").unwrap(), "0");
-        assert!(sum(r#"["1", "x"]"#).is_err());
-    }
 }

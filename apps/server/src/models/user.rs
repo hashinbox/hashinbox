@@ -167,12 +167,8 @@ pub(crate) mod db {
             .await
     }
 
-    /// Keeps the new `user`.
-    ///
-    /// # Errors
-    ///
-    /// A unique violation when its email is taken.
-    pub(crate) async fn insert(conn: &mut Conn, user: &User) -> QueryResult<()> {
+    /// Keeps the new `user`, or returns false when its email is taken.
+    pub(crate) async fn insert(conn: &mut Conn, user: &User) -> QueryResult<bool> {
         diesel::insert_into(users::table)
             .values((
                 users::id.eq(&user.id),
@@ -183,20 +179,27 @@ pub(crate) mod db {
                 users::session_secret.eq(&user.session_secret),
                 users::created_at.eq(user.created_at),
             ))
+            .on_conflict(users::email)
+            .do_nothing()
             .execute(conn)
             .await
-            .map(drop)
+            .map(|added| added != 0)
     }
 
     /// At most `page.limit` users with an id after `page.after`, by id.
     pub(crate) async fn find_page(conn: &mut Conn, page: Page<String>) -> QueryResult<Vec<User>> {
+        page_query(page).load(conn).await
+    }
+
+    pub(crate) fn page_query(
+        page: Page<String>,
+    ) -> impl dsql::diesel_async::methods::LoadQuery<'static, Conn, User>
+    + diesel::query_builder::QueryFragment<dsql::Backend> {
         users::table
             .filter(users::id.gt(page.after.unwrap_or_default()))
             .order(users::id)
             .limit(page.limit)
             .select(User::as_select())
-            .load(conn)
-            .await
     }
 
     /// Sets user `id`'s scopes; how many (0: no such user).

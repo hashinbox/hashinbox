@@ -1567,6 +1567,7 @@ dependencies = [
  "diesel",
  "error",
  "num-bigint",
+ "serde",
 ]
 
 [[package]]
@@ -1682,6 +1683,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "serde_json",
  "sqlite-wasm-rs",
  "time",
 ]

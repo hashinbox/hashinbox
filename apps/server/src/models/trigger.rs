@@ -275,13 +275,18 @@ pub(crate) mod db {
         conn: &mut Conn,
         page: dsql::Page<String>,
     ) -> QueryResult<Vec<Trigger>> {
+        page_query(page).load(conn).await
+    }
+
+    pub(crate) fn page_query(
+        page: dsql::Page<String>,
+    ) -> impl dsql::diesel_async::methods::LoadQuery<'static, Conn, Trigger>
+    + diesel::query_builder::QueryFragment<dsql::Backend> {
         triggers::table
             .filter(triggers::id.gt(page.after.unwrap_or_default()))
             .order(triggers::id)
             .limit(page.limit)
             .select(Trigger::as_select())
-            .load(conn)
-            .await
     }
 
     /// Replaces trigger `trigger.id` with `trigger`, keeping its `created_at`;

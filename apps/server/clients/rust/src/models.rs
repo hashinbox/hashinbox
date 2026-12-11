@@ -1496,9 +1496,7 @@ pub struct TagList {
     pub tags: Vec<String>,
 }
 
-/// A kept transaction: its `transaction` row and its kept legs. The API
-/// shows it as is. Read in one query: its legs come as a JSON array SQLite
-/// builds (`legs`).
+/// A kept transaction with its watched legs in transaction order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// Its block; null while pending.

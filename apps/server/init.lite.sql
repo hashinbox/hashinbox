@@ -8,7 +8,8 @@
 -- Enable foreign_keys on every connection.
 --
 -- A network is (chain, network). Positions and heights are SQLite integers;
--- amounts are exact decimal TEXT, never summed in SQL.
+-- MONETARY_TEXT gives exact decimal strings TEXT affinity. Sum them only
+-- with the dsql pool's SUM_DECIMAL, never SQLite's numeric arithmetic.
 --
 -- Blocks are kept up to the produced tip. A reorg deletes the blocks the
 -- chain took back in one write (design 087): their facts go by cascade, this
@@ -87,11 +88,23 @@ CREATE TABLE "transaction" (
     bytes   BLOB    NOT NULL,
     broadcasted_at INTEGER,            -- Unix ms this server recorded it, before its first broadcast; NULL: not ours.
     position INTEGER,                  -- Its block's; NULL while pending.
+    -- SQLite can seek a row-value cursor over columns, but only scans the
+    -- group prefix when the corresponding index terms are expressions.
+    page_position INTEGER AS (COALESCE(position, 9223372036854775807)) VIRTUAL,
+    page_order INTEGER AS (COALESCE("order", 0)) VIRTUAL,
+    page_broadcast INTEGER AS (COALESCE(broadcasted_at, 0)) VIRTUAL,
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2)),
     CHECK (state = 2 OR reason IS NULL)
 );
-CREATE INDEX transaction_block ON "transaction" (block);
+-- Same literal defaults as the page keys, including pending rows.
+CREATE INDEX transaction_network_page ON "transaction" (
+    chain, network, page_position, page_order, page_broadcast, txid
+);
+CREATE INDEX transaction_pending_page ON "transaction" (
+    chain, network, page_broadcast, txid
+) WHERE block IS NULL;
+CREATE INDEX transaction_block ON "transaction" (block, page_order, txid);
 
 -- One kept leg of a transaction, a block reward (value a block moved
 -- with no transaction; signed), or an adjustment (design 083, signed, no
@@ -133,15 +146,15 @@ CREATE TABLE leg (
     kind          INTEGER NOT NULL, -- 0 received, 1 spent, 2 burned, 3 minted, 4 fee, 5 reward, 6 adjustment.
     address       TEXT    NOT NULL,
     asset         TEXT    NOT NULL,
-    amount        TEXT    NOT NULL, -- Exact atomic decimal.
+    amount        MONETARY_TEXT    NOT NULL, -- Exact atomic decimal.
     coin_txid     TEXT,             -- The UTXO created (received) or consumed (spent).
     coin_index    INTEGER,
     wallet_index_id TEXT NOT NULL REFERENCES wallet_index (id) ON DELETE CASCADE,
     position      INTEGER,          -- The block's, or an adjustment's own; NULL while pending.
     seq           INTEGER,          -- Per index, never reused; NULL while pending.
-    total         TEXT,             -- Exact decimal, signed; NULL while pending.
-    total_received TEXT,            -- Exact decimal; NULL while pending.
-    total_sent    TEXT,             -- Exact decimal; NULL while pending.
+    total         MONETARY_TEXT,             -- Exact decimal, signed; NULL while pending.
+    total_received MONETARY_TEXT,            -- Exact decimal; NULL while pending.
+    total_sent    MONETARY_TEXT,             -- Exact decimal; NULL while pending.
     archived_at   INTEGER,          -- A received coin: the jump line that wrote it off.
     -- Exact decimal USD, signed as the leg adds to its balance (negative
     -- for a spend, burn or fee): amount (in display units) times
@@ -149,11 +162,11 @@ CREATE TABLE leg (
     -- the markets' newest hour of the asset (the market job's, in
     -- memory). NULL when there was none, and for a pending leg or an
     -- adjustment; never filled later.
-    amount_usd    TEXT,
+    amount_usd    MONETARY_TEXT,
     -- As total_received and total_sent, in USD: each leg's amount_usd (none:
     -- 0) added. NULL while pending.
-    total_received_usd TEXT,
-    total_sent_usd TEXT,
+    total_received_usd MONETARY_TEXT,
+    total_sent_usd MONETARY_TEXT,
     CHECK (kind BETWEEN 0 AND 6),
     CHECK (("transaction" IS NULL) = (kind IN (5, 6))),
     CHECK (kind <> 6 OR leg_index IN (0, 1)),
@@ -167,46 +180,10 @@ CREATE INDEX leg_address ON leg (address, asset);
 -- An index's last leg at or below a position: one seek.
 CREATE INDEX leg_wallet_index ON leg (wallet_index_id, position, seq);
 CREATE UNIQUE INDEX leg_seq ON leg (wallet_index_id, seq);
-CREATE INDEX leg_transaction ON leg ("transaction");
+CREATE INDEX leg_transaction ON leg ("transaction", leg_index);
 -- A block's legs: what deleting it deletes.
 CREATE INDEX leg_block ON leg (block);
 CREATE INDEX leg_coin ON leg (coin_txid, coin_index) WHERE coin_txid IS NOT NULL;
-
--- A transaction with its legs (`legs`, JSON as the `Leg` model serializes them, by
--- leg_index): what every transaction read answers.
-CREATE VIEW transaction_with_legs AS
-SELECT
-    t.*,
-    COALESCE((
-        SELECT json_group_array(
-            json_object(
-                'id', l.id,
-                'block', l.block,
-                'transaction', l."transaction",
-                'leg_index', l.leg_index,
-                'kind', l.kind,
-                'address', l.address,
-                'asset', l.asset,
-                'amount', l.amount,
-                'coin_txid', l.coin_txid,
-                'coin_index', l.coin_index,
-                'wallet_index_id', l.wallet_index_id,
-                'position', l.position,
-                'seq', l.seq,
-                'total', l.total,
-                'total_received', l.total_received,
-                'total_sent', l.total_sent,
-                'archived_at', l.archived_at,
-                'amount_usd', l.amount_usd,
-                'total_received_usd', l.total_received_usd,
-                'total_sent_usd', l.total_sent_usd
-            )
-            ORDER BY l.leg_index
-        )
-        FROM leg l
-        WHERE l."transaction" = t.id
-    ), '[]') AS legs
-FROM "transaction" t;
 
 -- Every address the server knows on a network, keyed or watch-only: its
 -- key's curve and bytes (both NULL: watch-only, no key kept), and its tags
@@ -227,8 +204,13 @@ CREATE TABLE wallet (
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
 CREATE INDEX wallet_network ON wallet (chain, network);
--- Tag reads (the tags in use, the tag selectors) scan this, not the rows.
-CREATE INDEX wallet_tags ON wallet (tags);
+-- Searchable projection of wallet.tags, maintained in the same write.
+CREATE TABLE wallet_tag (
+    wallet_id TEXT NOT NULL REFERENCES wallet (id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (wallet_id, tag)
+);
+CREATE INDEX wallet_tag_page ON wallet_tag (tag, wallet_id);
 
 -- One asset of one wallet being indexed; its chain, network and address are
 -- the wallet's. Facts are kept for every block from birthday through
@@ -301,9 +283,8 @@ CREATE INDEX transaction_index_progress ON transaction_index (indexed_at);
 -- block above `finality_at`. `balance_pending`: what it will hold once
 -- every pending transaction lands: the total of its newest mined leg,
 -- any block (`n`; '0': none), with its pending legs (what this server sent,
--- not mined yet), in and out. Each
--- leg is one seek of `leg_wallet_index`. `SUM_DECIMAL` is the server's:
--- read only through its connections.
+-- not mined yet), in and out. Each last leg is a seek of `leg_wallet_index`.
+-- Read through a dsql connection so SUM_DECIMAL is registered.
 CREATE VIEW wallet_index_with_balance AS
 SELECT
     wi.*,
@@ -313,14 +294,20 @@ SELECT
     w.tags,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
-    MAX(i.tip - wi.indexed_at, 0) AS behind_tip,
+    CASE WHEN i.tip < wi.indexed_at THEN 0
+         ELSE i.tip - wi.indexed_at END AS behind_tip,
     i.confirmed AS finality_at,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total, '0')) AS balance_confirmed,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received, '0')) AS balance_confirmed_received,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent, '0')) AS balance_confirmed_sent,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received_usd, '0')) AS balance_confirmed_received_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent_usd, '0')) AS balance_confirmed_sent_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, (
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total, '0') END AS MONETARY_TEXT) AS balance_confirmed,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_received, '0') END AS MONETARY_TEXT) AS balance_confirmed_received,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_sent, '0') END AS MONETARY_TEXT) AS balance_confirmed_sent,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_received_usd, '0') END AS MONETARY_TEXT) AS balance_confirmed_received_usd,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_sent_usd, '0') END AS MONETARY_TEXT) AS balance_confirmed_sent_usd,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL THEN (
         SELECT SUM_DECIMAL(v)
         FROM (
             SELECT COALESCE(c.total, '0') AS v
@@ -339,18 +326,18 @@ SELECT
               AND m.position > i.confirmed
               AND m.kind IN (1, 2, 4)
         )
-    )) AS balance_confirmed_spendable,
-    IIF(wi.indexed_at IS NULL, NULL, (
+    ) END AS MONETARY_TEXT) AS balance_confirmed_spendable,
+    CAST(CASE WHEN wi.indexed_at IS NOT NULL THEN (
         SELECT SUM_DECIMAL(v)
         FROM (
             SELECT COALESCE(n.total, '0') AS v
             UNION ALL
-            SELECT IIF(p.kind IN (1, 2, 4), '-' || p.amount, p.amount)
+            SELECT CASE WHEN p.kind IN (1, 2, 4) THEN '-' || p.amount ELSE p.amount END
             FROM leg p
             WHERE p.wallet_index_id = wi.id
               AND p.position IS NULL
         )
-    )) AS balance_pending
+    ) END AS MONETARY_TEXT) AS balance_pending
 FROM wallet_index wi
 JOIN wallet w ON w.id = wi.wallet_id
 LEFT JOIN network_index i ON i.chain = w.chain
@@ -444,10 +431,10 @@ CREATE TABLE market_candle_1h (
     market     TEXT    NOT NULL REFERENCES market (name),
     asset      TEXT    NOT NULL,
     start      INTEGER NOT NULL,
-    open       TEXT    NOT NULL,
-    high       TEXT    NOT NULL,
-    low        TEXT    NOT NULL,
-    close      TEXT    NOT NULL,
+    open       MONETARY_TEXT    NOT NULL,
+    high       MONETARY_TEXT    NOT NULL,
+    low        MONETARY_TEXT    NOT NULL,
+    close      MONETARY_TEXT    NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (market, asset, start),
     CHECK (start % 3600 = 0)
@@ -499,8 +486,8 @@ CREATE TABLE network_endpoint_route (
     PRIMARY KEY (endpoint_id, method)
 ) WITHOUT ROWID;
 
--- One RPC node's counts, one row per `network_endpoint` row, made with it
--- (`network_endpoint_stats_made`): calls, failed_calls: its HTTP requests
+-- One RPC node's counts, one row per `network_endpoint` row, made with it:
+-- calls, failed_calls: its HTTP requests
 -- since it was stored, and the failed ones, each written as it finishes;
 -- updated_at: Unix ms of the last.
 CREATE TABLE network_endpoint_stats (
@@ -509,13 +496,6 @@ CREATE TABLE network_endpoint_stats (
     failed_calls INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 );
-
--- Every stored node starts with its counts at zero.
-CREATE TRIGGER network_endpoint_stats_made AFTER INSERT ON network_endpoint
-BEGIN
-    INSERT OR IGNORE INTO network_endpoint_stats (endpoint_id, calls, failed_calls, updated_at)
-    VALUES (NEW.id, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
-END;
 
 -- What disabled or enabled one RPC node, and why; its newest row is its
 -- state: none or kind `enabled`, enabled; any other, disabled, `message`
@@ -696,6 +676,8 @@ CREATE TABLE log (
 CREATE INDEX log_network ON log (chain, network, id);
 -- One event's entries, newest first.
 CREATE INDEX log_target ON log (target, id);
+-- Sparse levels (e.g. error): first and subsequent pages by id.
+CREATE INDEX log_level ON log (level, id);
 -- A job's entries, newest first.
 CREATE INDEX log_job ON log (job_id, id);
 -- A wallet's entries, newest first.
@@ -775,24 +757,6 @@ CREATE INDEX q_kind ON q (kind, topic) WHERE status IN (0, 1);
 -- A kind's due jobs.
 CREATE INDEX q_due ON q (kind, run_at) WHERE status IN (0, 1);
 
--- Each trigger run, with what its round saw (`stats`), and each send job it
--- queued, as the job is now: one row per job in the order queued
--- (`position`), its `job`, `status` and `reason` NULL when the job is no
--- longer kept; a run that queued none has one row of NULLs.
-CREATE VIEW trigger_run_with_jobs AS
-SELECT
-    run.id AS run,
-    run."trigger",
-    run.started_at,
-    run.stats,
-    queued.key AS position,
-    job.id AS job,
-    job.status,
-    job.reason
-FROM trigger_run run
-LEFT JOIN json_each(run.jobs) queued
-LEFT JOIN q job ON job.id = CAST(queued.value AS INTEGER);
-
 -- A person or team owner (design 096): the widest scopes anything they
 -- issue may have. Times are Unix ms; a session's `iat` is seconds, and one
 -- issued in the second of `invalidated_at` or before is refused.
@@ -824,7 +788,7 @@ CREATE TABLE user_key (
     revoked_at     INTEGER,                     -- The key itself refused, its sessions too.
     last_used_at   INTEGER
 );
-CREATE INDEX user_key_user ON user_key (user_id);
+CREATE INDEX user_key_user ON user_key (user_id, id);
 
 -- A user's TOTP (RFC 6238), on once confirmed.
 CREATE TABLE user_2fa (
@@ -941,6 +905,8 @@ VALUES
     ('tron', 'nile', 'https://nile.trongrid.io', 0),
     ('tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
     ('tron', 'mainnet', 'https://api.trongrid.io', 1);
+
+-- Db::migrate initializes the seeded endpoints' counters with a Rust timestamp.
 
 -- Each implemented market starts with its feed on.
 INSERT INTO market (name, feed, updated_at)

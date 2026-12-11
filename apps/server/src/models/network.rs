@@ -289,15 +289,13 @@ pub(crate) mod db {
                 table::explorer_transaction.eq(&network.explorer_transaction),
                 table::settings.eq(network.settings.to_string()),
             ))
+            .on_conflict((table::chain, table::name))
+            .do_nothing()
             .execute(conn)
-            .await;
-        match added {
-            Err(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            )) => return Ok(false),
-            added => added?,
-        };
+            .await?;
+        if added == 0 {
+            return Ok(false);
+        }
         network_asset::db::insert(conn, &network.chain, &network.network, &network.assets).await?;
         Ok(true)
     }

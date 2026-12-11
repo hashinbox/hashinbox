@@ -22,33 +22,24 @@ impl BlockStore for Stores {
             blocks::keep(c, blocks, &self.candles).await
         })
         .await?;
-        let mut summary = Kept::default();
-        for block in &kept {
-            let (position, transactions, matched) =
-                (block.position, block.transactions, block.matched);
-            let legs = block.legs.len();
-            if matched > 0 {
-                tracing::info!(target: crate::events::INDEX_BLOCK_MATCHED, position, transactions, matched, legs);
-            } else {
-                tracing::debug!(target: crate::events::INDEX_BLOCK_UNMATCHED, position, transactions, matched, legs);
-            }
-            for leg in block.legs.iter() {
-                let txid = leg.transaction.as_ref().map_or("-", |id| id.txid.as_str());
-                let total = leg.total.as_deref().unwrap_or("-");
-                tracing::info!(
-                    target: crate::events::INDEX_LEG,
-                    wallet = %leg.address, asset = %leg.asset, kind = leg.kind_name(),
-                    amount = %leg.amount, txid, position, total
-                );
-            }
-            for (txid, reverted) in &block.found {
-                let (txid, reverted) = (txid.as_str(), *reverted);
-                tracing::info!(target: crate::events::INDEX_FOUND, txid, position, reverted);
-            }
-            summary.matched += matched as u64;
-            summary.legs += legs as u64;
-        }
-        Ok(summary)
+        Ok(summary(&kept))
+    }
+
+    async fn insert_after(
+        &self,
+        blocks: &Blocks,
+        last: Option<&BlockHeader>,
+    ) -> ::error::Result<Kept> {
+        let mut conn = self.db.conn().await?;
+        let kept = blocks::keep_run(
+            &mut conn,
+            blocks,
+            &self.candles,
+            blocks::Tip::Observed(last),
+        )
+        .await?;
+        drop(conn);
+        Ok(summary(&kept))
     }
 
     async fn find_last(&self, network: &Network) -> ::error::Result<Option<BlockHeader>> {
@@ -67,4 +58,40 @@ impl BlockStore for Stores {
         })
         .await
     }
+    async fn delete_last(&self, network: &Network, last: &BlockHeader) -> ::error::Result<()> {
+        let mut conn = self.db.conn().await?;
+        blocks::delete_last(&mut conn, network, last).await
+    }
+}
+
+fn summary(kept: &[blocks::Kept]) -> Kept {
+    let mut summary = Kept::default();
+    for block in kept {
+        let (position, transactions, matched) = (block.position, block.transactions, block.matched);
+        let legs = block.legs.len();
+        if matched > 0 {
+            tracing::info!(target: crate::events::INDEX_BLOCK_MATCHED, position, transactions, matched, legs);
+        } else {
+            tracing::debug!(target: crate::events::INDEX_BLOCK_UNMATCHED, position, transactions, matched, legs);
+        }
+        for leg in block.legs.iter() {
+            let txid = leg.transaction.as_ref().map_or("-", |id| id.txid.as_str());
+            let total = leg
+                .total
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string);
+            tracing::info!(
+                target: crate::events::INDEX_LEG,
+                wallet = %leg.address, asset = %leg.asset, kind = leg.kind_name(),
+                amount = %leg.amount, txid, position, total
+            );
+        }
+        for (txid, reverted) in &block.found {
+            let (txid, reverted) = (txid.as_str(), *reverted);
+            tracing::info!(target: crate::events::INDEX_FOUND, txid, position, reverted);
+        }
+        summary.matched += matched as u64;
+        summary.legs += legs as u64;
+    }
+    summary
 }

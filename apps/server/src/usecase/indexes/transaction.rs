@@ -3,8 +3,8 @@
 //! bump) and [`restore`] (its undoing), and [`forget`], the one way a
 //! pending transaction goes.
 
-use base::TransactionIndex;
-use dsql::Conn;
+use crate::usecase::accounting::Write;
+use base::{Networked as _, TransactionIndex};
 use error::Wrap as _;
 
 use crate::models::{
@@ -23,20 +23,19 @@ use crate::models::{
 /// spend what it takes beyond what is in flight (the write rolls back);
 /// when a write fails.
 pub(crate) async fn record(
-    conn: &mut Conn,
+    conn: &mut Write<'_>,
     pending: &mut Transaction,
     index: &TransactionIndex,
 ) -> error::Result<()> {
-    dsql::begin(conn, async |conn| {
-        transaction::db::insert_pending(
-            conn,
-            pending,
-            i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
-        )
-        .await?;
-        transaction_index::db::insert(conn, index).await
-    })
-    .await
+    conn.require(pending.network())?;
+    conn.require(index.network())?;
+    transaction::db::insert_pending(
+        conn,
+        pending,
+        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+    )
+    .await?;
+    transaction_index::db::insert(conn, index).await
 }
 
 /// Replaces pending `current` with `next`, watched by `index`, in the
@@ -48,16 +47,18 @@ pub(crate) async fn record(
 ///
 /// As [`record`].
 pub(crate) async fn replace(
-    conn: &mut Conn,
+    conn: &mut Write<'_>,
     current: &TransactionId,
     next: &mut Transaction,
     index: &TransactionIndex,
 ) -> error::Result<()> {
-    dsql::begin(conn, async |conn| {
-        forget(conn, &[current], Why::Replaced).await?;
-        record(conn, next, index).await
-    })
-    .await
+    conn.require(&current.network)?;
+    error::ensure!(
+        forget(conn, &[current], Why::Replaced).await? == 1,
+        Aborted,
+        "payment no longer pending"
+    );
+    record(conn, next, index).await
 }
 
 /// Undoes [`replace`] in the caller's write, `next` refused by every node:
@@ -69,21 +70,33 @@ pub(crate) async fn replace(
 ///
 /// As [`record`].
 pub(crate) async fn restore(
-    conn: &mut Conn,
+    conn: &mut Write<'_>,
     current: &mut Transaction,
     next: &TransactionId,
 ) -> error::Result<()> {
-    dsql::begin(conn, async |conn| {
-        forget(conn, &[next], Why::Refused).await?;
-        transaction_index::db::delete(conn, next).await?;
-        // Kept before: its `broadcasted_at` stays.
-        transaction::db::insert_pending(
-            conn,
-            current,
-            i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
-        )
-        .await
-    })
+    conn.require(&next.network)?;
+    conn.require(current.network())?;
+    let old = transaction_index::db::get(conn, &current.id).await?;
+    let replacement = transaction_index::db::get(conn, next).await?;
+    error::ensure!(
+        old.found.is_none()
+            && old.progress.state != base::IndexState::NoData
+            && replacement.found.is_none(),
+        Aborted,
+        "replacement tracking changed"
+    );
+    error::ensure!(
+        forget(conn, &[next], Why::Refused).await? == 1,
+        Aborted,
+        "replacement no longer pending"
+    );
+    transaction_index::db::delete(conn, next).await?;
+    // Kept before: its `broadcasted_at` stays.
+    transaction::db::insert_pending(
+        conn,
+        current,
+        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+    )
     .await
 }
 
@@ -97,16 +110,13 @@ pub(crate) async fn restore(
 ///
 /// When a write fails.
 pub(crate) async fn forget(
-    conn: &mut Conn,
+    conn: &mut Write<'_>,
     ids: &[impl AsRef<str>],
     why: Why,
 ) -> error::Result<usize> {
-    dsql::begin(conn, async |conn| {
-        let gone = transaction::db::delete_pending(conn, ids).await?;
-        if why != Why::Replaced {
-            transaction_index::db::give_up(conn, &gone, why.as_str()).await?;
-        }
-        Ok(gone.len())
-    })
-    .await
+    let gone = transaction::db::delete_pending(conn, ids).await?;
+    if why != Why::Replaced {
+        transaction_index::db::give_up(conn, &gone, why.as_str()).await?;
+    }
+    Ok(gone.len())
 }

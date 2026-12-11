@@ -3,7 +3,7 @@
 //! model and the market candles in memory: each model writes its own
 //! table, the order lives here.
 
-use base::{Block as BaseBlock, Network};
+use base::{Blocks, Network, Networked};
 use dsql::Conn;
 
 use crate::models::{
@@ -39,12 +39,33 @@ pub(crate) struct Kept {
 /// nothing is kept then.
 pub(crate) async fn keep(
     conn: &mut Conn,
-    run: &[BaseBlock],
+    run: &Blocks,
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> error::Result<Vec<Kept>> {
-    dsql::begin(conn, async |tx| {
+    keep_run(conn, run, candles, Tip::Any).await
+}
+
+pub(crate) enum Tip<'a> {
+    Any,
+    Observed(Option<&'a base::BlockHeader>),
+}
+
+pub(crate) async fn keep_run(
+    conn: &mut Conn,
+    run: &Blocks,
+    candles: &MarketCandles1hExchangeAssetMapCached,
+    expected: Tip<'_>,
+) -> error::Result<Vec<Kept>> {
+    if run.is_empty() && matches!(expected, Tip::Any) {
+        return Ok(Vec::new());
+    }
+    let network = run.network();
+    super::accounting::write(conn, network, async |tx| {
+        if let Tip::Observed(last) = expected {
+            check_tip(tx, network, last).await?;
+        }
         let mut kept = Vec::with_capacity(run.len());
-        for base in run {
+        for base in run.iter() {
             let mut block = Block::try_from(base)?;
             block::db::insert(tx, &mut block).await?;
             kept.push(apply(tx, block, candles).await?);
@@ -119,17 +140,50 @@ pub(crate) async fn delete_from(
     network: &Network,
     from: i64,
 ) -> error::Result<()> {
-    let to = from - 1;
-    dsql::begin(conn, async |tx| {
-        transaction::db::delete_unbroadcast_from(tx, network, from).await?;
-        leg::db::delete_kind_from(tx, network, from, leg::ADJUSTMENT).await?;
-        leg::db::update_pending_from(tx, network, from).await?;
-        transaction::db::update_pending_from(tx, network, from).await?;
-        block::db::delete_from(tx, network, from).await?;
-        wallet_index::db::cap_indexed_at(tx, network, to).await?;
-        transaction_index::db::cap_indexed_at(tx, network, to).await?;
-        transaction_index::db::update_unfound_from(tx, network, from).await?;
-        Ok(())
+    super::accounting::write(conn, network, async |tx| undo(tx, network, from).await).await
+}
+
+/// Undo only the same tip that was checked against the node. Another writer
+/// may have already replaced it, even at exactly the same height.
+pub(crate) async fn delete_last(
+    conn: &mut Conn,
+    network: &Network,
+    last: &base::BlockHeader,
+) -> error::Result<()> {
+    super::accounting::write(conn, network, async |tx| {
+        check_tip(tx, network, Some(last)).await?;
+        undo(tx, network, crate::models::int(last.position)?).await
     })
     .await
+}
+
+async fn undo(tx: &mut Conn, network: &Network, from: i64) -> error::Result<()> {
+    let to = from - 1;
+    transaction::db::delete_unbroadcast_from(tx, network, from).await?;
+    leg::db::delete_kind_from(tx, network, from, leg::ADJUSTMENT).await?;
+    leg::db::update_pending_from(tx, network, from).await?;
+    transaction::db::update_pending_from(tx, network, from).await?;
+    block::db::delete_from(tx, network, from).await?;
+    wallet_index::db::cap_indexed_at(tx, network, to).await?;
+    transaction_index::db::cap_indexed_at(tx, network, to).await?;
+    transaction_index::db::update_unfound_from(tx, network, from).await?;
+    Ok(())
+}
+
+async fn check_tip(
+    tx: &mut Conn,
+    network: &Network,
+    expected: Option<&base::BlockHeader>,
+) -> error::Result<()> {
+    use error::ResultExt as _;
+    let tip = block::db::get_below(tx, network, i64::MAX)
+        .await
+        .optional()?;
+    let tip = tip.as_ref().map(base::BlockHeader::try_from).transpose()?;
+    error::ensure!(
+        tip.as_ref() == expected,
+        Aborted,
+        "kept tip changed; retry the step"
+    );
+    Ok(())
 }

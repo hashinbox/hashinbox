@@ -1,4 +1,4 @@
-//! The hashinbox process. PG currently supports initialization and two models;
+//! The hashinbox process. PG supports initialization and business storage;
 //! SQLite serves the complete application described below.
 //! Reads its command line (`config`), opens the
 //! one SQLite file (created when new), builds the container (`base::Container`) of every
@@ -27,6 +27,14 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/backend.rs"]
 mod backend_tests;
+
+#[cfg(test)]
+#[path = "../tests/ledger.rs"]
+mod ledger_tests;
+
+#[cfg(test)]
+#[path = "../tests/list_query_plans.rs"]
+mod list_query_plans;
 
 use std::{sync::Arc, time::Duration};
 
@@ -57,9 +65,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
             let db = db::Db::open_pool(&storage)?;
             db.migrate().await?;
             if cfg!(feature = "pg") {
-                println!(
-                    "Settings and markets initialized; PostgreSQL serve is not supported yet."
-                );
+                println!("Database initialized; PostgreSQL serve is not supported yet.");
             } else {
                 println!("Database initialized.");
             }
@@ -68,9 +74,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
         Some(Command::Serve(serve)) => serve,
     };
     if cfg!(feature = "pg") {
-        error::bail!(
-            "PostgreSQL currently supports migration and the setting/market models, not serve"
-        );
+        error::bail!("PostgreSQL supports business storage, not serve (queue redesign pending)");
     }
     config.validate()?;
     let face = ui::Settings::from_params(ui::SettingsParams {

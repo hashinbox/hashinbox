@@ -147,13 +147,13 @@ async fn clear(db: &crate::db::Db) {
 async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::begin(&mut conn, async |tx| {
-        let (chain, name) = (network.network.chain.to_string(), network.network.name);
+        let (chain, name) = (network.network.chain.to_string(), &network.network.name);
         diesel::sql_query(
             "INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms, \
              confirmations, settings) VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
         )
         .bind::<Text, _>(&chain)
-        .bind::<Text, _>(&name)
+        .bind::<Text, _>(name)
         .bind::<Nullable<Text>, _>(&network.chain_id)
         .bind::<Bool, _>(network.testnet)
         .bind::<BigInt, _>(
@@ -173,7 +173,7 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
                  decimals) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind::<Text, _>(&chain)
-            .bind::<Text, _>(&name)
+            .bind::<Text, _>(name)
             .bind::<Text, _>(&asset.asset)
             .bind::<Text, _>(kind)
             .bind::<Nullable<Text>, _>(&asset.contract)
@@ -182,17 +182,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .execute(tx)
             .await?;
         }
-        for (position, url) in urls.iter().enumerate() {
-            diesel::sql_query(
-                "INSERT INTO network_endpoint (chain, network, url, position) VALUES (?, ?, ?, ?)",
-            )
-            .bind::<Text, _>(&chain)
-            .bind::<Text, _>(&name)
-            .bind::<Text, _>(url)
-            .bind::<BigInt, _>(i64::try_from(position).wrap(error::Kind::Internal)?)
-            .execute(tx)
-            .await?;
-        }
+        let endpoints =
+            crate::models::RpcEndpoints::new(urls.into_iter().map(rpc::Endpoint::new).collect());
+        crate::models::endpoint::db::upsert(tx, &network.network, &endpoints).await?;
         Ok::<_, error::Error>(())
     })
     .await

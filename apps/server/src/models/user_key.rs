@@ -208,14 +208,21 @@ pub(crate) mod db {
         user_id: &str,
         page: Page<String>,
     ) -> QueryResult<Vec<UserKey>> {
+        page_query(user_id, page).load(conn).await
+    }
+
+    pub(crate) fn page_query<'a>(
+        user_id: &'a str,
+        page: Page<String>,
+    ) -> impl dsql::diesel_async::methods::LoadQuery<'a, Conn, UserKey>
+    + diesel::query_builder::QueryFragment<dsql::Backend>
+    + 'a {
         user_key::table
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::id.gt(page.after.unwrap_or_default()))
             .order(user_key::id)
             .limit(page.limit)
             .select(UserKey::as_select())
-            .load(conn)
-            .await
     }
 
     /// Revokes user `user_id`'s key `id` at `at` (Unix ms), if not revoked

@@ -3,8 +3,8 @@
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
 //! it. SQLite `serve` initializes new files; `migration` initializes a schema
-//! with no existing relations. PG currently provides settings and the market
-//! catalogue only.
+//! with no existing relations. Each schema includes the business tables;
+//! PostgreSQL queue claims are a separate rollout.
 
 #[cfg_attr(feature = "sqlite", path = "db/sqlite.rs")]
 #[cfg_attr(feature = "pg", path = "db/pg.rs")]
@@ -13,13 +13,6 @@ mod backend;
 use error::Context as _;
 
 pub(crate) use backend::Storage;
-
-diesel::define_sql_function! {
-    /// Exact sum of decimal texts; NULL when one does not decode.
-    #[aggregate]
-    #[sql_name = "SUM_DECIMAL"]
-    fn sum_decimal(amount: diesel::sql_types::Text) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
-}
 
 diesel::define_sql_function! {
     /// `COALESCE(a, b)`: `a`, or `b` when `a` is NULL. Built in on every
@@ -96,6 +89,7 @@ impl Db {
                 "database schema already contains relations; migration only initializes an empty schema"
             );
             tx.batch_execute(backend::INIT_SQL).await?;
+            crate::models::endpoint_stats::db::seed(tx, crate::models::int(tasks::now())?).await?;
             Ok(())
         })
         .await

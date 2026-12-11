@@ -358,17 +358,16 @@ pub(crate) mod db {
         network: &Network,
         page: Page<i64>,
     ) -> QueryResult<Vec<Block>> {
+        let rows = page_query(network, page).load::<Row>(conn).await?;
+        Ok(rows.into_iter().map(Block::from).collect())
+    }
+
+    pub(crate) fn page_query(network: &Network, page: Page<i64>) -> block::BoxedQuery<'_, Backend> {
         let mut query = of!(network).into_boxed();
         if let Some(before) = page.after {
             query = query.filter(block::position.lt(before));
         }
-        let rows = query
-            .order(block::position.desc())
-            .limit(page.limit)
-            .select(Row::as_select())
-            .load(conn)
-            .await?;
-        Ok(rows.into_iter().map(Block::from).collect())
+        query.order(block::position.desc()).limit(page.limit)
     }
 
     /// The block of `network` at `position`; not found unless kept.

@@ -104,15 +104,16 @@ pub(crate) async fn insert(
     user: &User,
     root: bool,
 ) -> error::Result<Result<(), Error>> {
-    if root && user::db::any(conn).await? {
-        return Ok(Err(Error::already_exists("the root user exists already")));
+    if root {
+        // There is no first row to lock. Serialize the first-user check with
+        // inserts, just for bootstrap; SQLite's write transaction already does so.
+        dsql::pg! { dsql::batch(conn, "LOCK TABLE \"user\" IN SHARE ROW EXCLUSIVE MODE").await?; }
+        if user::db::any(conn).await? {
+            return Ok(Err(Error::already_exists("the root user exists already")));
+        }
     }
-    match user::db::insert(conn, user).await {
-        Err(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            _,
-        )) => return Ok(Err(Error::already_exists("the email is taken"))),
-        kept => kept?,
+    if !user::db::insert(conn, user).await? {
+        return Ok(Err(Error::already_exists("the email is taken")));
     }
     Ok(Ok(()))
 }

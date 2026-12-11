@@ -46,7 +46,7 @@ pub use insert::InsertAll;
 pub use page::{
     After, Before, Cursor, DEFAULT_LIMIT, Keyed, MAX_LIMIT, Page, PageError, Paged, after, before,
 };
-pub use tx::{begin, in_transaction, read};
+pub use tx::{begin, in_transaction, locked, read};
 pub use types::{Json, int, uint, write_text};
 
 /// Diesel, for the paths [`text!`] expands to.
