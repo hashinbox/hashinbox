@@ -48,6 +48,56 @@ where
     run(conn, WRITE, work).await
 }
 
+/// Opens a fresh write and acquires `key` before any caller statement.
+/// Never upgrades or reuses an ambient transaction (which may be read-only
+/// or have taken other locks already). Compose inner work in `work` instead.
+/// On SQLite the write itself already excludes every other writer.
+///
+/// # Errors
+///
+/// An ambient transaction, contention, a database error, or `work`'s error.
+pub async fn locked<T>(
+    conn: &mut Conn,
+    key: i64,
+    work: impl AsyncFnOnce(&mut Conn) -> error::Result<T>,
+) -> error::Result<T> {
+    error::ensure!(
+        !in_transaction(conn)?,
+        FailedPrecondition,
+        "locked write needs a fresh transaction"
+    );
+    begin(conn, async |tx| {
+        #[cfg(feature = "pg")]
+        acquire(tx, key).await?;
+        #[cfg(feature = "sqlite")]
+        let _ = key;
+        work(tx).await
+    })
+    .await
+}
+
+#[cfg(feature = "pg")]
+async fn acquire(conn: &mut Conn, key: i64) -> error::Result<()> {
+    use diesel::sql_types::BigInt;
+    use diesel_async::RunQueryDsl as _;
+
+    crate::batch(conn, "SET LOCAL lock_timeout = '5s'").await?;
+    // This statement can only contend for the requested advisory key. Treat
+    // a DB rejection here as retryable, preserving the underlying PG error.
+    diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
+        .bind::<BigInt, _>(key)
+        .execute(conn)
+        .await
+        .map_err(|e| {
+            error::Error::new(
+                error::Kind::Unavailable,
+                "could not acquire accounting lock",
+            )
+            .caused_by(e)
+        })?;
+    Ok(())
+}
+
 /// Runs `work` in one read transaction (one snapshot) on `conn`, or reuses the
 /// existing transaction without changing its isolation, as [`begin`].
 /// A [`begin`] inside it passes through:

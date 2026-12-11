@@ -2,6 +2,9 @@
 //! curve and bytes kept) or watch-only, its tags, and (read at a tip) its
 //! indexes with their balances, progress and legs.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use base::{Address, Addressed, Chain, Network, Networked, Signer};
@@ -221,24 +224,19 @@ impl dsql::Keyed for Wallet {
 pub(crate) mod db {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use diesel::{
-        dsl::sql,
-        prelude::*,
-        sql_types::{BigInt, Bool, Nullable, Text},
-        sqlite::Sqlite,
-    };
-    use dsql::{Conn, Page, prelude::RunQueryDsl};
+    use diesel::prelude::*;
+    use dsql::{Backend, Conn, Page, prelude::RunQueryDsl};
     use error::ensure;
 
     use super::{Json, Secret, Wallet, WalletId, is_tag};
     use crate::models::{
-        schema::wallet,
+        schema::{wallet, wallet_index_with_balance as wi, wallet_tag},
         wallet_index::{WalletIndex, db::IndexRow},
     };
 
     /// One `wallet` row: a [`Wallet`] with its key, without its indexes.
     #[derive(Queryable, QueryableByName, Selectable)]
-    #[diesel(table_name = wallet, check_for_backend(Sqlite))]
+    #[diesel(table_name = wallet, check_for_backend(Backend))]
     struct Row {
         id: WalletId,
         chain: String,
@@ -268,39 +266,21 @@ pub(crate) mod db {
         }
     }
 
-    /// A row of [`get`] / [`find_page`]: a wallet with its indexes.
-    #[derive(QueryableByName)]
-    struct AtTip {
-        #[diesel(sql_type = Text)]
+    /// A wallet projection that never selects key material.
+    #[derive(Queryable)]
+    struct PublicRow {
         id: WalletId,
-        #[diesel(sql_type = Text)]
         chain: String,
-        #[diesel(sql_type = Text)]
         network: String,
-        #[diesel(sql_type = Text)]
         address: String,
-        #[diesel(sql_type = Bool)]
         keyed: bool,
-        #[diesel(sql_type = Text)]
         tags: Json<BTreeSet<String>>,
-        #[diesel(sql_type = Nullable<Text>)]
         external_id: Option<String>,
-        #[diesel(sql_type = Text)]
-        indexes: Json<BTreeMap<String, IndexRow>>,
     }
 
-    /// The row as its wallet, without its key.
-    impl TryFrom<AtTip> for Wallet {
-        type Error = error::Error;
-
-        fn try_from(row: AtTip) -> error::Result<Self> {
-            let indexes = row
-                .indexes
-                .0
-                .into_iter()
-                .map(|(asset, index)| Ok((asset, WalletIndex::try_from(index)?)))
-                .collect::<error::Result<_>>()?;
-            Ok(Self {
+    impl From<PublicRow> for Wallet {
+        fn from(row: PublicRow) -> Self {
+            Self {
                 id: row.id,
                 chain: row.chain,
                 network: row.network,
@@ -308,129 +288,104 @@ pub(crate) mod db {
                 keyed: row.keyed,
                 tags: row.tags,
                 external_id: row.external_id,
-                indexes,
+                indexes: BTreeMap::new(),
                 curve: None,
                 secret: Secret(None),
-            })
+            }
         }
     }
 
-    /// Wallet `id` with its indexes measured against their network's
-    /// `network` row, in one query. Never its key.
-    ///
-    /// # Errors
-    ///
-    /// Not found unless kept; when the read fails or a stored value does not decode.
-    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> error::Result<Wallet> {
-        let id = id.as_ref();
-        // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
-        // them) as one JSON object by asset. No key is read.
-        let row: AtTip = diesel::sql_query(
-            r#"
-            SELECT
-                w.id,
-                w.chain,
-                w.network,
-                w.address,
-                w.secret IS NOT NULL AS keyed,
-                w.tags,
-                w.external_id,
-                COALESCE((
-                    SELECT json_group_object(
-                        wi.asset,
-                        json_object(
-                            'id', wi.id,
-                            'wallet_id', wi.wallet_id,
-                            'asset', wi.asset,
-                            'requested_from', wi.requested_from,
-                            'birthday', wi.birthday,
-                            'indexed_at', wi.indexed_at,
-                            'state', wi.state,
-                            'reason', wi.reason,
-                            'indexed_through', wi.indexed_through,
-                            'behind_tip', wi.behind_tip,
-                            'finality_at', wi.finality_at,
-                            'balance_confirmed', wi.balance_confirmed,
-                            'balance_confirmed_received', wi.balance_confirmed_received,
-                            'balance_confirmed_sent', wi.balance_confirmed_sent,
-                            'balance_confirmed_received_usd', wi.balance_confirmed_received_usd,
-                            'balance_confirmed_sent_usd', wi.balance_confirmed_sent_usd,
-                            'balance_pending', wi.balance_pending,
-                            'keyed', json(iif(wi.keyed, 'true', 'false')),
-                            'balance_confirmed_spendable', wi.balance_confirmed_spendable
-                        )
-                    )
-                    FROM wallet_index_with_balance wi
-                    WHERE wi.wallet_id = w.id
-                ), '{}') AS indexes
-            FROM wallet w
-            WHERE w.id = ?1"#,
-        )
-        .bind::<Text, _>(id)
-        .get_result(conn)
-        .await?;
-        row.try_into()
+    enum Pick<'a> {
+        One(&'a str),
+        Page(Page<String>),
     }
 
-    /// At most `page.limit` wallets with an id after `page.after` when given,
-    /// by id, each as [`get`], in one query.
-    ///
-    /// # Errors
-    ///
-    /// As [`get`].
+    // Constrain both sides: SQLite otherwise materializes balances for
+    // *every* index before the outer join, even for a single wallet.
+    macro_rules! with_indexes {
+        ($parents:expr, $children:expr) => {
+            wallet::table
+                .left_join(wi::table.on(wi::wallet_id.eq(wallet::id).and($children)))
+                .filter($parents)
+                .select((
+                    (
+                        wallet::id,
+                        wallet::chain,
+                        wallet::network,
+                        wallet::address,
+                        wallet::secret.is_not_null(),
+                        wallet::tags,
+                        wallet::external_id,
+                    ),
+                    Option::<IndexRow>::as_select(),
+                ))
+                .order_by(wallet::id)
+        };
+    }
+    macro_rules! wallet_page {
+        ($page:expr) => {{
+            let w = diesel::alias!(wallet as parents);
+            let id = w.field(wallet::id);
+            let ids = w
+                .select(id)
+                .filter(id.gt($page.after.unwrap_or_default()))
+                .order_by(id)
+                .limit($page.limit);
+            let parents = wallet::id.eq_any(ids.clone());
+            let children = wi::wallet_id.eq_any(ids);
+            with_indexes!(parents, children)
+        }};
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_query(
+        page: Page<String>,
+    ) -> impl diesel::query_builder::QueryFragment<Backend> + Send {
+        wallet_page!(page)
+    }
+
+    /// Select parent ids *before* the join, so LIMIT counts wallets rather
+    /// than assets. The single statement measures all children at one snapshot,
+    /// even when called inside a read-committed write transaction.
+    async fn read(conn: &mut Conn, pick: Pick<'_>) -> error::Result<Vec<Wallet>> {
+        let rows: Vec<(PublicRow, Option<IndexRow>)> = match pick {
+            Pick::One(id) => {
+                with_indexes!(wallet::id.eq(id), wi::wallet_id.eq(id))
+                    .load(conn)
+                    .await?
+            }
+            Pick::Page(page) => wallet_page!(page).load(conn).await?,
+        };
+        let mut wallets = Vec::new();
+        let mut current: Option<Wallet> = None;
+        for (row, index) in rows {
+            if current.as_ref().is_some_and(|wallet| wallet.id != row.id) {
+                wallets.extend(current.take());
+            }
+            let wallet = current.get_or_insert_with(|| row.into());
+            if let Some(index) = index {
+                let index = WalletIndex::try_from(index)?;
+                wallet.indexes.insert(index.asset.id.clone(), index);
+            }
+        }
+        wallets.extend(current);
+        Ok(wallets)
+    }
+
+    /// Wallet `id` with all its indexes or not found. Never reads its key.
+    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> error::Result<Wallet> {
+        read(conn, Pick::One(id.as_ref()))
+            .await?
+            .pop()
+            .ok_or_else(|| diesel::result::Error::NotFound.into())
+    }
+
+    /// At most `page.limit` wallets after `page.after`, by id, each as [`get`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
         page: Page<String>,
     ) -> error::Result<Vec<Wallet>> {
-        // As in [`get`], for at most `?2` wallets with an id after `?1`, by id.
-        let rows: Vec<AtTip> = diesel::sql_query(
-            r#"
-            SELECT
-                w.id,
-                w.chain,
-                w.network,
-                w.address,
-                w.secret IS NOT NULL AS keyed,
-                w.tags,
-                w.external_id,
-                COALESCE((
-                    SELECT json_group_object(
-                        wi.asset,
-                        json_object(
-                            'id', wi.id,
-                            'wallet_id', wi.wallet_id,
-                            'asset', wi.asset,
-                            'requested_from', wi.requested_from,
-                            'birthday', wi.birthday,
-                            'indexed_at', wi.indexed_at,
-                            'state', wi.state,
-                            'reason', wi.reason,
-                            'indexed_through', wi.indexed_through,
-                            'behind_tip', wi.behind_tip,
-                            'finality_at', wi.finality_at,
-                            'balance_confirmed', wi.balance_confirmed,
-                            'balance_confirmed_received', wi.balance_confirmed_received,
-                            'balance_confirmed_sent', wi.balance_confirmed_sent,
-                            'balance_confirmed_received_usd', wi.balance_confirmed_received_usd,
-                            'balance_confirmed_sent_usd', wi.balance_confirmed_sent_usd,
-                            'balance_pending', wi.balance_pending,
-                            'keyed', json(iif(wi.keyed, 'true', 'false')),
-                            'balance_confirmed_spendable', wi.balance_confirmed_spendable
-                        )
-                    )
-                    FROM wallet_index_with_balance wi
-                    WHERE wi.wallet_id = w.id
-                ), '{}') AS indexes
-            FROM wallet w
-            WHERE w.id > ?1
-            ORDER BY w.id
-            LIMIT ?2"#,
-        )
-        .bind::<Text, _>(page.after.unwrap_or_default())
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await?;
-        rows.into_iter().map(Wallet::try_from).collect()
+        read(conn, Pick::Page(page)).await
     }
 
     /// Keeps `wallet` without its tags: a new row, or, for a kept row, its key
@@ -517,41 +472,30 @@ pub(crate) mod db {
             .await
     }
 
-    /// A tag in use.
-    #[derive(QueryableByName)]
-    struct InUse {
-        #[diesel(sql_type = Text)]
-        tag: String,
-    }
-
-    /// At most `page.limit` tags in use on any wallet after `page.after` when
-    /// given, sorted, each once. Reads only the tags (their index).
+    /// At most `page.limit` distinct tags after the cursor in tag-index order.
     pub(crate) async fn find_tags_page(
         conn: &mut Conn,
         page: Page<String>,
     ) -> QueryResult<Vec<String>> {
-        let rows: Vec<InUse> = diesel::sql_query(
-            "
-            SELECT DISTINCT
-                j.value AS tag
-            FROM wallet w, json_each(w.tags) j
-            WHERE j.value > ?1
-            ORDER BY tag
-            LIMIT ?2",
-        )
-        .bind::<Text, _>(page.after.unwrap_or_default())
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await?;
-        Ok(rows.into_iter().map(|row| row.tag).collect())
+        tags_page_query(page).load(conn).await
+    }
+
+    /// The executable tag-page query, also checked by the access-plan tests.
+    pub(crate) fn tags_page_query(
+        page: Page<String>,
+    ) -> wallet_tag::BoxedQuery<'static, Backend, diesel::sql_types::Text> {
+        wallet_tag::table
+            .select(wallet_tag::tag)
+            .distinct()
+            .filter(wallet_tag::tag.gt(page.after.unwrap_or_default()))
+            .order_by(wallet_tag::tag)
+            .limit(page.limit)
+            .into_boxed()
     }
 
     /// How many tags every wallet carries, summed.
     pub(crate) async fn count_tags(conn: &mut Conn) -> QueryResult<i64> {
-        wallet::table
-            .select(sql::<BigInt>("COALESCE(SUM(json_array_length(tags)), 0)"))
-            .get_result(conn)
-            .await
+        wallet_tag::table.count().get_result(conn).await
     }
 
     /// Adds (`add`) or removes `tag` on wallet `id`; `None` when no such
@@ -572,26 +516,41 @@ pub(crate) mod db {
             InvalidArgument,
             "a tag is 1 to 64 of [a-z0-9-]: {tag:?}"
         );
-        let Some(Json(mut tags)) = wallet::table
-            .find(id)
-            .select(wallet::tags)
-            .first::<Json<BTreeSet<String>>>(conn)
-            .await
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let changed = if add {
-            tags.insert(tag.to_owned())
-        } else {
-            tags.remove(tag)
-        };
-        if changed {
-            diesel::update(wallet::table.find(id))
-                .set(wallet::tags.eq(Json(tags)))
-                .execute(conn)
-                .await?;
-        }
-        Ok(Some(changed))
+        // Lock the parent before reading the JSON set: concurrent tag edits
+        // cannot overwrite one another. SQLite's BEGIN IMMEDIATE already does this.
+        dsql::begin(conn, async |conn| {
+            let query = wallet::table.find(id).select(wallet::tags);
+            let query = dsql::choose!([sqlite] => query, [pg] => query.for_update());
+            let Some(Json(mut tags)) = query
+                .first::<Json<BTreeSet<String>>>(conn)
+                .await
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let changed = if add {
+                tags.insert(tag.to_owned())
+            } else {
+                tags.remove(tag)
+            };
+            if changed {
+                if add {
+                    diesel::insert_into(wallet_tag::table)
+                        .values((wallet_tag::wallet_id.eq(id), wallet_tag::tag.eq(tag)))
+                        .execute(conn)
+                        .await?;
+                } else {
+                    diesel::delete(wallet_tag::table.find((id, tag)))
+                        .execute(conn)
+                        .await?;
+                }
+                diesel::update(wallet::table.find(id))
+                    .set(wallet::tags.eq(Json(tags)))
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(Some(changed))
+        })
+        .await
     }
 }

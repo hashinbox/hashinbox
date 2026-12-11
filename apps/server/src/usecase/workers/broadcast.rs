@@ -185,6 +185,7 @@ enum Sent {
 
 /// Where a payment stands at a check, by the transaction index of each
 /// version sent.
+#[derive(Clone, PartialEq, Eq)]
 enum Watched {
     /// This version (txid) is in a final block.
     Landed(String),
@@ -336,7 +337,7 @@ impl Broadcast {
         &self,
         task: &mut Context<'_, SendIntent, Progress>,
         progress: Progress,
-        write: impl AsyncFnOnce(&mut Conn) -> error::Result<()>,
+        write: impl AsyncFnOnce(&mut crate::usecase::accounting::Write<'_>) -> error::Result<()>,
     ) -> error::Result<Result<(), transaction::Refused>> {
         let job = task.job();
         let row = Row::try_from(&Job {
@@ -349,17 +350,8 @@ impl Broadcast {
         );
         let now = i64::try_from(tasks::now()).wrap(error::Kind::Internal)?;
         let mut conn = self.db.conn().await?;
-        let recorded = dsql::begin(&mut conn, async |tx| {
-            // A refusal rolls the write back: nothing recorded.
-            write(tx).await?;
-            error::ensure!(
-                task::db::update(tx, id, attempt, &row, now).await?,
-                Aborted,
-                "the run has ended"
-            );
-            Ok::<_, error::Error>(())
-        })
-        .await;
+        let network = task.input().sender().network;
+        let recorded = checkpoint(&mut conn, &network, &row, id, attempt, now, write).await;
         drop(conn);
         if let Err(error) = recorded {
             return error::on!(error, {
@@ -377,7 +369,9 @@ impl Broadcast {
         let Some(kept) = self.kept(network, txid).await? else {
             return Ok(Sent::Forgotten);
         };
-        if kept.block.is_some() {
+        // A lookup-by-hash settle records a mined position and outcome
+        // without a block row. It must not broadcast the signed bytes again.
+        if kept.position.is_some() {
             return Ok(Sent::Mined);
         }
         Ok(
@@ -407,26 +401,35 @@ impl Broadcast {
         progress: &Progress,
         tracking: Tracking,
     ) -> error::Result<Watched> {
-        let ids = progress.ids(network)?;
         let mut conn = self.db.conn().await?;
-        let (indexes, height) = dsql::read(&mut conn, async |tx| {
-            let mut indexes = Vec::with_capacity(ids.len());
-            for id in &ids {
-                indexes.push(transaction_index::db::get(tx, id).await.optional()?);
-            }
-            let confirmed = network_index::db::get_confirmed(tx, network)
-                .await
-                .optional()?;
-            let height = match confirmed {
-                Some(confirmed) => block::db::get_height_at_or_below(tx, network, confirmed)
-                    .await
-                    .optional()?,
-                None => None,
-            };
-            Ok::<_, error::Error>((indexes, height))
+        dsql::read(&mut conn, async |tx| {
+            Self::watch_locked(tx, network, progress, tracking).await
         })
-        .await?;
-        drop(conn);
+        .await
+    }
+
+    /// Evaluate the same decision under the accounting lock before releasing
+    /// reservations or recording a replacement. Signing/RPC stay outside.
+    async fn watch_locked(
+        tx: &mut Conn,
+        network: &Network,
+        progress: &Progress,
+        tracking: Tracking,
+    ) -> error::Result<Watched> {
+        let ids = progress.ids(network)?;
+        let mut indexes = Vec::with_capacity(ids.len());
+        for id in &ids {
+            indexes.push(transaction_index::db::get(tx, id).await.optional()?);
+        }
+        let confirmed = network_index::db::get_confirmed(tx, network)
+            .await
+            .optional()?;
+        let height = match confirmed {
+            Some(confirmed) => block::db::get_height_at_or_below(tx, network, confirmed)
+                .await
+                .optional()?,
+            None => None,
+        };
         let expired = |index: &TransactionIndex| {
             height
                 .and_then(|height| u64::try_from(height).ok())
@@ -549,6 +552,11 @@ impl Broadcast {
             };
             let (old, mut pending) = (current.id.clone(), Transaction::try_from(&next)?);
             let replaced = self.record(task, bumped.clone(), async |tx| {
+                error::ensure!(
+                    Self::watch_locked(tx, network, progress, tracking).await? == Watched::BumpDue,
+                    Aborted,
+                    "bump is no longer due"
+                );
                 transaction_indexes::replace(tx, &old, &mut pending, &index).await
             });
             match replaced.await? {
@@ -593,7 +601,10 @@ impl Broadcast {
         if versions.is_empty() {
             return Ok(());
         }
+        let network = task.input().sender().network;
+        let tracking = self.tracking(&network);
         let dropped = self.record(task, progress.clone(), async |tx| {
+            error::ensure!(matches!(Self::watch_locked(tx, &network, progress, tracking).await?, Watched::Expired { versions: now, left: true, .. } if now == versions), Aborted, "expired versions changed");
             delete(tx, &versions).await
         });
         dropped.await??;
@@ -625,7 +636,10 @@ impl Broadcast {
             ..progress.clone()
         };
         let mut pending = Transaction::try_from(&next)?;
+        let network = task.input().sender().network;
+        let tracking = self.tracking(&network);
         let recorded = self.record(task, renewed, async |tx| {
+            error::ensure!(matches!(Self::watch_locked(tx, &network, progress, tracking).await?, Watched::Expired { versions, left: false, settled: false } if versions == expired), Aborted, "renewal is no longer due");
             delete(tx, &expired).await?;
             transaction_indexes::record(tx, &mut pending, &index).await
         });
@@ -702,17 +716,47 @@ impl Broadcast {
             Ok(ids) => ids,
             Err(error) => return Ack::from(error),
         };
+        let tracking = self.tracking(&network);
         let ended = Progress {
             outcome: Some(outcome),
             reason: match &ack {
                 Ack::Fail(why) => Some(why.clone()),
                 _ => None,
             },
-            ..progress
+            ..progress.clone()
         };
         let txid = ended.txid.clone();
         let versions = ended.replaced.len() + 1;
-        let written = self.record(task, ended, async |tx| delete(tx, &ids).await);
+        let written = self.record(task, ended, async |tx| {
+            let watch = Self::watch_locked(tx, &network, &progress, tracking).await?;
+            let valid = match (outcome, watch) {
+                (Outcome::Cancelled, Watched::Landed(id)) => progress.cancels.contains(&id),
+                (Outcome::Final, Watched::Landed(id)) => !progress.cancels.contains(&id),
+                (Outcome::Expired, Watched::Expired { left: false, .. })
+                | (Outcome::Reverted, Watched::Reverted)
+                | (Outcome::Forgotten, Watched::Gone) => true,
+                (Outcome::Forgotten, _) if !progress.sent => {
+                    transaction::db::get(tx, &TransactionId::new(&network, &progress.txid)?)
+                        .await
+                        .optional()?
+                        .is_none()
+                }
+                (Outcome::Refused, _) => {
+                    let id = TransactionId::new(&network, &progress.txid)?;
+                    transaction_index::db::get(tx, &id)
+                        .await
+                        .optional()?
+                        .is_some_and(|i| i.found.is_none())
+                        && transaction::db::get(tx, &id)
+                            .await
+                            .optional()?
+                            .is_some_and(|t| t.position.is_none())
+                }
+                _ => false,
+            };
+            error::ensure!(valid, Aborted, "payment outcome changed; retry");
+            delete(tx, &ids).await
+        });
         match written.await {
             Ok(Ok(())) => {
                 let name = serde_json::to_value(outcome).unwrap_or_default();
@@ -996,6 +1040,29 @@ fn refused(error: &TransactionError) -> String {
     format!("refused: {named}: {}", error.message)
 }
 
+/// Payment/index rows and the existing job-attempt fence commit together.
+pub(crate) async fn checkpoint(
+    conn: &mut Conn,
+    network: &Network,
+    row: &Row,
+    id: i64,
+    attempt: i32,
+    now: i64,
+    write: impl AsyncFnOnce(&mut crate::usecase::accounting::Write<'_>) -> error::Result<()>,
+) -> error::Result<()> {
+    crate::usecase::accounting::write(conn, network, async |tx| {
+        // A refusal rolls the write back: nothing recorded.
+        write(tx).await?;
+        error::ensure!(
+            task::db::update(tx, id, attempt, row, now).await?,
+            Aborted,
+            "the run has ended"
+        );
+        Ok::<_, error::Error>(())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use base::{Reason, TransactionError, TransactionErrorKind};
@@ -1020,5 +1087,44 @@ mod tests {
             "refused: nonce too low"
         );
         assert_eq!(error(None), "refused: nonce too low");
+    }
+
+    /// A job may still say "not sent" after its index found it by hash.
+    /// The container has no nodes: consulting it cannot answer `Mined`.
+    #[tokio::test]
+    async fn recovery_skips_broadcast_for_a_hash_found_payment() {
+        use super::{Broadcast, Sent, Transaction, transaction_indexes};
+        use crate::usecase::{accounting, sdk::Stores};
+        use base::{TransactionIndexStore as _, testing::fixtures::payment};
+        use dsql::prelude::SimpleAsyncConnection as _;
+
+        crate::backend_tests::with_db(async |db| {
+            let network = base::Network::new(base::Chain::new("bitcoin"), "regtest");
+            let stores = Stores::new(db.clone(), Default::default());
+            let worker = Broadcast::new(
+                std::sync::Arc::new(base::Container::new(Stores::storage(db.clone(), Default::default()))),
+                db.clone(),
+            );
+            let mut conn = db.conn().await.unwrap();
+            conn.batch_execute("INSERT INTO network (chain, network, testnet, enabled, block_time_ms, confirmations) VALUES ('bitcoin','regtest',TRUE,TRUE,600000,1)").await.unwrap();
+            for (txid, reverted) in [("found", false), ("reverted", true)] {
+                let mut payment = payment(&network, txid, "external", 1, None);
+                payment.state = base::TransactionState::Pending;
+                payment.order = None;
+                let index = base::TransactionIndex {
+                    transaction: payment.id.clone(), broadcasted_at: 1,
+                    expires_height: None, found: None, reverted: false, progress: Default::default(), confirmed: None,
+                };
+                let mut row = Transaction::try_from(&payment).unwrap();
+                accounting::write(&mut conn, &network, async |tx| {
+                    transaction_indexes::record(tx, &mut row, &index).await
+                }).await.unwrap();
+                stores.settle(&index, &base::Confirmed { position: 4, found: Some(2), reverted }).await.unwrap();
+                let kept = worker.kept(&network, txid).await.unwrap().unwrap();
+                assert!(kept.block.is_none());
+                assert_eq!(kept.position, Some(2));
+                assert!(matches!(worker.send(&network, txid).await.unwrap(), Sent::Mined));
+            }
+        }).await;
     }
 }

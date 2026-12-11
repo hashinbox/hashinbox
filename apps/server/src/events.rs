@@ -9,6 +9,7 @@ use std::{
 };
 
 /// A new database file created: its schema and starting rows applied.
+#[cfg(feature = "sqlite")]
 pub(crate) const APP_DB_CREATED: &str = "app.db.created";
 /// The root user and settings created from `--config` on an empty
 /// database.

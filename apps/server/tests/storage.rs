@@ -42,10 +42,11 @@ async fn balance(db: &Db, address: &Address, asset: &Asset) -> error::Result<Dec
         crate::models::leg::db::find_page(c, &id, page).await
     })
     .await?;
-    match last.first().and_then(|row| row.leg.total.as_deref()) {
-        Some(total) => Ok(total.parse()?),
-        None => Ok(Decimal::zero()),
-    }
+    Ok(last
+        .into_iter()
+        .next()
+        .and_then(|row| row.leg.total)
+        .unwrap_or_else(Decimal::zero))
 }
 
 fn other() -> Network {
@@ -536,10 +537,7 @@ async fn pending_transactions_are_kept_until_mined() {
 /// Each view reads through its `table!`: the declarations match its columns.
 #[tokio::test]
 async fn the_views_read_through_their_tables() {
-    use crate::models::{
-        schema::{transaction_with_legs, trigger_run_with_jobs, wallet_index_with_balance},
-        wallet_index::db::IndexRow,
-    };
+    use crate::models::{schema::wallet_index_with_balance, wallet_index::db::IndexRow};
     use diesel::{QueryDsl as _, SelectableHelper as _};
     use dsql::prelude::RunQueryDsl as _;
     let (storage, db, directory) = seeded().await;
@@ -550,28 +548,16 @@ async fn the_views_read_through_their_tables() {
     pending.order = None;
     record(&db, &pending).await;
     let mut connection = conn(&directory).await;
-    let indexes: Vec<IndexRow> = diesel::sql_query("SELECT * FROM wallet_index_with_balance")
-        .load(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(indexes.len(), 1);
     let indexes: Vec<IndexRow> = wallet_index_with_balance::table
         .select(IndexRow::as_select())
         .load(&mut connection)
         .await
         .unwrap();
     assert_eq!(indexes.len(), 1);
-    let runs: Vec<(String, Option<i64>)> = trigger_run_with_jobs::table
-        .select((trigger_run_with_jobs::run, trigger_run_with_jobs::job))
-        .load(&mut connection)
+    let transaction = crate::models::transaction::db::get(&mut connection, "bitcoin.regtest.p")
         .await
         .unwrap();
-    assert!(runs.is_empty());
-    let transactions: Vec<crate::models::transaction::Transaction> = transaction_with_legs::table
-        .load(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(transactions[0].legs.len(), 1);
+    assert_eq!(transaction.legs.len(), 1);
 }
 
 /// A network with no `network_index` row and no node: no index, `[]`.
@@ -706,7 +692,7 @@ async fn a_pending_spend_holds_its_coin_until_it_is_forgotten() {
 pub(super) async fn forget(db: &Db, txid: &str, why: Why) -> usize {
     let id = format!("bitcoin.regtest.{txid}");
     let mut conn = db.conn().await.unwrap();
-    dsql::begin(&mut conn, async |tx| {
+    crate::usecase::accounting::write(&mut conn, &network(), async |tx| {
         crate::usecase::indexes::transaction::forget(tx, &[id], why).await
     })
     .await
@@ -990,8 +976,10 @@ async fn balance_reads_live_blocks_only() {
 
 /// A connection to the test file, set up as the server's.
 pub(super) async fn conn(directory: &tempfile::TempDir) -> dsql::Pooled {
-    let path = directory.path().join(super::support::db::FILE);
-    let db = Db::open_or_create(&path).await.unwrap();
+    let storage = crate::db::Storage {
+        db: directory.path().join(super::support::db::FILE),
+    };
+    let db = Db::open(&storage).await.unwrap();
     db.conn().await.unwrap()
 }
 
@@ -1332,7 +1320,7 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
             let shown: Vec<Decimal> = legs
                 .iter()
                 .rev()
-                .filter_map(|row| row.leg.total.as_deref().map(parse))
+                .filter_map(|row| row.leg.total.clone())
                 .collect();
             let recomputed: Vec<Decimal> = steps
                 .iter()
@@ -1547,8 +1535,8 @@ async fn running_totals_match_the_amounts_through_reorgs_and_sends() {
         .unwrap();
     let leg = &last[0].leg;
     // In: 10 + 3 + 2 + 1; out: sends 4 + 2, fees 1 + 2.
-    let totals = (leg.total_received.as_deref(), leg.total_sent.as_deref());
-    assert_eq!(totals, (Some("16"), Some("9")));
+    assert_eq!(leg.total_received, Some(Decimal::from(16)));
+    assert_eq!(leg.total_sent, Some(Decimal::from(9)));
 }
 
 /// A pending send of `amount` from alice to bob paying `fee`.
@@ -1695,16 +1683,17 @@ fn a_block_converts_with_its_transactions_legs_and_rewards() {
     );
     let reward = &model.rewards[0];
     assert_eq!(
-        (reward.id.as_str(), reward.kind, reward.amount.as_str()),
-        ("bitcoin.regtest.0200.reward.0", 5, "50")
+        (reward.id.as_str(), reward.kind),
+        ("bitcoin.regtest.0200.reward.0", 5)
     );
+    assert_eq!(reward.amount, Decimal::from(50));
     let every = b.legs.iter().chain(&model.rewards);
     for leg in every {
         assert_eq!(
             (leg.block.as_ref(), leg.position),
             (Some(&model.id), Some(2))
         );
-        assert_eq!((leg.seq, leg.total.as_deref()), (None, None));
+        assert_eq!((leg.seq, leg.total.as_ref()), (None, None));
     }
 }
 
@@ -1841,10 +1830,8 @@ async fn blocks_and_transactions_read_with_their_children() {
     // Only alice's legs are kept: b's spend and fee, in leg order.
     let kinds: Vec<_> = mined[1].legs.iter().map(|leg| leg.kind).collect();
     assert_eq!(kinds, [1, 4]);
-    assert_eq!(
-        (legs[0].leg.kind, legs[0].leg.total.as_deref()),
-        (5, Some("53"))
-    );
+    assert_eq!(legs[0].leg.kind, 5);
+    assert_eq!(legs[0].leg.total, Some(Decimal::from(53)));
     let pending: Vec<_> = mempool.iter().map(|t| t.txid.as_str()).collect();
     assert_eq!(pending, ["p"]);
     assert_eq!(mempool[0].legs.len(), 1);
@@ -4007,11 +3994,11 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
         let kept = BlockStore::insert(&storage, &blocks).instrument(span.clone());
         let kept = kept.await.unwrap();
         assert_eq!((kept.matched, kept.legs), (1, 1));
-        let index = WalletIndexStore::find_all(&storage, &network)
-            .await
-            .unwrap();
         // The chain holds what the legs say, then 3 more: a gap.
         for (position, amount) in [(2, 7_u64), (3, 10)] {
+            let index = WalletIndexStore::find_all(&storage, &network)
+                .await
+                .unwrap();
             let held = Holding {
                 position,
                 amount: Decimal::from(amount),
@@ -4065,4 +4052,43 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
     );
     let gap = of("index.settle.adjusted").next_back().unwrap();
     assert_eq!(gap.wallet_id.as_deref(), Some("bitcoin.regtest.alice"));
+}
+
+/// A stale node answer for A must neither reinsert nor delete B after another
+/// writer replaces the observed tip at the very same position.
+#[tokio::test]
+async fn stale_tip_cannot_keep_or_reorg_a_replacement_branch() {
+    let (stores, _db, _directory) = seeded().await;
+    let network = network();
+    let a = empty(&network, 1, 1, 0);
+    let b = empty(&network, 1, 1, 1);
+    BlockStore::insert_after(&stores, &a, None).await.unwrap();
+    let old = a.last().unwrap();
+    BlockStore::delete_last(&stores, &network, old)
+        .await
+        .unwrap();
+    BlockStore::insert_after(&stores, &b, None).await.unwrap();
+    assert_eq!(
+        BlockStore::delete_last(&stores, &network, old)
+            .await
+            .unwrap_err()
+            .kind,
+        error::Kind::Aborted
+    );
+    for stale in [empty(&network, 2, 2, 0), Blocks::new(network.clone())] {
+        assert_eq!(
+            BlockStore::insert_after(&stores, &stale, Some(old))
+                .await
+                .unwrap_err()
+                .kind,
+            error::Kind::Aborted
+        );
+    }
+    assert_eq!(
+        BlockStore::find_last(&stores, &network)
+            .await
+            .unwrap()
+            .as_ref(),
+        b.last()
+    );
 }

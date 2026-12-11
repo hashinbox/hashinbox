@@ -6,14 +6,15 @@
 //! timeout) is only logged (`rpc.http`).
 
 use super::schema::network_endpoint_failure;
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 use serde::{Deserialize, Serialize};
 
 /// One record of one node.
 #[derive(
     Clone, Debug, PartialEq, Eq, Queryable, Selectable, Deserialize, Serialize, utoipa::ToSchema,
 )]
-#[diesel(table_name = network_endpoint_failure, check_for_backend(Sqlite))]
+#[diesel(table_name = network_endpoint_failure, check_for_backend(Backend))]
 #[schema(as = RpcNodeFailure)]
 pub(crate) struct EndpointFailure {
     /// Its id, newest highest; 0 until stored.
@@ -106,6 +107,16 @@ pub(crate) mod db {
         endpoint_id: i64,
         page: Page<i64>,
     ) -> QueryResult<EndpointFailures> {
+        page_query(endpoint_id, page)
+            .load::<EndpointFailure>(conn)
+            .await
+            .map(Into::into)
+    }
+
+    pub(crate) fn page_query(
+        endpoint_id: i64,
+        page: Page<i64>,
+    ) -> network_endpoint_failure::BoxedQuery<'static, Backend> {
         let mut query = network_endpoint_failure::table
             .filter(network_endpoint_failure::endpoint_id.eq(endpoint_id))
             .into_boxed();
@@ -115,9 +126,5 @@ pub(crate) mod db {
         query
             .order(network_endpoint_failure::id.desc())
             .limit(page.limit)
-            .select(EndpointFailure::as_select())
-            .load(conn)
-            .await
-            .map(Into::into)
     }
 }

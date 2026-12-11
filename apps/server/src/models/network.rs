@@ -160,8 +160,8 @@ impl From<&Network> for base::NetworkConfig {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use diesel::{prelude::*, sqlite::Sqlite};
-    use dsql::{Conn, prelude::RunQueryDsl};
+    use diesel::prelude::*;
+    use dsql::{Backend, Conn, prelude::RunQueryDsl};
 
     use crate::models::{
         Endpoint, EndpointFailure, EndpointStats, Json, int, network_asset,
@@ -171,7 +171,7 @@ pub(crate) mod db {
 
     /// One `network_state` row as the file holds it.
     #[derive(Queryable, Selectable)]
-    #[diesel(table_name = network_state, check_for_backend(Sqlite))]
+    #[diesel(table_name = network_state, check_for_backend(Backend))]
     struct Row {
         chain: String,
         network: String,
@@ -289,15 +289,13 @@ pub(crate) mod db {
                 table::explorer_transaction.eq(&network.explorer_transaction),
                 table::settings.eq(network.settings.to_string()),
             ))
+            .on_conflict((table::chain, table::name))
+            .do_nothing()
             .execute(conn)
-            .await;
-        match added {
-            Err(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            )) => return Ok(false),
-            added => added?,
-        };
+            .await?;
+        if added == 0 {
+            return Ok(false);
+        }
         network_asset::db::insert(conn, &network.chain, &network.network, &network.assets).await?;
         Ok(true)
     }

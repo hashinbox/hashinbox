@@ -1,14 +1,15 @@
--- The hashinbox server's one SQLite file, created by `hashinbox serve`
--- on a new file (`Db::open_or_create`, embedded from here). No migrations: a schema
--- change means a fresh file.
+-- SQLite initialization, embedded by the server. `serve` initializes new files;
+-- `migration` explicitly initializes an empty database. Existing schemas are not
+-- upgraded by this initial migration.
 
 -- The SDK schema: what `base`'s stores keep (BlockStore, TransactionStore,
 -- InputStore, WalletStore, WalletIndexStore), in the one SQLite file. Applied
--- once to a new file by the caller (`hashinbox serve`); no migrations.
+-- once to an empty file by `serve` or `migration`; no existing-schema upgrades.
 -- Enable foreign_keys on every connection.
 --
 -- A network is (chain, network). Positions and heights are SQLite integers;
--- amounts are exact decimal TEXT, never summed in SQL.
+-- MONETARY_TEXT gives exact decimal strings TEXT affinity. Sum them only
+-- with the dsql pool's SUM_DECIMAL, never SQLite's numeric arithmetic.
 --
 -- Blocks are kept up to the produced tip. A reorg deletes the blocks the
 -- chain took back in one write (design 087): their facts go by cascade, this
@@ -87,11 +88,23 @@ CREATE TABLE "transaction" (
     bytes   BLOB    NOT NULL,
     broadcasted_at INTEGER,            -- Unix ms this server recorded it, before its first broadcast; NULL: not ours.
     position INTEGER,                  -- Its block's; NULL while pending.
+    -- SQLite can seek a row-value cursor over columns, but only scans the
+    -- group prefix when the corresponding index terms are expressions.
+    page_position INTEGER AS (COALESCE(position, 9223372036854775807)) VIRTUAL,
+    page_order INTEGER AS (COALESCE("order", 0)) VIRTUAL,
+    page_broadcast INTEGER AS (COALESCE(broadcasted_at, 0)) VIRTUAL,
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2)),
     CHECK (state = 2 OR reason IS NULL)
 );
-CREATE INDEX transaction_block ON "transaction" (block);
+-- Same literal defaults as the page keys, including pending rows.
+CREATE INDEX transaction_network_page ON "transaction" (
+    chain, network, page_position, page_order, page_broadcast, txid
+);
+CREATE INDEX transaction_pending_page ON "transaction" (
+    chain, network, page_broadcast, txid
+) WHERE block IS NULL;
+CREATE INDEX transaction_block ON "transaction" (block, page_order, txid);
 
 -- One kept leg of a transaction, a block reward (value a block moved
 -- with no transaction; signed), or an adjustment (design 083, signed, no
@@ -133,15 +146,15 @@ CREATE TABLE leg (
     kind          INTEGER NOT NULL, -- 0 received, 1 spent, 2 burned, 3 minted, 4 fee, 5 reward, 6 adjustment.
     address       TEXT    NOT NULL,
     asset         TEXT    NOT NULL,
-    amount        TEXT    NOT NULL, -- Exact atomic decimal.
+    amount        MONETARY_TEXT    NOT NULL, -- Exact atomic decimal.
     coin_txid     TEXT,             -- The UTXO created (received) or consumed (spent).
     coin_index    INTEGER,
     wallet_index_id TEXT NOT NULL REFERENCES wallet_index (id) ON DELETE CASCADE,
     position      INTEGER,          -- The block's, or an adjustment's own; NULL while pending.
     seq           INTEGER,          -- Per index, never reused; NULL while pending.
-    total         TEXT,             -- Exact decimal, signed; NULL while pending.
-    total_received TEXT,            -- Exact decimal; NULL while pending.
-    total_sent    TEXT,             -- Exact decimal; NULL while pending.
+    total         MONETARY_TEXT,             -- Exact decimal, signed; NULL while pending.
+    total_received MONETARY_TEXT,            -- Exact decimal; NULL while pending.
+    total_sent    MONETARY_TEXT,             -- Exact decimal; NULL while pending.
     archived_at   INTEGER,          -- A received coin: the jump line that wrote it off.
     -- Exact decimal USD, signed as the leg adds to its balance (negative
     -- for a spend, burn or fee): amount (in display units) times
@@ -149,11 +162,11 @@ CREATE TABLE leg (
     -- the markets' newest hour of the asset (the market job's, in
     -- memory). NULL when there was none, and for a pending leg or an
     -- adjustment; never filled later.
-    amount_usd    TEXT,
+    amount_usd    MONETARY_TEXT,
     -- As total_received and total_sent, in USD: each leg's amount_usd (none:
     -- 0) added. NULL while pending.
-    total_received_usd TEXT,
-    total_sent_usd TEXT,
+    total_received_usd MONETARY_TEXT,
+    total_sent_usd MONETARY_TEXT,
     CHECK (kind BETWEEN 0 AND 6),
     CHECK (("transaction" IS NULL) = (kind IN (5, 6))),
     CHECK (kind <> 6 OR leg_index IN (0, 1)),
@@ -167,46 +180,10 @@ CREATE INDEX leg_address ON leg (address, asset);
 -- An index's last leg at or below a position: one seek.
 CREATE INDEX leg_wallet_index ON leg (wallet_index_id, position, seq);
 CREATE UNIQUE INDEX leg_seq ON leg (wallet_index_id, seq);
-CREATE INDEX leg_transaction ON leg ("transaction");
+CREATE INDEX leg_transaction ON leg ("transaction", leg_index);
 -- A block's legs: what deleting it deletes.
 CREATE INDEX leg_block ON leg (block);
 CREATE INDEX leg_coin ON leg (coin_txid, coin_index) WHERE coin_txid IS NOT NULL;
-
--- A transaction with its legs (`legs`, JSON as the `Leg` model serializes them, by
--- leg_index): what every transaction read answers.
-CREATE VIEW transaction_with_legs AS
-SELECT
-    t.*,
-    COALESCE((
-        SELECT json_group_array(
-            json_object(
-                'id', l.id,
-                'block', l.block,
-                'transaction', l."transaction",
-                'leg_index', l.leg_index,
-                'kind', l.kind,
-                'address', l.address,
-                'asset', l.asset,
-                'amount', l.amount,
-                'coin_txid', l.coin_txid,
-                'coin_index', l.coin_index,
-                'wallet_index_id', l.wallet_index_id,
-                'position', l.position,
-                'seq', l.seq,
-                'total', l.total,
-                'total_received', l.total_received,
-                'total_sent', l.total_sent,
-                'archived_at', l.archived_at,
-                'amount_usd', l.amount_usd,
-                'total_received_usd', l.total_received_usd,
-                'total_sent_usd', l.total_sent_usd
-            )
-            ORDER BY l.leg_index
-        )
-        FROM leg l
-        WHERE l."transaction" = t.id
-    ), '[]') AS legs
-FROM "transaction" t;
 
 -- Every address the server knows on a network, keyed or watch-only: its
 -- key's curve and bytes (both NULL: watch-only, no key kept), and its tags
@@ -227,8 +204,13 @@ CREATE TABLE wallet (
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
 CREATE INDEX wallet_network ON wallet (chain, network);
--- Tag reads (the tags in use, the tag selectors) scan this, not the rows.
-CREATE INDEX wallet_tags ON wallet (tags);
+-- Searchable projection of wallet.tags, maintained in the same write.
+CREATE TABLE wallet_tag (
+    wallet_id TEXT NOT NULL REFERENCES wallet (id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (wallet_id, tag)
+);
+CREATE INDEX wallet_tag_page ON wallet_tag (tag, wallet_id);
 
 -- One asset of one wallet being indexed; its chain, network and address are
 -- the wallet's. Facts are kept for every block from birthday through
@@ -301,9 +283,8 @@ CREATE INDEX transaction_index_progress ON transaction_index (indexed_at);
 -- block above `finality_at`. `balance_pending`: what it will hold once
 -- every pending transaction lands: the total of its newest mined leg,
 -- any block (`n`; '0': none), with its pending legs (what this server sent,
--- not mined yet), in and out. Each
--- leg is one seek of `leg_wallet_index`. `SUM_DECIMAL` is the server's:
--- read only through its connections.
+-- not mined yet), in and out. Each last leg is a seek of `leg_wallet_index`.
+-- Read through a dsql connection so SUM_DECIMAL is registered.
 CREATE VIEW wallet_index_with_balance AS
 SELECT
     wi.*,
@@ -313,14 +294,20 @@ SELECT
     w.tags,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
-    MAX(i.tip - wi.indexed_at, 0) AS behind_tip,
+    CASE WHEN i.tip < wi.indexed_at THEN 0
+         ELSE i.tip - wi.indexed_at END AS behind_tip,
     i.confirmed AS finality_at,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total, '0')) AS balance_confirmed,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received, '0')) AS balance_confirmed_received,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent, '0')) AS balance_confirmed_sent,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received_usd, '0')) AS balance_confirmed_received_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent_usd, '0')) AS balance_confirmed_sent_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, (
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total, '0') END AS MONETARY_TEXT) AS balance_confirmed,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_received, '0') END AS MONETARY_TEXT) AS balance_confirmed_received,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_sent, '0') END AS MONETARY_TEXT) AS balance_confirmed_sent,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_received_usd, '0') END AS MONETARY_TEXT) AS balance_confirmed_received_usd,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL
+        THEN COALESCE(c.total_sent_usd, '0') END AS MONETARY_TEXT) AS balance_confirmed_sent_usd,
+    CAST(CASE WHEN i.confirmed IS NOT NULL AND wi.indexed_at IS NOT NULL THEN (
         SELECT SUM_DECIMAL(v)
         FROM (
             SELECT COALESCE(c.total, '0') AS v
@@ -339,18 +326,18 @@ SELECT
               AND m.position > i.confirmed
               AND m.kind IN (1, 2, 4)
         )
-    )) AS balance_confirmed_spendable,
-    IIF(wi.indexed_at IS NULL, NULL, (
+    ) END AS MONETARY_TEXT) AS balance_confirmed_spendable,
+    CAST(CASE WHEN wi.indexed_at IS NOT NULL THEN (
         SELECT SUM_DECIMAL(v)
         FROM (
             SELECT COALESCE(n.total, '0') AS v
             UNION ALL
-            SELECT IIF(p.kind IN (1, 2, 4), '-' || p.amount, p.amount)
+            SELECT CASE WHEN p.kind IN (1, 2, 4) THEN '-' || p.amount ELSE p.amount END
             FROM leg p
             WHERE p.wallet_index_id = wi.id
               AND p.position IS NULL
         )
-    )) AS balance_pending
+    ) END AS MONETARY_TEXT) AS balance_pending
 FROM wallet_index wi
 JOIN wallet w ON w.id = wi.wallet_id
 LEFT JOIN network_index i ON i.chain = w.chain
@@ -389,7 +376,7 @@ LEFT JOIN leg n ON n.id = (
 -- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
 -- `{tx}` filled in (NULL: none). `settings`, the chain's own knobs as a JSON
 -- object (fee limits, poll interval, ...); an absent key is the chain's
--- default. Seeded by `seed.sql`.
+-- default. Seeded below.
 CREATE TABLE network (
     chain                TEXT    NOT NULL,
     network              TEXT    NOT NULL,
@@ -424,7 +411,7 @@ CREATE TABLE network_asset (
 
 -- A source of market data, and later of swaps: one row per implementation
 -- (`usecase::market`: binance, kraken, coinbase, bitstamp, coingecko),
--- seeded (`seed.sql`). feed: the market job asks it for quotes
+-- seeded below. feed: the market job asks it for quotes
 -- (market_candle_1h); the user can turn one off. updated_at: Unix ms it was
 -- last changed.
 CREATE TABLE market (
@@ -444,10 +431,10 @@ CREATE TABLE market_candle_1h (
     market     TEXT    NOT NULL REFERENCES market (name),
     asset      TEXT    NOT NULL,
     start      INTEGER NOT NULL,
-    open       TEXT    NOT NULL,
-    high       TEXT    NOT NULL,
-    low        TEXT    NOT NULL,
-    close      TEXT    NOT NULL,
+    open       MONETARY_TEXT    NOT NULL,
+    high       MONETARY_TEXT    NOT NULL,
+    low        MONETARY_TEXT    NOT NULL,
+    close      MONETARY_TEXT    NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (market, asset, start),
     CHECK (start % 3600 = 0)
@@ -478,7 +465,7 @@ CREATE TABLE network_index (
 
 -- One RPC node of a network: its URL (keys, headers and `rpc.` settings
 -- written in it), failing over by `position`, lowest first. Seeded by
--- `seed.sql`, changed by verified edits. `id` is an integer, unlike the
+-- the initial rows below, changed by verified edits. `id` is an integer, unlike the
 -- natural TEXT keys above: a URL holds dots and secrets.
 CREATE TABLE network_endpoint (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -499,8 +486,8 @@ CREATE TABLE network_endpoint_route (
     PRIMARY KEY (endpoint_id, method)
 ) WITHOUT ROWID;
 
--- One RPC node's counts, one row per `network_endpoint` row, made with it
--- (`network_endpoint_stats_made`): calls, failed_calls: its HTTP requests
+-- One RPC node's counts, one row per `network_endpoint` row, made with it:
+-- calls, failed_calls: its HTTP requests
 -- since it was stored, and the failed ones, each written as it finishes;
 -- updated_at: Unix ms of the last.
 CREATE TABLE network_endpoint_stats (
@@ -509,13 +496,6 @@ CREATE TABLE network_endpoint_stats (
     failed_calls INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 );
-
--- Every stored node starts with its counts at zero.
-CREATE TRIGGER network_endpoint_stats_made AFTER INSERT ON network_endpoint
-BEGIN
-    INSERT OR IGNORE INTO network_endpoint_stats (endpoint_id, calls, failed_calls, updated_at)
-    VALUES (NEW.id, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
-END;
 
 -- What disabled or enabled one RPC node, and why; its newest row is its
 -- state: none or kind `enabled`, enabled; any other, disabled, `message`
@@ -696,6 +676,8 @@ CREATE TABLE log (
 CREATE INDEX log_network ON log (chain, network, id);
 -- One event's entries, newest first.
 CREATE INDEX log_target ON log (target, id);
+-- Sparse levels (e.g. error): first and subsequent pages by id.
+CREATE INDEX log_level ON log (level, id);
 -- A job's entries, newest first.
 CREATE INDEX log_job ON log (job_id, id);
 -- A wallet's entries, newest first.
@@ -775,24 +757,6 @@ CREATE INDEX q_kind ON q (kind, topic) WHERE status IN (0, 1);
 -- A kind's due jobs.
 CREATE INDEX q_due ON q (kind, run_at) WHERE status IN (0, 1);
 
--- Each trigger run, with what its round saw (`stats`), and each send job it
--- queued, as the job is now: one row per job in the order queued
--- (`position`), its `job`, `status` and `reason` NULL when the job is no
--- longer kept; a run that queued none has one row of NULLs.
-CREATE VIEW trigger_run_with_jobs AS
-SELECT
-    run.id AS run,
-    run."trigger",
-    run.started_at,
-    run.stats,
-    queued.key AS position,
-    job.id AS job,
-    job.status,
-    job.reason
-FROM trigger_run run
-LEFT JOIN json_each(run.jobs) queued
-LEFT JOIN q job ON job.id = CAST(queued.value AS INTEGER);
-
 -- A person or team owner (design 096): the widest scopes anything they
 -- issue may have. Times are Unix ms; a session's `iat` is seconds, and one
 -- issued in the second of `invalidated_at` or before is refused.
@@ -824,7 +788,7 @@ CREATE TABLE user_key (
     revoked_at     INTEGER,                     -- The key itself refused, its sessions too.
     last_used_at   INTEGER
 );
-CREATE INDEX user_key_user ON user_key (user_id);
+CREATE INDEX user_key_user ON user_key (user_id, id);
 
 -- A user's TOTP (RFC 6238), on once confirmed.
 CREATE TABLE user_2fa (
@@ -843,3 +807,112 @@ CREATE TABLE setting (
     public     INTEGER NOT NULL,                -- 1: may be sent in any response, to anyone.
     updated_at INTEGER NOT NULL                 -- Unix ms.
 );
+
+-- Initial networks, assets, public endpoints and markets.
+-- Edit the rows to add, tune or disable a network; `settings` holds a
+-- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
+-- step (`batch`), which public nodes serve without rate-limiting. Ethereum
+-- and Solana read balances: no `max_depth`; Ethereum's line is the block
+-- after its confirmed one (64 confirmations: about two epochs, where
+-- `finalized` sits), Solana's its tip less `read_depth` (a setting, default
+-- 1000; at least `confirmations`). BNB Smart Chain (`bnb`) is Ethereum's
+-- EVM under its own name: 0.45 s blocks, 15 confirmations (fast finality
+-- finalizes within a few blocks), BEP-20 stablecoins at 18 decimals. Tron
+-- reads no balance: it reads every block from a watch's start (no
+-- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
+-- block), 10 blocks a step (two requests each).
+
+INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
+    confirmations, max_depth, explorer_address, explorer_transaction, settings)
+VALUES
+    ('ethereum', 'sepolia', '11155111', 1, 1, 12000, 64, NULL,
+        'https://sepolia.etherscan.io/address/{address}',
+        'https://sepolia.etherscan.io/tx/{tx}', '{"batch": 10}'),
+    ('ethereum', 'mainnet', '1', 0, 1, 12000, 64, NULL,
+        'https://etherscan.io/address/{address}',
+        'https://etherscan.io/tx/{tx}', '{"batch": 10}'),
+    ('bnb', 'testnet', '97', 1, 1, 450, 15, NULL,
+        'https://testnet.bscscan.com/address/{address}',
+        'https://testnet.bscscan.com/tx/{tx}', '{"batch": 10}'),
+    ('bnb', 'mainnet', '56', 0, 1, 450, 15, NULL,
+        'https://bscscan.com/address/{address}',
+        'https://bscscan.com/tx/{tx}', '{"batch": 10}'),
+    ('solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', 1, 1, 400, 32, NULL,
+        'https://explorer.solana.com/address/{address}?cluster=devnet',
+        'https://explorer.solana.com/tx/{tx}?cluster=devnet', '{"read_depth": 150}'),
+    ('solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', 0, 1, 400, 32, NULL,
+        'https://explorer.solana.com/address/{address}',
+        'https://explorer.solana.com/tx/{tx}', '{}'),
+    ('tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
+        1, 1, 3000, 19, NULL,
+        'https://nile.tronscan.org/#/address/{address}',
+        'https://nile.tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
+    ('tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
+        0, 1, 3000, 19, NULL,
+        'https://tronscan.org/#/address/{address}',
+        'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}');
+
+-- Circle's USDC (test USDC on the test networks), Tether's USDT; on BNB
+-- testnet, the BNB Chain faucet's USDT and USDC; on Nile, its test USDT. No
+-- USDC on Tron: Circle stopped minting it there in 2024 and ended its support.
+INSERT INTO network_asset (chain, network, asset, kind, contract, ticker, decimals,
+    display_decimals)
+VALUES
+    ('ethereum', 'sepolia', 'native', 'native', NULL, 'ETH', 18, 12),
+    ('ethereum', 'sepolia', '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'contract',
+        '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'USDC', 6, 2),
+    ('ethereum', 'mainnet', 'native', 'native', NULL, 'ETH', 18, 12),
+    ('ethereum', 'mainnet', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'contract',
+        '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'USDC', 6, 2),
+    ('ethereum', 'mainnet', '0xdac17f958d2ee523a2206206994597c13d831ec7', 'contract',
+        '0xdac17f958d2ee523a2206206994597c13d831ec7', 'USDT', 6, 2),
+    ('bnb', 'testnet', 'native', 'native', NULL, 'BNB', 18, 8),
+    ('bnb', 'testnet', '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'contract',
+        '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'USDT', 18, 2),
+    ('bnb', 'testnet', '0x64544969ed7ebf5f083679233325356ebe738930', 'contract',
+        '0x64544969ed7ebf5f083679233325356ebe738930', 'USDC', 18, 2),
+    ('bnb', 'mainnet', 'native', 'native', NULL, 'BNB', 18, 8),
+    ('bnb', 'mainnet', '0x55d398326f99059ff775485246999027b3197955', 'contract',
+        '0x55d398326f99059ff775485246999027b3197955', 'USDT', 18, 2),
+    ('bnb', 'mainnet', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'contract',
+        '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'USDC', 18, 2),
+    ('solana', 'devnet', 'native', 'native', NULL, 'SOL', 9, 4),
+    ('solana', 'devnet', '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'contract',
+        '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'USDC', 6, 2),
+    ('solana', 'mainnet', 'native', 'native', NULL, 'SOL', 9, 4),
+    ('solana', 'mainnet', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'contract',
+        'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'USDC', 6, 2),
+    ('solana', 'mainnet', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'contract',
+        'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'USDT', 6, 2),
+    ('tron', 'nile', 'native', 'native', NULL, 'TRX', 6, 4),
+    ('tron', 'nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'contract',
+        'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'USDT', 6, 2),
+    ('tron', 'mainnet', 'native', 'native', NULL, 'TRX', 6, 4),
+    ('tron', 'mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'contract',
+        'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6, 2);
+
+INSERT INTO network_endpoint (chain, network, url, position)
+VALUES
+    ('ethereum', 'sepolia', 'https://ethereum-sepolia-rpc.publicnode.com', 0),
+    ('ethereum', 'mainnet', 'https://ethereum-rpc.publicnode.com', 0),
+    ('bnb', 'testnet', 'https://bsc-testnet-rpc.publicnode.com', 0),
+    ('bnb', 'mainnet', 'https://bsc-rpc.publicnode.com', 0),
+    ('solana', 'devnet', 'https://api.devnet.solana.com', 0),
+    ('solana', 'mainnet', 'https://api.mainnet-beta.solana.com', 0),
+    -- Tron's HTTP API. TronGrid without a key is rate-limited (HTTP 429
+    -- past a few heavy calls a second): on mainnet it cannot keep up alone;
+    -- add `?header.TRON-PRO-API-KEY=<key>` to its URL for real use.
+    ('tron', 'nile', 'https://nile.trongrid.io', 0),
+    ('tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
+    ('tron', 'mainnet', 'https://api.trongrid.io', 1);
+
+-- Db::migrate initializes the seeded endpoints' counters with a Rust timestamp.
+
+-- Each implemented market starts with its feed on.
+INSERT INTO market (name, feed, updated_at)
+VALUES
+    ('binance', TRUE, 0),
+    ('bitstamp', TRUE, 0),
+    ('coinbase', TRUE, 0),
+    ('coingecko', TRUE, 0),
+    ('kraken', TRUE, 0);

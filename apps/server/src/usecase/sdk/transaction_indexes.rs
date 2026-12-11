@@ -25,7 +25,8 @@ impl TransactionIndexStore for Stores {
     /// The index first (the chain's reads), then its write.
     async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
         let index = index.index().await?;
-        dsql::with_conn(&self.db, async |c| {
+        let mut conn = self.db.conn().await?;
+        crate::usecase::accounting::write(&mut conn, index.network(), async |c| {
             transaction_index::db::insert(c, &index).await
         })
         .await
@@ -40,7 +41,9 @@ impl TransactionIndexStore for Stores {
 
     async fn move_start(&self, index: &TransactionIndex, start: u64) -> ::error::Result<()> {
         let id = id(index)?;
-        dsql::with_conn(&self.db, async |c| {
+        let mut conn = self.db.conn().await?;
+        crate::usecase::accounting::write(&mut conn, index.network(), async |c| {
+            current(c, index, &id).await?;
             transaction_index::db::move_start(c, &id, start).await
         })
         .await
@@ -53,8 +56,10 @@ impl TransactionIndexStore for Stores {
         reason: Option<&str>,
     ) -> ::error::Result<()> {
         let id = id(index)?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::update_state(c, &id, state, reason).await
+        let mut conn = self.db.conn().await?;
+        crate::usecase::accounting::write(&mut conn, index.network(), async |c| {
+            current(c, index, &id).await?;
+            Ok(transaction_index::db::update_state(c, &id, state, reason).await?)
         })
         .await?;
         Ok(())
@@ -64,7 +69,8 @@ impl TransactionIndexStore for Stores {
     async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> ::error::Result<()> {
         let id = id(index)?;
         let mut conn = self.db.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
+        crate::usecase::accounting::write(&mut conn, index.network(), async |tx| {
+            current(tx, index, &id).await?;
             // Found: its outcome on its transaction row, as a block
             // read would leave it.
             if let Some(found) = confirmed.found {
@@ -80,7 +86,8 @@ impl TransactionIndexStore for Stores {
     async fn give_up(&self, index: &TransactionIndex) -> ::error::Result<()> {
         let id = id(index)?;
         let mut conn = self.db.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
+        crate::usecase::accounting::write(&mut conn, index.network(), async |tx| {
+            current(tx, index, &id).await?;
             // Given up whether or not its transaction is pending.
             transaction_index::db::give_up(tx, &[&id], Why::Jump.as_str()).await?;
             indexes::forget(tx, &[&id], Why::Jump).await?;
@@ -91,8 +98,9 @@ impl TransactionIndexStore for Stores {
 
     async fn delete(&self, index: &TransactionIndex) -> ::error::Result<()> {
         let id = id(index)?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::delete(c, &id).await
+        let mut conn = self.db.conn().await?;
+        crate::usecase::accounting::write(&mut conn, index.network(), async |c| {
+            Ok(transaction_index::db::delete(c, &id).await?)
         })
         .await?;
         Ok(())
@@ -107,4 +115,18 @@ impl TransactionIndexStore for Stores {
         .map(Transaction::transaction)
         .collect::<error::Result<_>>()
     }
+}
+
+async fn current(
+    conn: &mut dsql::Conn,
+    expected: &TransactionIndex,
+    id: &TransactionId,
+) -> error::Result<()> {
+    let index = transaction_index::db::get(conn, id).await?;
+    error::ensure!(
+        index == *expected,
+        Aborted,
+        "transaction index changed; retry the step"
+    );
+    Ok(())
 }

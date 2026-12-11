@@ -1,10 +1,11 @@
 //! `market`: a source of market data (later of swaps too), one row per
-//! implementation (`usecase::market`), seeded (`seed.sql`). Its `feed`
-//! says whether the market job asks it for quotes; a [`Quote`] is what one
-//! answers.
+//! implementation (`usecase::market`), seeded by `init.lite.sql` or `init.pg.sql`.
+//! Its `feed` says whether the market job asks it for quotes; a [`Quote`] is what
+//! one answers.
 
 use base::Decimal;
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 
 use super::schema::market;
 
@@ -12,7 +13,7 @@ use super::schema::market;
 #[derive(
     Clone, Debug, PartialEq, Eq, Queryable, Selectable, serde::Serialize, utoipa::ToSchema,
 )]
-#[diesel(table_name = market, check_for_backend(Sqlite))]
+#[diesel(table_name = market, check_for_backend(Backend))]
 pub(crate) struct Market {
     /// Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
     /// `coingecko`.

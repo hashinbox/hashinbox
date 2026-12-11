@@ -18,6 +18,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use error::{Error, ResultExt as _, ensure};
 
 use crate::models::Session;
+use crate::usecase::accounting;
 
 use super::wallets::WalletPath;
 use crate::api::create_status;
@@ -174,7 +175,7 @@ async fn update(
     // On a chain that reads balances a resumed index left behind the final
     // block settles there (the indexer's).
     let found = dsql::with_conn(&state.db, async |c| {
-        dsql::begin(c, async |tx| {
+        accounting::write(c, &address.network, async |tx| {
             if index_state == base::IndexState::Indexing {
                 wallet_index::db::resume(tx, &index).await?;
             } else {
@@ -217,9 +218,12 @@ async fn remove(
 ) -> Result<StatusCode, Error> {
     scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     // The index and its progress.
-    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let (address, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
     let removed = dsql::with_conn(&state.db, async |c| {
-        wallet_index::db::delete(c, &index).await
+        accounting::write(c, &address.network, async |tx| {
+            Ok(wallet_index::db::delete(tx, &index).await?)
+        })
+        .await
     });
     ensure!(removed.await? != 0, NotFound, "no such index");
     Ok(StatusCode::NO_CONTENT)

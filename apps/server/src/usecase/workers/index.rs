@@ -135,7 +135,7 @@ impl Index {
     }
 
     /// Its steps cut at `step` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) const fn with_step(mut self, step: Duration) -> Self {
         self.step = step;
         self
@@ -215,7 +215,10 @@ impl Index {
                 models::NetworkIndex::step(&before, &after, confirmations, tasks::now())
             {
                 let saved = dsql::with_conn(&self.db, async |c| {
-                    models::network_index::db::upsert(c, &network, &step).await
+                    crate::usecase::accounting::write(c, &network, async |tx| {
+                        models::network_index::db::upsert(tx, &network, &step).await
+                    })
+                    .await
                 });
                 if let Err(error) = saved.await {
                     return Ack::from(error);

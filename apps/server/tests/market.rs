@@ -23,7 +23,7 @@ use crate::{
         },
     },
     usecase::{
-        market::{Market, tests::Fixed},
+        market::{Market, tests::fixed::Fixed},
         sdk::Stores,
         workers::market::Candles,
     },
@@ -131,9 +131,15 @@ async fn kept(db: &Db) -> Vec<MarketCandle1h> {
 }
 
 /// `candles`' market, open, high, low and close.
-fn ohlc(candles: &[MarketCandle1h]) -> Vec<[&str; 5]> {
-    fn row(c: &MarketCandle1h) -> [&str; 5] {
-        [&c.market, &c.open, &c.high, &c.low, &c.close]
+fn ohlc(candles: &[MarketCandle1h]) -> Vec<[String; 5]> {
+    fn row(c: &MarketCandle1h) -> [String; 5] {
+        [
+            c.market.clone(),
+            c.open.to_string(),
+            c.high.to_string(),
+            c.low.to_string(),
+            c.close.to_string(),
+        ]
     }
     candles.iter().map(row).collect()
 }
@@ -249,7 +255,11 @@ async fn candles_are_loaded_after_a_restart() {
         [["binance", "100", "120", "100", "120"]],
         "its open kept"
     );
-    assert_eq!(btc(&latest)[0].open, "100", "loaded into memory");
+    assert_eq!(
+        btc(&latest)[0].open.to_string(),
+        "100",
+        "loaded into memory"
+    );
 }
 
 #[tokio::test]
@@ -311,5 +321,5 @@ async fn a_reorg_resets_the_usd_totals() {
     assert_eq!(usd(&directory).await, [[some("6"), some("6"), some("0")]]);
     BlockStore::delete(&storage, &network, 0).await.unwrap();
     let [reorged] = usd(&directory).await.try_into().unwrap();
-    assert_eq!(reorged[1..], [None, None], "pending: no totals");
+    assert_eq!(reorged, [None, None, None], "pending: no price or totals");
 }

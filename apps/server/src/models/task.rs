@@ -1,8 +1,9 @@
-//! `q`: one row per queued job for its whole life (`init.sql`). The
+//! `q`: one row per queued job for its whole life (`init.lite.sql`). The
 //! statements behind `tasks::Store` (`crate::usecase::tasks`), the queue's
 //! rules among them: line order, conflicts, skips, expiry and leases.
 
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 use error::Context as _;
 use error::Wrap as _;
 use tasks::{Id, Job, Status, Topic};
@@ -11,7 +12,7 @@ use super::{int, schema::q, uint};
 
 /// One queued job as written; its id is the row's.
 #[derive(Debug, Queryable, Selectable, Insertable, AsChangeset)]
-#[diesel(table_name = q, check_for_backend(Sqlite), treat_none_as_null = true)]
+#[diesel(table_name = q, check_for_backend(Backend), treat_none_as_null = true)]
 pub(crate) struct Task {
     pub(crate) topic: String,
     pub(crate) kind: String,

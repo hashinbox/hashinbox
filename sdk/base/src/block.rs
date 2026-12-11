@@ -587,6 +587,14 @@ pub trait Store: Send + Sync {
     /// write.
     async fn insert(&self, blocks: &Blocks) -> Result<Kept>;
 
+    /// Like [`Store::insert`], but compare the network's current tip with
+    /// `last` in the same atomic write. `None` expects no kept block.
+    ///
+    /// # Errors
+    ///
+    /// When the tip changed (aborted, nothing written) or insertion fails.
+    async fn insert_after(&self, blocks: &Blocks, last: Option<&Header>) -> Result<Kept>;
+
     /// The last kept block of `network`; `None` before the first, or when
     /// every block is taken back.
     ///
@@ -615,6 +623,15 @@ pub trait Store: Send + Sync {
     ///
     /// When the store cannot write.
     async fn delete(&self, network: &Network, from: u64) -> Result<()>;
+
+    /// Like [`Store::delete`] from `last.position`, but compare the network's
+    /// current tip with `last` in the same atomic write. A different block at
+    /// the same position must not be undone.
+    ///
+    /// # Errors
+    ///
+    /// When the tip changed (aborted, nothing written) or the write fails.
+    async fn delete_last(&self, network: &Network, last: &Header) -> Result<()>;
 }
 
 /// What one [`Store::insert`] kept for the indexes.
@@ -653,6 +670,15 @@ impl<S: Store> Notifying<S> {
         }
     }
 
+    fn notify(&self, blocks: &Blocks) {
+        let listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        listeners.iter().for_each(|listener| listener(blocks));
+    }
+
     /// The wrapped store.
     pub const fn inner(&self) -> &S {
         &self.inner
@@ -663,12 +689,13 @@ impl<S: Store> Notifying<S> {
 impl<S: Store> Store for Notifying<S> {
     async fn insert(&self, blocks: &Blocks) -> Result<Kept> {
         let kept = self.inner.insert(blocks).await?;
-        let listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        listeners.iter().for_each(|listener| listener(blocks));
+        self.notify(blocks);
+        Ok(kept)
+    }
+
+    async fn insert_after(&self, blocks: &Blocks, last: Option<&Header>) -> Result<Kept> {
+        let kept = self.inner.insert_after(blocks, last).await?;
+        self.notify(blocks);
         Ok(kept)
     }
 
@@ -678,6 +705,10 @@ impl<S: Store> Store for Notifying<S> {
 
     async fn delete(&self, network: &Network, from: u64) -> Result<()> {
         self.inner.delete(network, from).await
+    }
+
+    async fn delete_last(&self, network: &Network, last: &Header) -> Result<()> {
+        self.inner.delete_last(network, last).await
     }
 }
 

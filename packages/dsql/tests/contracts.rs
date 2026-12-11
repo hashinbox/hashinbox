@@ -1,9 +1,11 @@
-//! Persistence contracts on real connections, built separately for each backend.
+//! Backend selection and persistence contracts, built separately for each backend.
 //!
-//! SQLite uses private temporary files. PG requires `DSQL_TEST_DATABASE_URL` to a
-//! test database where the user may create schemas; each test owns a private
-//! schema, used by every connection it borrows. Cleanup is attempted after
-//! failures and panics; unconfirmed creation is reported for manual inspection.
+//! Persistence tests use real connections. SQLite uses private temporary files.
+//! PG requires `DSQL_TEST_DATABASE_URL` to a test database where the user may create
+//! schemas. The PG transport probe only reads a catalog view. Each other PG
+//! persistence test uses a private schema on every connection it borrows. Cleanup
+//! is attempted after failures and panics; unconfirmed creation is reported for
+//! manual inspection.
 
 use std::{panic::AssertUnwindSafe, time::Duration};
 
@@ -194,6 +196,23 @@ async fn set_number(conn: &mut Conn, value: i64) -> QueryResult<()> {
         .execute(conn)
         .await
         .map(drop)
+}
+
+#[test]
+fn choose_uses_the_built_backend() {
+    let value = dsql::choose!([sqlite] => "sqlite", [pg] => "pg");
+    dsql::sqlite! { assert_eq!(value, "sqlite"); }
+    dsql::pg! { assert_eq!(value, "pg"); }
+}
+
+#[test]
+fn choose_moves_only_the_selected_expression() {
+    let value = String::from("kept");
+    let selected = dsql::choose!(
+        [sqlite] => value,
+        [pg] => value,
+    );
+    assert_eq!(selected, "kept");
 }
 
 #[tokio::test]
@@ -398,9 +417,9 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
         let mut conn = db.conn().await;
         let oversized = format!("1{}", "0".repeat(Decimal::MAX_LEN));
         for value in ["NaN", "Infinity", "-Infinity", &oversized] {
-            let result = diesel::sql_query(dsql::choose(
-                "SELECT ?1 AS amount",
-                "SELECT CAST($1 AS monetary) AS amount",
+            let result = diesel::sql_query(dsql::choose!(
+                [sqlite] => "SELECT ?1 AS amount",
+                [pg] => "SELECT CAST($1 AS monetary) AS amount",
             ))
             .bind::<Text, _>(value)
             .get_result::<AmountValue>(&mut conn)
@@ -418,6 +437,45 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
 
 #[cfg(feature = "pg")]
 #[tokio::test]
+async fn pg_ssl_mode_controls_transport() {
+    use diesel::sql_types::Bool;
+    use tokio_postgres::config::SslMode;
+
+    #[derive(QueryableByName)]
+    struct Transport {
+        #[diesel(sql_type = Bool)]
+        ssl: bool,
+    }
+
+    let url = std::env::var("DSQL_TEST_DATABASE_URL")
+        .expect("set DSQL_TEST_DATABASE_URL to a disposable PostgreSQL test database");
+    let ssl_mode = url
+        .parse::<tokio_postgres::Config>()
+        .unwrap()
+        .get_ssl_mode();
+    let pool = Pool::open(Config::new(url)).unwrap();
+    let transport = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut conn = pool
+            .conn()
+            .await
+            .unwrap_or_else(|error| panic!("open transport probe connection: {error:#}"));
+        diesel::sql_query("SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()")
+            .get_result::<Transport>(&mut conn)
+            .await
+            .expect("read the negotiated transport")
+    })
+    .await
+    .expect("timed out opening the connection or reading pg_stat_ssl");
+
+    match ssl_mode {
+        SslMode::Require => assert!(transport.ssl, "required TLS was not negotiated"),
+        SslMode::Disable => assert!(!transport.ssl, "disabled TLS was negotiated"),
+        _ => {} // Prefer allows either; the server decides whether to offer TLS.
+    }
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
 async fn top_level_pg_reads_reject_writes() {
     database(1, async |db| {
         let mut conn = db.conn().await;
@@ -431,6 +489,58 @@ async fn top_level_pg_reads_reject_writes() {
         ));
         assert!(!dsql::in_transaction(&mut conn)?);
         assert_eq!(number(&mut conn).await?, 10);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn locked_rejects_an_ambient_read_or_write() {
+    database(1, async |db| {
+        let mut conn = db.conn().await;
+        async fn rejects(tx: &mut Conn) -> QueryResult<()> {
+            let result = dsql::locked(tx, 17, async |_| -> error::Result<()> {
+                panic!("ambient transaction admitted")
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(result.kind, error::Kind::FailedPrecondition);
+            Ok(())
+        }
+        dsql::read(&mut conn, rejects).await?;
+        dsql::begin(&mut conn, rejects).await
+    })
+    .await;
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn locked_owns_one_key_until_rollback_and_bounds_contention() {
+    database(2, async |db| {
+        let (mut a, mut b) = (db.conn().await, db.conn().await);
+        let key = i64::from(std::process::id()) << 32;
+        let result: error::Result<()> = dsql::locked(&mut a, key, async |tx| {
+            set_number(tx, 91).await?;
+            // A different key commits immediately and sees only committed data.
+            dsql::locked(&mut b, key + 1, async |other| {
+                assert_eq!(number(other).await?, 10);
+                Ok(())
+            })
+            .await?;
+            let busy = dsql::locked(&mut b, key, async |_| Ok(()))
+                .await
+                .unwrap_err();
+            assert_eq!(busy.kind, error::Kind::Unavailable);
+            error::bail!(Aborted, "abort the holder")
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind, error::Kind::Aborted);
+        dsql::locked(&mut b, key, async |tx| {
+            assert_eq!(number(tx).await?, 10);
+            Ok(())
+        })
+        .await
+        .unwrap();
         Ok(())
     })
     .await;

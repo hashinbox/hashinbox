@@ -12,7 +12,12 @@
 use std::collections::BTreeMap;
 
 use base::{Address, Chain, Network};
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::{
+    dsl::sql,
+    prelude::*,
+    sql_types::{BigInt, Bool},
+};
+use dsql::Backend;
 use serde::Serialize;
 
 use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
@@ -21,7 +26,7 @@ use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
 #[derive(
     Clone, Debug, PartialEq, Eq, Queryable, Selectable, Insertable, Serialize, utoipa::ToSchema,
 )]
-#[diesel(table_name = log, check_for_backend(Sqlite))]
+#[diesel(table_name = log, check_for_backend(Backend))]
 #[schema(as = LogEntry)]
 pub(crate) struct Log {
     /// Its id, newest highest: given as it is kept, so the same on the live
@@ -241,6 +246,14 @@ pub(crate) mod db {
         filter: &LogFilter,
         page: Page<i64>,
     ) -> QueryResult<Vec<Log>> {
+        page_query(filter, page).load(conn).await
+    }
+
+    /// Ordered, filtered page, also used by the plan checks.
+    pub(crate) fn page_query(
+        filter: &LogFilter,
+        page: Page<i64>,
+    ) -> log::BoxedQuery<'static, Backend> {
         let mut query = log::table.into_boxed();
         if let Some(network) = &filter.network {
             query = query
@@ -263,9 +276,18 @@ pub(crate) mod db {
             query = query.filter(log::market.eq(market.clone()));
         }
         if filter.level.is_some() {
-            query = query.filter(log::level.eq_any(filter.level_names()));
+            let levels = filter.level_names();
+            // A scalar equality leaves `id` as the next ordered index key.
+            // PG need not infer that an array bind contains just one value.
+            if let [level] = levels.as_slice() {
+                query = query.filter(log::level.eq(level.clone()));
+            } else {
+                query = query.filter(log::level.eq_any(levels));
+            }
         }
-        if !filter.targets.is_empty() {
+        if let [target] = filter.targets.as_slice() {
+            query = query.filter(log::target.eq(target.clone()));
+        } else if !filter.targets.is_empty() {
             query = query.filter(log::target.eq_any(filter.targets.clone()));
         }
         if let Some(before) = filter.before {
@@ -275,23 +297,13 @@ pub(crate) mod db {
             if let Some(cursor) = page.after {
                 query = query.filter(log::id.lt(cursor));
             }
-            return query
-                .order(log::id.desc())
-                .limit(page.limit)
-                .select(Log::as_select())
-                .load(conn)
-                .await;
+            return query.order(log::id.desc()).limit(page.limit);
         };
         query = query.filter(log::at.ge(after));
         if let Some(cursor) = page.after {
             query = query.filter(log::id.gt(cursor));
         }
-        query
-            .order(log::id.asc())
-            .limit(page.limit)
-            .select(Log::as_select())
-            .load(conn)
-            .await
+        query.order(log::id.asc()).limit(page.limit)
     }
 
     /// Deletes the `debug` and `trace` entries from before `routine_before`
@@ -313,22 +325,22 @@ pub(crate) mod db {
     /// one seek for its `keep`th newest id, then one range of `log_job`
     /// below it.
     pub(crate) async fn delete_beyond_per_job(conn: &mut Conn, keep: i64) -> QueryResult<usize> {
-        diesel::sql_query(
-            "WITH cut AS MATERIALIZED (
+        let stale = sql::<Bool>(
+            "id IN (WITH cut AS MATERIALIZED (
                 SELECT j.job_id, (
                     SELECT c.id FROM log c WHERE c.job_id = j.job_id
-                    ORDER BY c.id DESC LIMIT 1 OFFSET ?
-                ) AS below
+                    ORDER BY c.id DESC LIMIT 1 OFFSET ",
+        )
+        .bind::<BigInt, _>(keep.saturating_sub(1).max(0))
+        .sql(
+            ") AS below
                 FROM (SELECT DISTINCT job_id FROM log WHERE job_id IS NOT NULL) j
             )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut CROSS JOIN log l
+            SELECT l.id FROM cut JOIN log l
                 ON l.job_id = cut.job_id AND l.id < cut.below
             )",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
-        .execute(conn)
-        .await
+        );
+        diesel::delete(log::table.filter(stale)).execute(conn).await
     }
 
     /// Deletes the entries of no job but each network's newest `keep`, and
@@ -338,23 +350,25 @@ pub(crate) mod db {
         conn: &mut Conn,
         keep: i64,
     ) -> QueryResult<usize> {
-        diesel::sql_query(
-            "WITH cut AS MATERIALIZED (
+        // Every named network has a parent row (FK). Use equality for its
+        // index seeks, and handle the NULL/NULL group separately.
+        let stale = sql::<Bool>("id IN (WITH retention AS (SELECT ")
+            .bind::<BigInt, _>(keep.saturating_sub(1).max(0))
+            .sql(" AS skip), cut AS MATERIALIZED (
                 SELECT n.chain, n.network, (
                     SELECT c.id FROM log c
-                    WHERE c.chain IS n.chain AND c.network IS n.network AND c.job_id IS NULL
-                    ORDER BY c.id DESC LIMIT 1 OFFSET ?
-                ) AS below
-                FROM (SELECT DISTINCT chain, network FROM log) n
+                    WHERE c.chain = n.chain AND c.network = n.network AND c.job_id IS NULL
+                    ORDER BY c.id DESC LIMIT 1 OFFSET (SELECT skip FROM retention)
+                ) AS below FROM network n
             )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut CROSS JOIN log l
-                ON l.chain IS cut.chain AND l.network IS cut.network AND l.id < cut.below
+            SELECT l.id FROM cut JOIN log l
+                ON l.chain = cut.chain AND l.network = cut.network AND l.id < cut.below
                 WHERE l.job_id IS NULL
-            )",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
-        .execute(conn)
-        .await
+            UNION ALL
+            SELECT id FROM log WHERE chain IS NULL AND network IS NULL AND job_id IS NULL
+                AND id < (SELECT id FROM log WHERE chain IS NULL AND network IS NULL AND job_id IS NULL
+                    ORDER BY id DESC LIMIT 1 OFFSET (SELECT skip FROM retention))
+            )");
+        diesel::delete(log::table.filter(stale)).execute(conn).await
     }
 }

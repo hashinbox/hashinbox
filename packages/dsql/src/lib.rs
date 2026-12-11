@@ -15,7 +15,7 @@
 //!   never a loop of single inserts;
 //! - [`Page`], [`Cursor`], [`Keyed`], [`Paged`], [`after`] and [`before`]:
 //!   keyset paging, a key out as a cursor and back;
-//! - [`choose`], [`sqlite!`] and [`pg!`]: what differs per backend, picked
+//! - [`choose!`], [`sqlite!`] and [`pg!`]: what differs per backend, picked
 //!   when building.
 //!
 //! One backend per build: feature `sqlite` (the default) or `pg`. Queries
@@ -36,7 +36,7 @@ mod page;
 mod tx;
 mod types;
 
-pub use backend::{batch, choose};
+pub use backend::batch;
 pub use conn::{Backend, Config, Conn, Pool, Pooled, with_conn};
 #[cfg(feature = "sqlite")]
 pub use conn::{OnConnect, Raw};
@@ -46,7 +46,7 @@ pub use insert::InsertAll;
 pub use page::{
     After, Before, Cursor, DEFAULT_LIMIT, Keyed, MAX_LIMIT, Page, PageError, Paged, after, before,
 };
-pub use tx::{begin, in_transaction, read};
+pub use tx::{begin, in_transaction, locked, read};
 pub use types::{Json, int, uint, write_text};
 
 /// Diesel, for the paths [`text!`] expands to.

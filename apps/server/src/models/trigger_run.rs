@@ -1,6 +1,7 @@
 //! `trigger_run`: when a trigger's runs started, and the jobs each queued.
 
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 
 use ::trigger::Stats;
 
@@ -8,7 +9,7 @@ use super::{Json, schema::trigger_run};
 
 /// One run of a trigger.
 #[derive(Clone, Debug, Queryable, Selectable, Insertable)]
-#[diesel(table_name = trigger_run, check_for_backend(Sqlite))]
+#[diesel(table_name = trigger_run, check_for_backend(Backend))]
 pub(crate) struct TriggerRun {
     pub(crate) id: String,
     pub(crate) trigger: String,
@@ -104,16 +105,19 @@ impl dsql::Keyed for TriggerRun {
 
 /// The `trigger_run` table's statements.
 pub(crate) mod db {
-    use diesel::prelude::*;
+    use diesel::{
+        prelude::*,
+        sql_types::{BigInt, Text},
+    };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     use super::{Run, RunJob, TriggerRun};
-    use crate::models::schema::{trigger_run, triggers};
+    use crate::models::schema::{q, trigger_run, triggers};
 
     /// How many runs started in each hour from `since` (Unix seconds) on, as
     /// (hour, count); hour 0 starts at `since`.
     pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
-        use diesel::{dsl::sql, sql_types::BigInt};
+        use diesel::dsl::sql;
         trigger_run::table
             .filter(trigger_run::started_at.ge(since * 1_000))
             .group_by(sql::<BigInt>("hour"))
@@ -144,65 +148,93 @@ pub(crate) mod db {
             .await
     }
 
-    /// At most `page.limit` runs of `trigger`, latest first, started before
-    /// `page.after` when given, each with its send jobs still kept
-    /// (`trigger_run_with_jobs`), in one query.
+    /// The bounded parent query. A cursor excludes exactly its start time and later runs.
+    pub(crate) fn page_query(
+        trigger: &str,
+        page: Page<i64>,
+    ) -> trigger_run::BoxedQuery<'_, dsql::Backend, (BigInt, Text, Text)> {
+        let mut query = trigger_run::table
+            .filter(trigger_run::trigger.eq(trigger))
+            .into_boxed();
+        if let Some(before) = page.after {
+            query = query.filter(trigger_run::started_at.lt(before));
+        }
+        query
+            .order(trigger_run::started_at.desc())
+            .limit(page.limit)
+            .select((
+                trigger_run::started_at,
+                trigger_run::stats,
+                trigger_run::jobs,
+            ))
+    }
+
+    /// Latest runs first. Read the page and its surviving jobs from one snapshot;
+    /// `jobs` records the original queue order, not the order of the lookup.
     pub(crate) async fn find_page(
         conn: &mut Conn,
         trigger: &str,
         page: Page<i64>,
     ) -> QueryResult<Vec<Run>> {
-        use crate::models::schema::trigger_run_with_jobs as row;
+        use crate::models::{Json, task::status_of};
+        use std::collections::BTreeMap;
 
-        /// A run and one of its jobs (none: it queued none still kept).
-        #[derive(Queryable)]
-        struct Row {
-            started_at: i64,
-            stats: String,
-            job: Option<i64>,
-            status: Option<i32>,
-            reason: Option<String>,
-        }
-
-        let runs = trigger_run::table
-            .filter(trigger_run::trigger.eq(trigger))
-            .filter(trigger_run::started_at.lt(page.after.unwrap_or(i64::MAX)))
-            .order(trigger_run::started_at.desc())
-            .limit(page.limit)
-            .select(trigger_run::id);
-        let rows: Vec<Row> = row::table
-            .filter(row::run.eq_any(runs))
-            .order((row::started_at.desc(), row::position))
-            .select((
-                row::started_at,
-                row::stats,
-                row::job,
-                row::status,
-                row::reason,
-            ))
-            .load(conn)
-            .await?;
-        let mut runs: Vec<Run> = Vec::new();
-        for row in rows {
-            if runs
-                .last()
-                .is_none_or(|run| run.started_at != row.started_at)
-            {
-                runs.push(Run {
-                    started_at: row.started_at,
-                    stats: serde_json::from_str(&row.stats).unwrap_or_default(),
-                    jobs: Vec::new(),
-                });
+        dsql::read(conn, async |tx| {
+            let rows = page_query(trigger, page)
+                .load::<(i64, String, Json<Vec<String>>)>(tx)
+                .await?;
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|(started_at, stats, jobs)| {
+                    let ids: Vec<_> = jobs
+                        .0
+                        .iter()
+                        .filter_map(|id| id.parse::<i64>().ok())
+                        .collect();
+                    (started_at, stats, ids)
+                })
+                .collect();
+            let mut ids: Vec<_> = rows
+                .iter()
+                .flat_map(|(_, _, jobs)| jobs.iter().copied())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut jobs = BTreeMap::new();
+            // A run may queue many jobs. Stay below SQLite's bind limit.
+            for chunk in ids.chunks(900) {
+                let found = jobs_query(chunk).load(tx).await?;
+                jobs.extend(found.into_iter().map(|(id, status, reason)| {
+                    (
+                        id,
+                        RunJob {
+                            id,
+                            status: status_of(status),
+                            reason,
+                        },
+                    )
+                }));
             }
-            let (Some(id), Some(status), Some(run)) = (row.job, row.status, runs.last_mut()) else {
-                continue;
-            };
-            run.jobs.push(RunJob {
-                id,
-                status: crate::models::task::status_of(status),
-                reason: row.reason,
-            });
-        }
-        Ok(runs)
+            Ok(rows
+                .into_iter()
+                .map(|(started_at, stats, ids)| Run {
+                    started_at,
+                    stats: serde_json::from_str(&stats).unwrap_or_default(),
+                    jobs: ids.iter().filter_map(|id| jobs.get(id).cloned()).collect(),
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Job details for a batch of ids from the selected runs.
+    pub(crate) fn jobs_query<'a>(
+        ids: &'a [i64],
+    ) -> impl dsql::diesel_async::methods::LoadQuery<'a, Conn, (i64, i32, Option<String>)>
+    + diesel::query_builder::QueryFragment<dsql::Backend>
+    + 'a {
+        q::table
+            .filter(q::id.eq_any(ids))
+            .select((q::id, q::status, q::reason))
     }
 }

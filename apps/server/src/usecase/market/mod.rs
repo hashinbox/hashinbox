@@ -57,16 +57,10 @@ fn quoted(market: &'static str, prices: BTreeMap<String, Decimal>) -> Vec<Quote>
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
+    #[cfg(feature = "sqlite")]
+    pub(crate) mod fixed;
 
-    use super::{Error, Market, quoted};
-    use crate::models::{NetworkAsset, market::Quote, network_asset::NetworkAssetKind};
+    use crate::models::{NetworkAsset, network_asset::NetworkAssetKind};
 
     /// A native asset of each of `tickers`.
     pub(crate) fn assets(tickers: &[&str]) -> Vec<NetworkAsset> {
@@ -79,48 +73,5 @@ pub(crate) mod tests {
             display_decimals: None,
         };
         tickers.iter().map(asset).collect()
-    }
-
-    /// A market quoting `price` for every asset, or failing when `None`;
-    /// counts its asks.
-    pub(crate) struct Fixed {
-        pub(crate) name: &'static str,
-        pub(crate) price: Option<&'static str>,
-        pub(crate) interval: Duration,
-        pub(crate) asked: Arc<AtomicUsize>,
-    }
-
-    impl Fixed {
-        pub(crate) fn new(name: &'static str, price: Option<&'static str>) -> Self {
-            Self {
-                name,
-                price,
-                interval: Duration::ZERO,
-                asked: Arc::default(),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Market for Fixed {
-        fn name(&self) -> &'static str {
-            self.name
-        }
-
-        fn interval(&self) -> Duration {
-            self.interval
-        }
-
-        async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            let price: base::Decimal = self
-                .price
-                .ok_or_else(|| Error::unavailable("HTTP 451"))?
-                .parse()?;
-            let prices = assets
-                .iter()
-                .map(|asset| (asset.ticker.clone(), price.clone()));
-            Ok(quoted(self.name, prices.collect()))
-        }
     }
 }

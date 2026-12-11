@@ -9,7 +9,7 @@ use error::Result;
 
 use crate::{
     Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Holding, Holdings, IndexState,
-    Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
+    Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Networked, Storage, Transaction,
     TransactionIndex, TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
 };
 
@@ -125,14 +125,24 @@ fn rewound(indexed_at: Option<u64>, from: u64, start: u64) -> Option<u64> {
     }
 }
 
-#[async_trait::async_trait]
-impl BlockStore for Memory {
-    async fn insert(&self, run: &Blocks) -> Result<Kept> {
-        let mut state = self.state();
-        let state = &mut *state;
+impl State {
+    fn last(&self, network: &Network) -> Option<&BlockHeader> {
+        self.blocks.get(network)?.values().next_back()
+    }
+
+    fn check_tip(&self, network: &Network, last: Option<&BlockHeader>) -> Result<()> {
+        error::ensure!(
+            self.last(network) == last,
+            Aborted,
+            "kept tip changed; retry the step"
+        );
+        Ok(())
+    }
+
+    fn insert_blocks(&mut self, run: &Blocks) -> Result<Kept> {
         for block in run.iter() {
             let at = &block.header;
-            let kept = state.blocks.entry(block.network.clone()).or_default();
+            let kept = self.blocks.entry(block.network.clone()).or_default();
             if let Some(held) = kept.get(&at.position)
                 && held.hash != at.hash
             {
@@ -142,12 +152,12 @@ impl BlockStore for Memory {
         for block in run.iter() {
             let at = &block.header;
             let network = &block.network;
-            for index in &mut state.wallet_indexes {
+            for index in &mut self.wallet_indexes {
                 if index.address.network == *network && applies(index, at) {
                     index.progress.indexed_at = Some(at.position);
                 }
             }
-            for index in &mut state.transaction_indexes {
+            for index in &mut self.transaction_indexes {
                 if index.transaction.network != *network || !applies(index, at) {
                     continue;
                 }
@@ -158,31 +168,23 @@ impl BlockStore for Memory {
                     index.reverted = matches!(found.state, TransactionState::Reverted(_));
                 }
             }
-            let kept = state.blocks.entry(network.clone()).or_default();
+            let kept = self.blocks.entry(network.clone()).or_default();
             kept.insert(at.position, at.clone());
         }
         Ok(Kept::default())
     }
 
-    async fn find_last(&self, network: &Network) -> Result<Option<BlockHeader>> {
-        let state = self.state();
-        let kept = state.blocks.get(network);
-        let last = kept.and_then(|kept| kept.values().next_back().cloned());
-        Ok(last)
-    }
-
-    async fn delete(&self, network: &Network, from: u64) -> Result<()> {
-        let mut state = self.state();
-        if let Some(kept) = state.blocks.get_mut(network) {
+    fn delete_blocks(&mut self, network: &Network, from: u64) {
+        if let Some(kept) = self.blocks.get_mut(network) {
             kept.retain(|position, _| *position < from);
         }
-        for index in &mut state.wallet_indexes {
+        for index in &mut self.wallet_indexes {
             if index.address.network == *network {
                 let progress = &mut index.progress;
                 progress.indexed_at = rewound(progress.indexed_at, from, index.birthday);
             }
         }
-        for index in &mut state.transaction_indexes {
+        for index in &mut self.transaction_indexes {
             if index.transaction.network != *network {
                 continue;
             }
@@ -192,6 +194,34 @@ impl BlockStore for Memory {
                 (index.found, index.reverted) = (None, false);
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlockStore for Memory {
+    async fn insert(&self, run: &Blocks) -> Result<Kept> {
+        self.state().insert_blocks(run)
+    }
+
+    async fn insert_after(&self, run: &Blocks, last: Option<&BlockHeader>) -> Result<Kept> {
+        let mut state = self.state();
+        state.check_tip(run.network(), last)?;
+        state.insert_blocks(run)
+    }
+
+    async fn find_last(&self, network: &Network) -> Result<Option<BlockHeader>> {
+        Ok(self.state().last(network).cloned())
+    }
+
+    async fn delete(&self, network: &Network, from: u64) -> Result<()> {
+        self.state().delete_blocks(network, from);
+        Ok(())
+    }
+
+    async fn delete_last(&self, network: &Network, last: &BlockHeader) -> Result<()> {
+        let mut state = self.state();
+        state.check_tip(network, Some(last))?;
+        state.delete_blocks(network, last.position);
         Ok(())
     }
 }
@@ -421,6 +451,41 @@ mod tests {
             None,
             "below its start"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_tip_cannot_delete_or_extend_a_same_height_replacement() {
+        let (memory, network) = watching().await;
+        let old = blocks(&network, 2, 2, 0);
+        memory.insert_after(&old, None).await.unwrap();
+        let observed = memory.find_last(&network).await.unwrap().unwrap();
+        memory.delete_last(&network, &observed).await.unwrap();
+        let replacement = blocks(&network, 2, 2, 1);
+        memory.insert_after(&replacement, None).await.unwrap();
+
+        let undo = memory.delete_last(&network, &observed).await;
+        assert_eq!(undo.unwrap_err().kind, error::Kind::Aborted);
+        let stale = blocks(&network, 3, 3, 0);
+        let insert = memory.insert_after(&stale, Some(&observed)).await;
+        assert_eq!(insert.unwrap_err().kind, error::Kind::Aborted);
+        assert_eq!(
+            memory.find_last(&network).await.unwrap().as_ref(),
+            replacement.last()
+        );
+        assert_eq!(memory.wallet_index("a").progress.indexed_at, Some(2));
+    }
+
+    #[tokio::test]
+    async fn insert_after_none_requires_an_empty_tip() {
+        let (memory, network) = watching().await;
+        let first = blocks(&network, 2, 2, 0);
+        memory.insert_after(&first, None).await.unwrap();
+        let next = blocks(&network, 3, 3, 0);
+        let stale = memory.insert_after(&next, None).await;
+        assert_eq!(stale.unwrap_err().kind, error::Kind::Aborted);
+        assert_eq!(memory.wallet_index("a").progress.indexed_at, Some(2));
+        memory.insert_after(&next, first.last()).await.unwrap();
+        assert_eq!(memory.wallet_index("a").progress.indexed_at, Some(3));
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@
 //! the trigger package's store, `market` the markets' USD quotes, and
 //! `workers` are the background jobs with their executor.
 
+pub(crate) mod accounting;
 pub(crate) mod blocks;
 pub(crate) mod bootstrap;
 mod decorators;
@@ -32,7 +33,7 @@ pub(crate) mod workers;
 
 pub(crate) use networks::{Chains, Networks};
 pub(crate) use nodes::Open;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) use nodes::http;
 pub(crate) use transport::{NO_ENABLED_ENDPOINT, Served, Transport};
 

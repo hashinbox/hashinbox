@@ -334,7 +334,7 @@ impl Indexer {
         if lagging.is_none() && last.as_ref() == Some(&header) {
             return Ok(Next::Idle);
         }
-        fetched.kept = self.blocks.insert(&run).await?;
+        fetched.kept = self.blocks.insert_after(&run, last.as_ref()).await?;
         let mut stats = self.stats.get();
         stats.blocks += run.len() as u64;
         stats.last = Some(header.clone());
@@ -371,7 +371,7 @@ impl Indexer {
     /// Deletes `last`, the last kept block, and above: the chain took it
     /// back.
     async fn reorg(&self, last: &BlockHeader) -> error::Result<Next> {
-        self.blocks.delete(self.network(), last.position).await?;
+        self.blocks.delete_last(self.network(), last).await?;
         self.stats.get().reorgs += 1;
         tracing::info!(target: crate::events::INDEX_REORG, position = last.position);
         Ok(Next::Reorged(last.position))

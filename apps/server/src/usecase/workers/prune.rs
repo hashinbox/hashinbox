@@ -75,10 +75,15 @@ impl Prune {
     /// When a read or a write fails.
     pub(crate) async fn blocks(&self, conn: &mut Conn) -> error::Result<()> {
         for network in network::db::find_all(conn).await? {
-            let Some(line) = self.line(&network) else {
-                continue;
-            };
-            block::db::delete_unused_below(conn, &network.key(), int(line)?).await?;
+            let key = network.key();
+            crate::usecase::accounting::write(conn, &key, async |tx| {
+                let network = network::db::get(tx, &key).await?;
+                if let Some(line) = self.line(&network) {
+                    block::db::delete_unused_below(tx, &key, int(line)?).await?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -90,7 +95,13 @@ impl Prune {
         if let Ok(service) = self.container.service(&network.key())
             && service.balances.is_some()
         {
-            return service.indexer.stats().confirmed;
+            // Prefer the durable confirmed line read under the lock; another
+            // process may have reorged past this indexer's in-memory tip.
+            return network
+                .index
+                .as_ref()
+                .and_then(|index| index.confirmed)
+                .or_else(|| service.indexer.stats().confirmed);
         }
         let tip = network.index.as_ref()?.tip?;
         Some(tip.saturating_sub(network.max_depth?))

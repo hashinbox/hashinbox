@@ -1180,9 +1180,7 @@ type TagList struct {
 	Tags []string `json:"tags"`
 }
 
-// Transaction is A kept transaction: its `transaction` row and its kept legs. The API
-// shows it as is. Read in one query: its legs come as a JSON array SQLite
-// builds (`legs`).
+// Transaction is A kept transaction with its watched legs in transaction order.
 type Transaction struct {
 	// Its block; null while pending.
 	Block *string `json:"block,omitempty"`

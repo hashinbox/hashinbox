@@ -11,6 +11,9 @@ name = "hashinbox"
 path = "src/main.rs"
 
 [features]
+default = ["sqlite"]
+sqlite = ["dsql/sqlite", "diesel/sqlite", "diesel/returning_clauses_for_sqlite_3_35", "dep:libsqlite3-sys"]
+pg = ["dsql/pg", "diesel/postgres_backend"]
 solana-node = []
 
 [dependencies]
@@ -44,8 +47,8 @@ serde_path_to_error = "=0.1.20"
 diesel.workspace = true
 # The pool and its transactions, over diesel-async; code not yet async runs
 # through `dsql::blocking`.
-dsql = { path = "../../packages/dsql" }
-libsqlite3-sys.workspace = true
+dsql = { path = "../../packages/dsql", default-features = false, features = ["decimal"] }
+libsqlite3-sys = { workspace = true, optional = true }
 # The job queue contract and runner; its SQLite store is `src/usecase/tasks.rs`.
 tasks = { path = "../../packages/tasks", features = ["runner"] }
 tokio = { workspace = true, features = ["fs", "net", "process", "rt", "signal", "sync", "time"] }
@@ -68,6 +71,8 @@ zeroize.workspace = true
 cligen = { path = "../../packages/cligen" }
 
 [dev-dependencies]
+diesel = { workspace = true, features = ["serde_json"] }
+futures-util = { workspace = true, features = ["std"] }
 # The mock chains and nodes the suite (`tests/support`, `tests/cases`) runs over.
 base = { path = "../../sdk/base", features = ["testing"] }
 chain-ethereum = { path = "../../sdk/chains/ethereum", features = ["testing"] }

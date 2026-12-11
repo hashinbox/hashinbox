@@ -10,7 +10,6 @@ use diesel::{
     expression::AsExpression,
     prelude::*,
     sql_types::{BigInt, Nullable, Text},
-    sqlite::Sqlite,
 };
 use error::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,7 @@ use super::{
     Block, Id, IdError,
     id::typed_id,
     int,
-    schema::{wallet, wallet_index, wallet_index_with_balance},
+    schema::{wallet, wallet_index, wallet_index_with_balance, wallet_tag},
     uint,
     wallet::WalletId,
 };
@@ -224,11 +223,11 @@ impl WalletIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use dsql::{Conn, prelude::RunQueryDsl};
+    use dsql::{Backend, Conn, prelude::RunQueryDsl};
 
     /// One `wallet_index` row.
     #[derive(Queryable, Selectable, Insertable)]
-    #[diesel(table_name = wallet_index, check_for_backend(Sqlite))]
+    #[diesel(table_name = wallet_index, check_for_backend(Backend))]
     pub(crate) struct Row {
         id: WalletIndexId,
         wallet_id: WalletId,
@@ -264,11 +263,22 @@ pub(crate) mod db {
         }
     }
 
-    /// A [`WalletIndex`] as read: a row of [`get_at_tip`] or [`find_selected`], or
-    /// one object of a wallet read's `indexes` (SQLite builds the same fields
-    /// as JSON).
-    #[derive(Queryable, QueryableByName, Selectable, Deserialize)]
-    #[diesel(table_name = wallet_index_with_balance, check_for_backend(Sqlite))]
+    /// The kept progress to compare with an indexer's earlier snapshot after taking its lock.
+    pub(crate) async fn get_progress(
+        conn: &mut Conn,
+        id: &WalletIndexId,
+    ) -> error::Result<base::WalletIndex> {
+        wallet_index::table
+            .find(id.as_ref())
+            .select(Row::as_select())
+            .get_result(conn)
+            .await?
+            .progress()
+    }
+
+    /// One index with exact, nullable balances from the accounting view.
+    #[derive(Queryable, Selectable)]
+    #[diesel(table_name = wallet_index_with_balance, check_for_backend(Backend))]
     pub(crate) struct IndexRow {
         id: WalletIndexId,
         wallet_id: WalletId,
@@ -281,13 +291,13 @@ pub(crate) mod db {
         indexed_through: Option<i64>,
         behind_tip: Option<i64>,
         finality_at: Option<i64>,
-        balance_confirmed: Option<String>,
-        balance_confirmed_received: Option<String>,
-        balance_confirmed_sent: Option<String>,
-        balance_confirmed_received_usd: Option<String>,
-        balance_confirmed_sent_usd: Option<String>,
-        balance_confirmed_spendable: Option<String>,
-        balance_pending: Option<String>,
+        balance_confirmed: Option<Decimal>,
+        balance_confirmed_received: Option<Decimal>,
+        balance_confirmed_sent: Option<Decimal>,
+        balance_confirmed_received_usd: Option<Decimal>,
+        balance_confirmed_sent_usd: Option<Decimal>,
+        balance_confirmed_spendable: Option<Decimal>,
+        balance_pending: Option<Decimal>,
         keyed: bool,
     }
 
@@ -310,13 +320,21 @@ pub(crate) mod db {
                 indexed_through: row.indexed_through,
                 behind_tip: row.behind_tip,
                 finality_at: row.finality_at,
-                balance_confirmed: row.balance_confirmed,
-                balance_confirmed_received: row.balance_confirmed_received,
-                balance_confirmed_sent: row.balance_confirmed_sent,
-                balance_confirmed_received_usd: row.balance_confirmed_received_usd,
-                balance_confirmed_sent_usd: row.balance_confirmed_sent_usd,
-                balance_confirmed_spendable: row.balance_confirmed_spendable,
-                balance_pending: row.balance_pending,
+                balance_confirmed: row.balance_confirmed.map(|value| value.to_string()),
+                balance_confirmed_received: row
+                    .balance_confirmed_received
+                    .map(|value| value.to_string()),
+                balance_confirmed_sent: row.balance_confirmed_sent.map(|value| value.to_string()),
+                balance_confirmed_received_usd: row
+                    .balance_confirmed_received_usd
+                    .map(|value| value.to_string()),
+                balance_confirmed_sent_usd: row
+                    .balance_confirmed_sent_usd
+                    .map(|value| value.to_string()),
+                balance_confirmed_spendable: row
+                    .balance_confirmed_spendable
+                    .map(|value| value.to_string()),
+                balance_pending: row.balance_pending.map(|value| value.to_string()),
                 keyed: row.keyed,
                 indexed_at: row.indexed_at,
             })
@@ -409,17 +427,22 @@ pub(crate) mod db {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let held: Vec<(String, String, String, String)> = wi::table
+        let held: Vec<(String, String, String, String, Option<Decimal>)> = wi::table
             .filter(wi::id.eq_any(ids))
             .filter(wi::keyed)
-            .filter(wi::balance_pending.ne("0"))
-            .filter(wi::balance_pending.not_like("-%"))
-            .select((wi::chain, wi::network, wi::address, wi::asset))
+            .select((
+                wi::chain,
+                wi::network,
+                wi::address,
+                wi::asset,
+                wi::balance_pending,
+            ))
             .load(conn)
             .await?;
         Ok(held
             .into_iter()
-            .map(|(chain, network, address, asset)| {
+            .filter(|(_, _, _, _, balance)| balance.as_ref().is_some_and(|v| *v > Decimal::zero()))
+            .map(|(chain, network, address, asset, _)| {
                 let network = Network::new(base::Chain::new(chain), network);
                 let asset = Asset {
                     network: network.clone(),
@@ -781,37 +804,25 @@ pub(crate) mod db {
         find_selected(conn, network, &Selector::Ids(ids), confirmed).await
     }
 
-    /// The indexes `ids` of `network` (kept ones; fully indexed or not), as
-    /// [`find_selected`] reads them, by id.
-    ///
-    /// # Errors
-    ///
-    /// As [`find_selected`].
     /// A kept wallet index a pending transaction moves funds of: a row of
     /// [`find_spending`]'s query.
     #[derive(Queryable, Selectable)]
     #[diesel(table_name = wallet_index_with_balance)]
     pub(crate) struct Spending {
         pub(crate) id: String,
-        balance_confirmed_spendable: Option<String>,
+        balance_confirmed_spendable: Option<Decimal>,
     }
 
     impl Spending {
         /// Whether it can spend `takes` (signed: what a send takes is
         /// negative): its `balance_confirmed_spendable` (zero while unknown) plus
         /// `takes` stays at or above zero.
-        ///
-        /// # Errors
-        ///
-        /// When a stored amount does not decode.
-        pub(crate) fn can_spend(&self, takes: Decimal) -> error::Result<bool> {
-            let spendable: Decimal = self
+        pub(crate) fn can_spend(&self, takes: Decimal) -> bool {
+            let spendable = self
                 .balance_confirmed_spendable
-                .as_deref()
-                .unwrap_or("0")
-                .parse()
-                .context("a stored balance does not decode")?;
-            Ok(spendable + takes >= Decimal::zero())
+                .clone()
+                .unwrap_or_else(Decimal::zero);
+            spendable + takes >= Decimal::zero()
         }
     }
 
@@ -844,7 +855,7 @@ pub(crate) mod db {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(crate) async fn find_by_ids(
         conn: &mut Conn,
         network: &Network,
@@ -870,95 +881,72 @@ pub(crate) mod db {
         confirmed: i64,
         fully_indexed: bool,
     ) -> error::Result<Vec<WalletIndex>> {
-        let mut binds = Vec::new();
-        let picked = picked(selector, &mut binds);
-        let indexed = if fully_indexed {
-            "wi.indexed_through >= ? AND wi.state = 0"
-        } else {
-            "1"
-        };
-        // The view's row: its balances at the confirmed position, what a
-        // round decides on.
-        let mut query = diesel::sql_query(format!(
-            "
-            SELECT
-                wi.id,
-                wi.wallet_id,
-                wi.asset,
-                wi.requested_from,
-                wi.birthday,
-                wi.indexed_at,
-                wi.state,
-                wi.reason,
-                wi.keyed,
-                wi.indexed_through,
-                NULL AS behind_tip,
-                wi.finality_at,
-                wi.balance_confirmed,
-                wi.balance_confirmed_received,
-                wi.balance_confirmed_sent,
-                wi.balance_confirmed_received_usd,
-                wi.balance_confirmed_sent_usd,
-                wi.balance_confirmed_spendable,
-                wi.balance_pending
-            FROM wallet_index_with_balance wi
-            WHERE wi.chain = ?
-              AND wi.network = ?
-              AND ({indexed})
-              AND ({picked})
-            ORDER BY wi.wallet_id, wi.asset"
-        ))
-        .into_boxed()
-        .bind::<Text, _>(network.chain.as_str().to_owned())
-        .bind::<Text, _>(network.name.clone());
+        use wallet_index_with_balance as wi;
+
+        let mut query = wi::table
+            .filter(wi::chain.eq(network.chain.as_str()))
+            .filter(wi::network.eq(&network.name))
+            .filter(picked(selector))
+            .order_by((wi::wallet_id, wi::asset))
+            .select(IndexRow::as_select())
+            .into_boxed();
         if fully_indexed {
-            query = query.bind::<BigInt, _>(confirmed);
+            query = query
+                .filter(wi::indexed_through.ge(confirmed))
+                .filter(wi::state.eq(0));
         }
-        for value in binds {
-            query = query.bind::<Text, _>(value);
-        }
-        let rows: Vec<IndexRow> = query.load(conn).await?;
-        rows.into_iter()
-            .map(|row| {
-                let index = WalletIndex::try_from(row)?;
-                let negative = index
-                    .balance_confirmed
-                    .as_deref()
-                    .is_some_and(|total| total.starts_with('-'));
-                ensure!(!negative, Internal, "a confirmed balance is negative");
-                Ok(index)
+        query
+            .load::<IndexRow>(conn)
+            .await?
+            .into_iter()
+            .map(|mut row| {
+                ensure!(
+                    row.balance_confirmed
+                        .as_ref()
+                        .is_none_or(|n| *n >= Decimal::zero()),
+                    Internal,
+                    "a confirmed balance is negative"
+                );
+                // Selection is at `confirmed`, not measured against the current tip.
+                row.behind_tip = None;
+                row.try_into()
             })
             .collect()
     }
 
-    /// `selector` as one SQL condition over `wi` (`wallet_index_with_balance`),
-    /// its values pushed to `binds` in placeholder order: `All` is AND
-    /// (empty: true), `Any` OR (empty: false), `Not` NOT.
-    fn picked(selector: &Selector, binds: &mut Vec<String>) -> String {
-        let group = |many: &[Selector], binds: &mut Vec<String>, join: &str, empty: &str| {
-            if many.is_empty() {
-                return empty.to_owned();
-            }
-            let parts: Vec<String> = many.iter().map(|one| picked(one, binds)).collect();
-            format!("({})", parts.join(join))
+    type Predicate<'a> = Box<
+        dyn BoxableExpression<
+                wallet_index_with_balance::table,
+                Backend,
+                SqlType = diesel::sql_types::Bool,
+            > + 'a,
+    >;
+
+    /// A bound expression over the accounting view. Empty All is true, empty Any is false.
+    fn picked(selector: &Selector) -> Predicate<'_> {
+        use diesel::{
+            dsl::{exists, not},
+            sql_types::Bool,
         };
+        use wallet_index_with_balance as wi;
+
+        let tags = || wallet_tag::table.filter(wallet_tag::wallet_id.eq(wi::wallet_id));
         match selector {
-            Selector::Ids(ids) => {
-                binds.extend(ids.iter().cloned());
-                format!("wi.id IN ({})", vec!["?"; ids.len()].join(", "))
-            }
-            Selector::Asset(asset) => {
-                binds.push(asset.clone());
-                "wi.asset = ?".to_owned()
-            }
-            Selector::Tag(name) => {
-                binds.push(name.clone());
-                "EXISTS (SELECT 1 FROM json_each(wi.tags) j WHERE j.value = ?)".to_owned()
-            }
-            Selector::Untagged {} => "json_array_length(wi.tags) = 0".to_owned(),
-            Selector::All(all) => group(all, binds, " AND ", "1"),
-            Selector::Any(any) => group(any, binds, " OR ", "0"),
-            Selector::Not(inner) => format!("NOT ({})", picked(inner, binds)),
+            Selector::Ids(ids) => Box::new(wi::id.eq_any(ids)),
+            Selector::Asset(asset) => Box::new(wi::asset.eq(asset)),
+            Selector::Tag(name) => Box::new(exists(tags().filter(wallet_tag::tag.eq(name)))),
+            Selector::Untagged {} => Box::new(not(exists(tags()))),
+            Selector::All(children) => children
+                .iter()
+                .map(picked)
+                .reduce(|a, b| Box::new(a.and(b)))
+                .unwrap_or_else(|| Box::new(true.into_sql::<Bool>())),
+            Selector::Any(children) => children
+                .iter()
+                .map(picked)
+                .reduce(|a, b| Box::new(a.or(b)))
+                .unwrap_or_else(|| Box::new(false.into_sql::<Bool>())),
+            Selector::Not(inner) => Box::new(not(picked(inner))),
         }
     }
 }

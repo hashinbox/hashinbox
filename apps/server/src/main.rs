@@ -1,4 +1,6 @@
-//! The hashinbox process: reads its command line (`config`), opens the
+//! The hashinbox process. PG supports initialization and business storage;
+//! SQLite serves the complete application described below.
+//! Reads its command line (`config`), opens the
 //! one SQLite file (created when new), builds the container (`base::Container`) of every
 //! `enabled` `network` row, each network over its stored nodes (`usecase::Transport`)
 //! and built by its chain, registered here (the only module that names a
@@ -18,9 +20,21 @@ mod models;
 mod ui;
 mod usecase;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 #[path = "../tests/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/backend.rs"]
+mod backend_tests;
+
+#[cfg(test)]
+#[path = "../tests/ledger.rs"]
+mod ledger_tests;
+
+#[cfg(test)]
+#[path = "../tests/list_query_plans.rs"]
+mod list_query_plans;
 
 use std::{sync::Arc, time::Duration};
 
@@ -36,16 +50,32 @@ const TICK: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> Result<(), AnyError> {
-    let cli = <Cli as clap::Parser>::parse();
+    run(<Cli as clap::Parser>::parse()).await
+}
+
+async fn run(cli: Cli) -> Result<(), AnyError> {
     let config = match cli.command {
         _ if cli.openapi => {
             println!("{}", serde_json::to_string_pretty(&api::openapi())?);
             return Ok(());
         }
-        None => error::bail!("usage: hashinbox serve | --openapi (see --help)"),
+        None => error::bail!("usage: hashinbox serve | migration | --openapi (see --help)"),
 
+        Some(Command::Migration(storage)) => {
+            let db = db::Db::open_pool(&storage)?;
+            db.migrate().await?;
+            if cfg!(feature = "pg") {
+                println!("Database initialized; PostgreSQL serve is not supported yet.");
+            } else {
+                println!("Database initialized.");
+            }
+            return Ok(());
+        }
         Some(Command::Serve(serve)) => serve,
     };
+    if cfg!(feature = "pg") {
+        error::bail!("PostgreSQL supports business storage, not serve (queue redesign pending)");
+    }
     config.validate()?;
     let face = ui::Settings::from_params(ui::SettingsParams {
         api_base: config::Serve::api_base()?,
@@ -54,7 +84,7 @@ async fn main() -> Result<(), AnyError> {
     // The one subscriber: stdout, and the `log` table and its live feed.
     // The file, created when new; logged on stdout alone, as its `log`
     // table may not exist yet.
-    let db = db::Db::open_or_create(&config.storage.path()?)
+    let db = db::Db::open(&config.storage)
         .with_subscriber(config.stdout_subscriber()?)
         .await?;
     let logs = usecase::logs::feed();

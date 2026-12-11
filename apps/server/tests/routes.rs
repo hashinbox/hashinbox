@@ -364,7 +364,9 @@ async fn wallets_balance_legs_and_sends() {
             "INSERT INTO network_index (chain, network, tip, confirmed)
              VALUES ('bitcoin', 'regtest', 5, 4);
              INSERT INTO network_endpoint (chain, network, url, position)
-             VALUES ('bitcoin', 'regtest', 'http://ready.invalid/', 0)",
+             VALUES ('bitcoin', 'regtest', 'http://ready.invalid/', 0);
+             INSERT INTO network_endpoint_stats (endpoint_id, calls, failed_calls, updated_at)
+             VALUES (last_insert_rowid(), 0, 0, 0)",
         )
         .await
         .unwrap();
@@ -2431,7 +2433,7 @@ async fn markets_list_set_read_candles_and_log() {
 
     use crate::{
         models::market_candle_1h::MarketCandles1hExchangeAssetMapCached,
-        usecase::{market::tests::Fixed, workers::market::Candles},
+        usecase::{market::tests::fixed::Fixed, workers::market::Candles},
     };
 
     let (_, db, _directory) = seeded().await;

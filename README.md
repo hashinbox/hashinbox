@@ -83,7 +83,6 @@ cd apps/server/ui && npx vite         # the dashboard, proxying the API
 
 Open <http://localhost:5173/>.
 
-
 ## Roadmap
 
 - [ ] Website and docs & improve UX

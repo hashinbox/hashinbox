@@ -8314,7 +8314,7 @@
       },
       "Transaction": {
         "type": "object",
-        "description": "A kept transaction: its `transaction` row and its kept legs. The API\nshows it as is. Read in one query: its legs come as a JSON array SQLite\nbuilds (`legs`).",
+        "description": "A kept transaction with its watched legs in transaction order.",
         "required": [
           "id",
           "chain",

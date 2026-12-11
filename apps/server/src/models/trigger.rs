@@ -10,7 +10,8 @@ use ::trigger::{
     selection::Selector,
 };
 use base::{Asset, Assets, Decimal, Network};
-use diesel::{prelude::*, sqlite::Sqlite};
+use diesel::prelude::*;
+use dsql::Backend;
 use serde::{Deserialize, Serialize};
 use tasks::Job;
 
@@ -137,7 +138,7 @@ impl Condition for Check {
 
 /// One `trigger` row; the API shows it as is.
 #[derive(Clone, Debug, Queryable, Selectable, Insertable, Serialize, utoipa::ToSchema)]
-#[diesel(table_name = triggers, check_for_backend(Sqlite))]
+#[diesel(table_name = triggers, check_for_backend(Backend))]
 pub(crate) struct Trigger {
     /// Its slug: 1 to 64 of `[a-z0-9-]`.
     pub(crate) id: String,
@@ -274,13 +275,18 @@ pub(crate) mod db {
         conn: &mut Conn,
         page: dsql::Page<String>,
     ) -> QueryResult<Vec<Trigger>> {
+        page_query(page).load(conn).await
+    }
+
+    pub(crate) fn page_query(
+        page: dsql::Page<String>,
+    ) -> impl dsql::diesel_async::methods::LoadQuery<'static, Conn, Trigger>
+    + diesel::query_builder::QueryFragment<dsql::Backend> {
         triggers::table
             .filter(triggers::id.gt(page.after.unwrap_or_default()))
             .order(triggers::id)
             .limit(page.limit)
             .select(Trigger::as_select())
-            .load(conn)
-            .await
     }
 
     /// Replaces trigger `trigger.id` with `trigger`, keeping its `created_at`;

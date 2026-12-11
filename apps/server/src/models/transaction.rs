@@ -14,11 +14,11 @@ use diesel::{
 use error::{Context as _, ensure};
 
 use super::{
-    Id, IdError, Json, Leg,
+    Id, IdError, Leg,
     block::BlockId,
     id::typed_id,
     int, leg,
-    schema::{self, transaction_with_legs, transactions},
+    schema::{self, transactions},
     uint, wallet_index,
 };
 
@@ -111,10 +111,8 @@ fn shown_reason<S: serde::Serializer>(
     serde::Serialize::serialize(&shown, serializer)
 }
 
-/// A kept transaction: its `transaction` row and its kept legs. The API
-/// shows it as is. Read in one query: its legs come as a JSON array SQLite
-/// builds (`legs`).
-#[derive(Clone, Debug, Insertable, AsChangeset, Queryable, serde::Serialize, utoipa::ToSchema)]
+/// A kept transaction with its watched legs in transaction order.
+#[derive(Clone, Debug, Insertable, AsChangeset, serde::Serialize, utoipa::ToSchema)]
 #[diesel(table_name = transactions, treat_none_as_null = true)]
 pub(crate) struct Transaction {
     /// `{chain}.{network}.{txid}`.
@@ -146,7 +144,7 @@ pub(crate) struct Transaction {
     /// Its block's position; null while pending.
     pub(crate) position: Option<i64>,
     /// Its kept legs, in order.
-    #[diesel(skip_insertion, skip_update, deserialize_as = Json<Vec<Leg>>)]
+    #[diesel(skip_insertion, skip_update)]
     pub(crate) legs: Vec<Leg>,
 }
 
@@ -267,7 +265,15 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    use crate::db::coalesce;
+    use diesel::{dsl::sql, sql_types::Bool};
+
+    // The same non-null page key on both backends. SQLite needs named
+    // generated columns to seek a *tuple* on an expression index.
+    const POSITION: &str = dsql::choose!([sqlite] => "page_position", [pg] => "COALESCE(position,9223372036854775807)");
+    const IN_BLOCK: &str =
+        dsql::choose!([sqlite] => "page_order", [pg] => r#"COALESCE("order",0)"#);
+    const BROADCAST: &str =
+        dsql::choose!([sqlite] => "page_broadcast", [pg] => "COALESCE(broadcasted_at,0)");
 
     /// Keeps pending `transaction`, this server's send, with its legs of kept wallet indexes (the others are dropped
     /// from it); a no-op when its txid is kept, pending or mined. Its
@@ -315,7 +321,7 @@ pub(crate) mod db {
                 if *takes >= Decimal::zero() {
                     continue;
                 }
-                ensure!(sender(&ours, id)?.can_spend(takes.clone())?, Refused::Short);
+                ensure!(sender(&ours, id)?.can_spend(takes.clone()), Refused::Short);
             }
             // A counterparty this server does not index leaves no leg.
             let ours = ours.into_keys().collect();
@@ -437,12 +443,80 @@ pub(crate) mod db {
             .await
     }
 
+    /// Persisted parent columns. Only hydrated transactions leave this module.
+    #[derive(Queryable)]
+    struct Header {
+        id: TransactionId,
+        block: Option<BlockId>,
+        chain: String,
+        network: String,
+        txid: String,
+        order: Option<i64>,
+        state: i32,
+        reason: Option<String>,
+        bytes: Vec<u8>,
+        broadcasted_at: Option<i64>,
+        position: Option<i64>,
+    }
+
+    /// Ordered legs restricted to the selected parents.
+    pub(crate) fn legs_query(ids: Vec<&str>) -> schema::leg::BoxedQuery<'_, dsql::Backend> {
+        use schema::leg as l;
+        l::table
+            .filter(l::transaction.eq_any(ids))
+            .order((l::transaction, l::leg_index))
+            .into_boxed()
+    }
+
+    // One full API page per leg query, below SQLite's legacy 999 bind limit.
+    // In particular, find_sent_by does not limit the number of parents.
+    const LEG_BATCH: usize = 500;
+
+    async fn hydrate(conn: &mut Conn, rows: Vec<Header>) -> QueryResult<Vec<Transaction>> {
+        let mut by_parent = BTreeMap::<String, Vec<Leg>>::new();
+        for batch in rows.chunks(LEG_BATCH) {
+            let ids = batch.iter().map(|row| row.id.as_ref()).collect();
+            for leg in legs_query(ids).load::<Leg>(conn).await? {
+                if let Some(id) = &leg.transaction {
+                    by_parent
+                        .entry(id.as_ref().to_owned())
+                        .or_default()
+                        .push(leg);
+                }
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|h| Transaction {
+                legs: by_parent.remove(h.id.as_ref()).unwrap_or_default(),
+                id: h.id,
+                block: h.block,
+                chain: h.chain,
+                network: h.network,
+                txid: h.txid,
+                order: h.order,
+                state: h.state,
+                reason: h.reason,
+                bytes: h.bytes,
+                broadcasted_at: h.broadcasted_at,
+                position: h.position,
+            })
+            .collect())
+    }
+
     /// Transaction `id` with its kept legs; not found unless kept.
     pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<Transaction> {
-        transaction_with_legs::table
-            .find(id.as_ref())
-            .get_result(conn)
-            .await
+        dsql::read(conn, async |conn| {
+            let row = transactions::table
+                .find(id.as_ref())
+                .first::<Header>(conn)
+                .await?;
+            hydrate(conn, vec![row])
+                .await?
+                .pop()
+                .ok_or(diesel::result::Error::NotFound)
+        })
+        .await
     }
 
     /// Of every network: how many transactions are kept mined, how many
@@ -495,33 +569,47 @@ pub(crate) mod db {
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
-        let (position, order, broadcasted_at, txid) = page.after.map_or(
-            (0, 0, 0, None),
-            |(position, order, broadcasted_at, txid)| (position, order, broadcasted_at, Some(txid)),
-        );
-        use transaction_with_legs as t;
+        dsql::read(conn, async |conn| {
+            let rows = page_query(network, page).load(conn).await?;
+            hydrate(conn, rows).await
+        })
+        .await
+    }
 
-        let mined = coalesce(t::position, i64::MAX);
-        let in_block = coalesce(t::order, 0_i64);
-        let broadcast = coalesce(t::broadcasted_at, 0_i64);
+    /// Network page of transaction headers before hydration.
+    pub(crate) fn page_query(
+        network: &Network,
+        page: Page<Key>,
+    ) -> transactions::BoxedQuery<'_, dsql::Backend> {
+        use transactions as t;
+
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
             .order((
-                mined.desc(),
-                in_block.desc(),
-                broadcast.desc(),
+                sql::<BigInt>(POSITION).desc(),
+                sql::<BigInt>(IN_BLOCK).desc(),
+                sql::<BigInt>(BROADCAST).desc(),
                 t::txid.desc(),
             ))
             .limit(page.limit)
             .into_boxed();
-        if let Some(txid) = txid {
-            // (mined, in_block, broadcast, txid) < the key, part by part.
-            let rest = dsql::before((broadcast, t::txid), (broadcasted_at, txid));
-            let rest = in_block.lt(order).or(in_block.eq(order).and(rest));
-            query = query.filter(mined.lt(position).or(mined.eq(position).and(rest)));
+        // A row comparison is one contiguous range in the expression index.
+        // Expanding it to independent OR branches can require a bitmap scan and sort.
+        if let Some((position, order, broadcasted_at, txid)) = page.after {
+            query = query.filter(
+                sql::<Bool>(&format!("({POSITION},{IN_BLOCK},{BROADCAST},txid) < ("))
+                    .bind::<BigInt, _>(position)
+                    .sql(",")
+                    .bind::<BigInt, _>(order)
+                    .sql(",")
+                    .bind::<BigInt, _>(broadcasted_at)
+                    .sql(",")
+                    .bind::<Text, _>(txid)
+                    .sql(")"),
+            );
         }
-        query.load(conn).await
+        query
     }
 
     /// At most `page.limit` pending transactions of `network` (its mempool),
@@ -532,25 +620,37 @@ pub(crate) mod db {
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
-        let (broadcasted_at, txid) = page
-            .after
-            .map_or((0, None), |(_, _, broadcasted_at, txid)| {
-                (broadcasted_at, Some(txid))
-            });
-        use transaction_with_legs as t;
+        dsql::read(conn, async |conn| {
+            let rows = pending_page_query(network, page).load(conn).await?;
+            hydrate(conn, rows).await
+        })
+        .await
+    }
 
-        let broadcast = coalesce(t::broadcasted_at, 0_i64);
+    /// Pending page of transaction headers before hydration.
+    pub(crate) fn pending_page_query(
+        network: &Network,
+        page: Page<Key>,
+    ) -> transactions::BoxedQuery<'_, dsql::Backend> {
+        use transactions as t;
+
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
             .filter(t::block.is_null())
-            .order((broadcast, t::txid))
+            .order((sql::<BigInt>(BROADCAST), t::txid))
             .limit(page.limit)
             .into_boxed();
-        if let Some(txid) = txid {
-            query = query.filter(dsql::after((broadcast, t::txid), (broadcasted_at, txid)));
+        if let Some((_, _, broadcasted_at, txid)) = page.after {
+            query = query.filter(
+                sql::<Bool>(&format!("({BROADCAST},txid) > ("))
+                    .bind::<BigInt, _>(broadcasted_at)
+                    .sql(",")
+                    .bind::<Text, _>(txid)
+                    .sql(")"),
+            );
         }
-        query.load(conn).await
+        query
     }
 
     /// At most `page.limit` transactions of block `block` (an id), with
@@ -560,21 +660,35 @@ pub(crate) mod db {
         block: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
-        let (order, txid) = page
-            .after
-            .map_or((0, None), |(_, order, _, txid)| (order, Some(txid)));
-        use transaction_with_legs as t;
+        dsql::read(conn, async |conn| {
+            let rows = by_block_page_query(block.as_ref(), page).load(conn).await?;
+            hydrate(conn, rows).await
+        })
+        .await
+    }
 
-        let in_block = coalesce(t::order, 0_i64);
+    /// Block page of transaction headers before hydration.
+    pub(crate) fn by_block_page_query(
+        block: &str,
+        page: Page<Key>,
+    ) -> transactions::BoxedQuery<'_, dsql::Backend> {
+        use transactions as t;
+
         let mut query = t::table
-            .filter(t::block.eq(block.as_ref()))
-            .order((in_block, t::txid))
+            .filter(t::block.eq(block))
+            .order((sql::<BigInt>(IN_BLOCK), t::txid))
             .limit(page.limit)
             .into_boxed();
-        if let Some(txid) = txid {
-            query = query.filter(dsql::after((in_block, t::txid), (order, txid)));
+        if let Some((_, order, _, txid)) = page.after {
+            query = query.filter(
+                sql::<Bool>(&format!("({IN_BLOCK},txid) > ("))
+                    .bind::<BigInt, _>(order)
+                    .sql(",")
+                    .bind::<Text, _>(txid)
+                    .sql(")"),
+            );
         }
-        query.load(conn).await
+        query
     }
 
     /// The pending transactions `sender` pays from (a leg of it spent,
@@ -584,19 +698,23 @@ pub(crate) mod db {
         sender: &base::Address,
     ) -> QueryResult<Vec<Transaction>> {
         use schema::leg;
-        use transaction_with_legs as t;
+        use transactions as t;
 
-        let pays = leg::table
-            .filter(leg::transaction.eq(t::id.nullable()))
-            .filter(leg::address.eq(&sender.value))
-            .filter(leg::kind.eq_any([1, 2, 4]));
-        t::table
-            .filter(t::chain.eq(sender.network.chain.as_str()))
-            .filter(t::network.eq(&sender.network.name))
-            .filter(t::block.is_null())
-            .filter(diesel::dsl::exists(pays))
-            .load(conn)
-            .await
+        dsql::read(conn, async |conn| {
+            let pays = leg::table
+                .filter(leg::transaction.eq(t::id.nullable()))
+                .filter(leg::address.eq(&sender.value))
+                .filter(leg::kind.eq_any([1, 2, 4]));
+            let rows = t::table
+                .filter(t::chain.eq(sender.network.chain.as_str()))
+                .filter(t::network.eq(&sender.network.name))
+                .filter(t::block.is_null())
+                .filter(diesel::dsl::exists(pays))
+                .load(conn)
+                .await?;
+            hydrate(conn, rows).await
+        })
+        .await
     }
 
     /// Deletes the pending transactions `ids`, their legs with them (the

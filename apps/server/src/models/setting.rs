@@ -413,12 +413,19 @@ pub(crate) mod db {
         public: bool,
         now: i64,
     ) -> QueryResult<()> {
-        diesel::replace_into(setting::table)
+        diesel::insert_into(setting::table)
             .values((
                 setting::key.eq(key),
                 setting::value.eq(value),
                 setting::public.eq(public),
                 setting::updated_at.eq(now),
+            ))
+            .on_conflict(setting::key)
+            .do_update()
+            .set((
+                setting::value.eq(diesel::upsert::excluded(setting::value)),
+                setting::public.eq(diesel::upsert::excluded(setting::public)),
+                setting::updated_at.eq(diesel::upsert::excluded(setting::updated_at)),
             ))
             .execute(conn)
             .await
