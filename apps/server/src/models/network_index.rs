@@ -1,17 +1,16 @@
-//! What each network's indexer last wrote: the `network_index` table. The
-//! server indexes exactly the networks that have a row.
+//! Each network's indexing progress and observed finality in `network_index`.
 
 use serde::Serialize;
 
-/// One network's indexing as its indexer last wrote it; the counters since
-/// the row was made, across restarts. Written the first time the tip is
-/// known: no row, no tip yet.
+/// One network's observed tip and finality, with indexing counters across restarts.
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub(crate) struct NetworkIndex {
     /// The node's newest block at the indexer's last read.
     pub(crate) tip: u64,
-    /// `tip - confirmations` (saturating), written with it.
+    /// The chain's final position, written with `tip`.
     pub(crate) confirmed: u64,
+    #[serde(skip)]
+    pub(crate) reported: bool,
     /// The last kept block; always present, null: none yet.
     #[schema(required)]
     pub(crate) indexed: Option<u64>,
@@ -28,20 +27,16 @@ pub(crate) struct NetworkIndex {
 
 impl NetworkIndex {
     /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
-    /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
+    /// it, `confirmed` as the chain's final position,
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
-    /// write.
-    pub(crate) fn step(
-        before: &base::Stats,
-        after: &base::Stats,
-        confirmations: u64,
-        now: u64,
-    ) -> Option<Self> {
-        let tip = after.tip?;
+    /// write, or while finality is unknown.
+    pub(crate) fn step(before: &base::Stats, after: &base::Stats, now: u64) -> Option<Self> {
+        let (tip, confirmed) = (after.tip?, after.confirmed?);
         Some(Self {
             tip,
-            confirmed: base::Tips { position: tip }.confirmed(confirmations),
+            confirmed,
+            reported: !matches!(after.finality_source, base::FinalitySource::Depth),
             indexed: after.last.as_ref().map(|last| last.position),
             checked_at: Some(now),
             blocks: after.blocks.saturating_sub(before.blocks),
@@ -69,6 +64,7 @@ pub(crate) mod db {
     /// from a node behind the last one (a failover) keeps them. `indexed` takes
     /// a known position. `checked_at` moves only when the tip does (a node
     /// that stopped producing does not look fresh), and the counters add up.
+    /// The first node report can correct an estimate in either direction.
     ///
     /// # Errors
     ///
@@ -79,14 +75,23 @@ pub(crate) mod db {
         step: &NetworkIndex,
     ) -> error::Result<()> {
         use diesel::dsl::case_when;
-        use network_index::{blocks, checked_at, confirmed, failures, indexed, reorgs, tip};
+        use network_index::{
+            blocks, checked_at, confirmed, failures, indexed, reorgs, reported, tip,
+        };
 
         let position = |value: Option<u64>| value.map(int).transpose();
-        let (new_tip, new_confirmed) = (int(step.tip)?, int(step.confirmed)?);
+        let new_tip = int(step.tip)?;
+        let new_confirmed = int(step.confirmed)?;
+        let new_report = step.reported.into_sql::<Bool>();
         let (new_indexed, new_checked_at) = (position(step.indexed)?, position(step.checked_at)?);
         let (new_blocks, new_reorgs, new_failures) =
             (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
         let reorged = || (new_reorgs > 0).into_sql::<Bool>();
+        let advance = reported
+            .eq(step.reported)
+            .and(confirmed.lt(new_confirmed))
+            .or(reported.lt(step.reported))
+            .or(reorged());
         let known = new_indexed.into_sql::<Nullable<BigInt>>();
         diesel::insert_into(network_index::table)
             .values((
@@ -94,6 +99,7 @@ pub(crate) mod db {
                 network_index::network.eq(&network.name),
                 tip.eq(new_tip),
                 confirmed.eq(new_confirmed),
+                reported.eq(step.reported),
                 indexed.eq(new_indexed),
                 checked_at.eq(new_checked_at),
                 blocks.eq(new_blocks),
@@ -102,26 +108,28 @@ pub(crate) mod db {
             ))
             .on_conflict((network_index::chain, network_index::network))
             .do_update()
-            .set((
-                checked_at.eq(case_when(
-                    tip.lt(new_tip).or(reorged().and(tip.ne(new_tip))),
-                    new_checked_at.into_sql::<Nullable<BigInt>>(),
-                )
-                .otherwise(checked_at)),
-                tip.eq(
-                    case_when(tip.lt(new_tip).or(reorged()), new_tip.into_sql::<BigInt>())
-                        .otherwise(tip),
+            .set(
+                (
+                    checked_at.eq(case_when(
+                        tip.lt(new_tip).or(reorged().and(tip.ne(new_tip))),
+                        new_checked_at.into_sql::<Nullable<BigInt>>(),
+                    )
+                    .otherwise(checked_at)),
+                    tip.eq(
+                        case_when(tip.lt(new_tip).or(reorged()), new_tip.into_sql::<BigInt>())
+                            .otherwise(tip),
+                    ),
+                    confirmed
+                        .eq(case_when(advance, new_confirmed.into_sql::<BigInt>())
+                            .otherwise(confirmed)),
+                    reported.eq(case_when(reorged(), step.reported.into_sql::<Bool>())
+                        .otherwise(reported.or(new_report))),
+                    indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
+                    blocks.eq(blocks + new_blocks),
+                    reorgs.eq(reorgs + new_reorgs),
+                    failures.eq(failures + new_failures),
                 ),
-                confirmed.eq(case_when(
-                    confirmed.lt(new_confirmed).or(reorged()),
-                    new_confirmed.into_sql::<BigInt>(),
-                )
-                .otherwise(confirmed)),
-                indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
-                blocks.eq(blocks + new_blocks),
-                reorgs.eq(reorgs + new_reorgs),
-                failures.eq(failures + new_failures),
-            ))
+            )
             .execute(conn)
             .await?;
         Ok(())

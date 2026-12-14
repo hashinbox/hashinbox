@@ -120,6 +120,7 @@ diesel::table! {
         network -> Text,
         tip -> BigInt,
         confirmed -> BigInt,
+        reported -> Bool,
         indexed -> Nullable<BigInt>,
         checked_at -> Nullable<BigInt>,
         blocks -> BigInt,

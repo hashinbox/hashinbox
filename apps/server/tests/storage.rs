@@ -1950,6 +1950,120 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
 }
 
 #[tokio::test]
+async fn a_report_can_correct_an_estimate_but_only_a_reorg_can_undo_it() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+
+    let (_storage, db, _directory) = seeded().await;
+    let network = network();
+    let mut conn = db.conn().await.unwrap();
+    for (reported, height, reorgs, expected) in [
+        (false, 98, 0, 98),
+        (true, 90, 0, 90),
+        (false, 99, 0, 90),
+        (true, 88, 0, 90),
+        (true, 93, 0, 93),
+        (true, 88, 1, 88),
+    ] {
+        let mut observation = step(102, height);
+        observation.reported = reported;
+        observation.reorgs = reorgs;
+        upsert(&mut conn, &network, &observation).await.unwrap();
+        assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn ethereum_wallet_payment_and_stored_finality_agree_after_90_then_null() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+    use base::{IntoIndex as _, ServiceFactory as _};
+    use chain_ethereum::{Factory, testing::fixtures};
+    use rpc::testing::{Reply, Script};
+    use serde_json::{Value, json};
+
+    let (db, directory) = super::support::db::fresh().await;
+    let network = fixtures::network();
+    let script = Script::new([]);
+    let mut config = fixtures::config();
+    config.confirmations = 2;
+    let factory = Factory::from(config);
+    let service = |db: &Db| {
+        let storage = Stores::storage(db.clone(), Default::default());
+        factory.service(&storage, Arc::new(script.clone())).unwrap()
+    };
+    let reads = |block: Value| {
+        script.push([
+            Reply::ok("eth_blockNumber", json!("0x64")),
+            Reply::ok("eth_getBlockByNumber", block).expecting(json!(["finalized", false])),
+        ]);
+    };
+    let wallet = |service: &base::Service| {
+        WalletIndexTarget::new(
+            service.indexer.chain(),
+            address(&network, &format!("0x{:040x}", 1)),
+            native(&network),
+        )
+    };
+
+    // Wallet reads share a report, but only an index step publishes it.
+    let first = service(&db);
+    reads(json!({"number": "0x5a", "timestamp": "0x1"}));
+    assert_eq!(wallet(&first).index().await.unwrap().birthday, 90);
+    let mut conn = db.conn().await.unwrap();
+    assert!(matches!(
+        get_confirmed(&mut conn, &network).await,
+        Err(diesel::result::Error::NotFound)
+    ));
+    reads(Value::Null);
+    first.indexer.next().await.unwrap();
+    let step =
+        crate::models::NetworkIndex::step(&Default::default(), &first.indexer.stats(), 1).unwrap();
+    assert_eq!(step.confirmed, 90);
+    upsert(&mut conn, &network, &step).await.unwrap();
+    reads(json!({"number": "0x5e", "timestamp": "0x1"}));
+    assert_eq!(wallet(&first).index().await.unwrap().birthday, 94);
+    assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), 90);
+    drop(conn);
+    drop(first);
+    drop(db);
+
+    let db = Db::open_or_create(&directory.path().join(super::support::db::FILE))
+        .await
+        .unwrap();
+    let mut conn = db.conn().await.unwrap();
+    let stored = crate::models::network::db::get(&mut conn, &network)
+        .await
+        .unwrap();
+    let report = stored.index.unwrap().reported;
+    assert_eq!(report, Some(90));
+    let service = service(&db);
+    service.indexer.chain().restore_finality(report);
+
+    // The configured estimate would be 98. Restart with a new client and only null tags.
+    reads(Value::Null);
+    assert_eq!(wallet(&service).index().await.unwrap().birthday, 90);
+    reads(Value::Null);
+    let id = TransactionId::new(network.clone(), format!("0x{:064x}", 1));
+    let confirmer = service.confirmer.as_ref().unwrap();
+    assert_eq!(confirmer.confirm(&id, 91).await.unwrap(), None);
+    reads(Value::Null);
+    script.push([Reply::ok(
+        "eth_getTransactionReceipt",
+        json!({"blockNumber": "0x5f", "status": "0x1"}),
+    )]);
+    let confirmed = confirmer.confirm(&id, 90).await.unwrap().unwrap();
+    assert_eq!((confirmed.position, confirmed.found), (90, None));
+
+    reads(Value::Null);
+    service.indexer.next().await.unwrap();
+    let step = crate::models::NetworkIndex::step(&Default::default(), &service.indexer.stats(), 1)
+        .unwrap();
+    assert_eq!(step.confirmed, 90);
+    upsert(&mut conn, &network, &step).await.unwrap();
+    assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), 90);
+    script.exhausted();
+}
+
+#[tokio::test]
 async fn the_network_index_moves_back_only_on_a_reorg() {
     use diesel::QueryDsl as _;
     use dsql::prelude::RunQueryDsl as _;

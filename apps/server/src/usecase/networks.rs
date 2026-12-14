@@ -55,6 +55,11 @@ impl Networks {
         for network in self.networks.iter().filter(|network| network.enabled) {
             if let Some(mount) = chains.mount(&network.chain) {
                 (mount.register)(container, network, self.db.clone(), mount.open);
+                if let Some(height) = network.index.as_ref().and_then(|index| index.reported)
+                    && let Ok(service) = container.service(&network.key())
+                {
+                    service.indexer.chain().restore_finality(Some(height));
+                }
             }
         }
     }

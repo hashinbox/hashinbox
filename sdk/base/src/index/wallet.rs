@@ -145,6 +145,7 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
         );
         let confirmations = self.chain.confirmations();
         let birthday = match self.chain.line() {
+            Line::Final => self.chain.finality(tips).await?.position,
             line @ Line::Depth(depth) if !self.settles => {
                 let earliest = line.at(tips, confirmations);
                 ensure!(

@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -46,6 +46,8 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     node: Info,
     network: Network,
+    /// Shared by this network's wallet, receipt and index reads.
+    finalized: Mutex<Option<u64>>,
     /// Set once the node refuses `eth_getBlockReceipts`: receipts then come
     /// one per transaction.
     receipts_by_transaction: AtomicBool,
@@ -58,6 +60,7 @@ impl Client {
         Self(Arc::new(Inner {
             node: Info::new(transport),
             network,
+            finalized: Mutex::default(),
             receipts_by_transaction: AtomicBool::new(false),
         }))
     }
@@ -80,6 +83,49 @@ impl Client {
         })
     }
 
+    pub(crate) fn restore_finality(&self, position: Option<u64>) {
+        *self
+            .0
+            .finalized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = position;
+    }
+
+    /// A lagging node cannot undo a report. Only the indexer decides reorgs.
+    pub(crate) async fn finality(
+        &self,
+        tips: Tips,
+        confirmations: u64,
+    ) -> error::Result<base::Finality> {
+        use base::FinalitySource::{Cached, Depth, Reported};
+
+        let block: Option<Timed> = self
+            .0
+            .node
+            .call("eth_getBlockByNumber", json!(["finalized", false]))
+            .await?;
+        let mut last = self
+            .0
+            .finalized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let source = match block {
+            Some(block) => {
+                let height = block.number.to::<u64>().min(tips.position);
+                *last = Some(last.unwrap_or(height).max(height));
+                Reported(height)
+            }
+            None => last.map_or(Depth, Cached),
+        };
+        Ok(base::Finality {
+            position: last.map_or_else(
+                || tips.confirmed(confirmations),
+                |height| height.min(tips.position),
+            ),
+            source,
+        })
+    }
+
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
     /// batches, the blocks then their receipts (still needed for every
     /// transaction's status and fee), and one `eth_getLogs` of the `tokens`'
@@ -89,9 +135,8 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
-    /// not link (the chain moved mid-fetch; retry).
+    /// receipts at or below the final block count as pruned), or a run
+    /// that does not link (the chain moved mid-fetch; retry).
     pub async fn blocks(
         &self,
         start: u64,
@@ -138,10 +183,8 @@ impl Client {
             // No receipts for a block the node has: not ready yet near the
             // tip (the run ends before it), pruned at or below confirmed.
             let Some(receipts) = receipts else {
-                ensure!(
-                    height > self.tips().await?.confirmed(confirmations),
-                    NotServed { position: height }
-                );
+                let confirmed = self.finality(self.tips().await?, confirmations).await?;
+                ensure!(height > confirmed.position, NotServed { position: height });
                 break;
             };
             let block = block(wire, &receipts, &logs, network, tokens)
