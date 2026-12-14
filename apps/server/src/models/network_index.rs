@@ -10,7 +10,7 @@ use serde::Serialize;
 pub(crate) struct NetworkIndex {
     /// The node's newest block at the indexer's last read.
     pub(crate) tip: u64,
-    /// `tip - confirmations` (saturating), written with it.
+    /// The chain's final position, written with `tip`.
     pub(crate) confirmed: u64,
     /// The last kept block; always present, null: none yet.
     #[schema(required)]
@@ -28,20 +28,15 @@ pub(crate) struct NetworkIndex {
 
 impl NetworkIndex {
     /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
-    /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
+    /// it, `confirmed` as the chain's final position,
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
-    /// write.
-    pub(crate) fn step(
-        before: &base::Stats,
-        after: &base::Stats,
-        confirmations: u64,
-        now: u64,
-    ) -> Option<Self> {
-        let tip = after.tip?;
+    /// write, or while finality is unknown.
+    pub(crate) fn step(before: &base::Stats, after: &base::Stats, now: u64) -> Option<Self> {
+        let (tip, confirmed) = (after.tip?, after.confirmed?);
         Some(Self {
             tip,
-            confirmed: base::Tips { position: tip }.confirmed(confirmations),
+            confirmed,
             indexed: after.last.as_ref().map(|last| last.position),
             checked_at: Some(now),
             blocks: after.blocks.saturating_sub(before.blocks),
@@ -66,9 +61,10 @@ pub(crate) mod db {
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
     /// made by the first. `tip` and `confirmed` only move forward, unless the
     /// step reorged blocks (a reorg, which may shorten the chain): a step read
-    /// from a node behind the last one (a failover) keeps them. `indexed` takes
-    /// a known position. `checked_at` moves only when the tip does (a node
-    /// that stopped producing does not look fresh), and the counters add up.
+    /// from a node behind the last one (a failover) keeps them.
+    /// `indexed` takes a known position. `checked_at` moves only when the tip
+    /// does (a node that stopped producing does not look fresh), and the
+    /// counters add up.
     ///
     /// # Errors
     ///

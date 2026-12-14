@@ -141,6 +141,77 @@ fn the_tip_is_the_newest_block_and_confirmed_is_confirmations_below() {
 }
 
 #[test]
+fn finality_uses_the_node_finalized_block() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(9, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 9);
+    script.exhausted();
+}
+
+#[test]
+fn finality_falls_back_to_confirmations_when_finalized_is_unavailable() {
+    let script = Script::new([
+        Reply::ok("eth_getBlockByNumber", Value::Null).expecting(json!(["finalized", false]))
+    ]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 12);
+    script.exhausted();
+}
+
+#[test]
+fn finality_propagates_a_node_error() {
+    let error = Reply::failure("eth_getBlockByNumber", -32_601, "the method does not exist");
+    let script = Script::new([error.expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert!(block_on(chain.finality(Tips { position: 16 })).is_err());
+    script.exhausted();
+}
+
+#[test]
+fn missing_receipts_are_pruned_only_through_the_finalized_block() {
+    let script = Script::new([]);
+    let chain = connect(&script, &config());
+    let tx = transaction(0, 1, &account(2), 1);
+    let wire = block(HEIGHT, OWN, 4, vec![tx], json!([]));
+    let read = |finalized: u64| {
+        let header = json!({ "number": format!("{finalized:#x}"), "timestamp": "0x64" });
+        script.push([
+            Reply::ok("eth_getBlockByNumber", wire.clone()),
+            Reply::ok("eth_getBlockReceipts", Value::Null),
+            no_logs(),
+            Reply::ok("eth_blockNumber", json!("0x10")),
+            Reply::ok("eth_getBlockByNumber", header).expecting(json!(["finalized", false])),
+        ]);
+        block_on(chain.blocks(HEIGHT, HEIGHT))
+    };
+    assert!(read(HEIGHT - 1).unwrap().is_empty());
+    let error = read(HEIGHT).unwrap_err();
+    let pruned = NotServed { position: HEIGHT };
+    assert_eq!(error.find::<NotServed>(), Some(&pruned));
+    script.exhausted();
+}
+
+#[test]
+fn finality_does_not_pass_the_tip() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(20, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 16);
+    script.exhausted();
+}
+
+#[test]
 fn a_block_becomes_double_entry_legs() {
     let script = Script::new([]);
     let chain = connect(&script, &config());
@@ -560,6 +631,11 @@ fn the_settings_batch_is_the_indexers_step() {
         Reply::ok("eth_blockNumber", json!("0x10")),
         Reply::ok(
             "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+        Reply::ok(
+            "eth_getBlockByNumber",
             block(13, 0xdd, 0xcc, vec![], json!([])),
         )
         .expecting(json!(["0xd", true])),
@@ -593,9 +669,16 @@ fn a_network_builds_with_its_node_down_and_asks_it_nothing() {
     script.exhausted();
 }
 
-/// The tip at 16: confirmed through 12 ([`config`]).
-fn confirmed_at_12() -> [Reply; 1] {
-    [Reply::ok("eth_blockNumber", json!("0x10"))]
+/// A tip at 20 with a finalized block at 12, behind the depth estimate of 16.
+fn confirmed_at_12() -> [Reply; 2] {
+    [
+        Reply::ok("eth_blockNumber", json!("0x14")),
+        Reply::ok(
+            "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+    ]
 }
 
 #[test]

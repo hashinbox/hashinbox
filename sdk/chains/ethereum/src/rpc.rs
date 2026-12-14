@@ -80,6 +80,19 @@ impl Client {
         })
     }
 
+    /// Use the node's finalized block, or the configured depth on a null reply.
+    pub(crate) async fn finality(&self, tips: Tips, confirmations: u64) -> error::Result<u64> {
+        let block: Option<Timed> = self
+            .0
+            .node
+            .call("eth_getBlockByNumber", json!(["finalized", false]))
+            .await?;
+        Ok(block.map_or_else(
+            || tips.confirmed(confirmations),
+            |block| block.number.to::<u64>().min(tips.position),
+        ))
+    }
+
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
     /// batches, the blocks then their receipts (still needed for every
     /// transaction's status and fee), and one `eth_getLogs` of the `tokens`'
@@ -89,9 +102,8 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
-    /// not link (the chain moved mid-fetch; retry).
+    /// receipts at or below the final block count as pruned), or a run
+    /// that does not link (the chain moved mid-fetch; retry).
     pub async fn blocks(
         &self,
         start: u64,
@@ -138,10 +150,8 @@ impl Client {
             // No receipts for a block the node has: not ready yet near the
             // tip (the run ends before it), pruned at or below confirmed.
             let Some(receipts) = receipts else {
-                ensure!(
-                    height > self.tips().await?.confirmed(confirmations),
-                    NotServed { position: height }
-                );
+                let confirmed = self.finality(self.tips().await?, confirmations).await?;
+                ensure!(height > confirmed, NotServed { position: height });
                 break;
             };
             let block = block(wire, &receipts, &logs, network, tokens)

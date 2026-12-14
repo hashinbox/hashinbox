@@ -114,11 +114,9 @@ impl WalletIndexTarget {
     }
 }
 
-/// The tips; `requested_from` the start (the produced tip when fresh),
-/// refused above the produced tip; the birthday: on a chain that settles or whose line is [`Line::Final`], the
-/// block below the line, whatever the start (the next step settles it; the
-/// confirmed block on [`Line::Final`]); else ([`Line::Depth`]) the start,
-/// refused when older than the tip less the depth.
+/// A fresh watch requests the current tip. On a final line its birthday is
+/// the finalized block. On a depth line a settling watch starts just below
+/// the line. Other watches start at the requested position within the depth.
 #[async_trait::async_trait]
 impl IntoIndex<WalletIndex> for WalletIndexTarget {
     async fn index(&self) -> Result<WalletIndex> {
@@ -143,10 +141,13 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
             "start {requested_from} is above the tip {}: start at it or below",
             tips.position
         );
-        let confirmations = self.chain.confirmations();
         let birthday = match self.chain.line() {
-            line @ Line::Depth(depth) if !self.settles => {
-                let earliest = line.at(tips, confirmations);
+            Line::Final => self.chain.finality(tips).await?,
+            Line::Depth(depth) if self.settles => {
+                tips.position.saturating_sub(depth).saturating_sub(1)
+            }
+            Line::Depth(depth) => {
+                let earliest = tips.position.saturating_sub(depth);
                 ensure!(
                     requested_from >= earliest,
                     InvalidArgument,
@@ -156,7 +157,6 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
                 );
                 requested_from
             }
-            line => line.at(tips, confirmations).saturating_sub(1),
         };
         Ok(WalletIndex {
             address: self.address.clone(),
@@ -322,7 +322,7 @@ impl Indexes for WalletIndexer {
     }
 
     /// Closes the gaps of at most a few indexes whose next block is below
-    /// `line` (`close_one`), at `confirmed`, the confirmed position;
+    /// `line` (`close_one`), at `confirmed`, the final position;
     /// one failing does not stop the others, and the first failure, naming
     /// its index, is the answer. Each runs in an `index.close` span
     /// (`wallet asset`).

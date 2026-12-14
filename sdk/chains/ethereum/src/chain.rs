@@ -1,5 +1,5 @@
-//! [`Chain`]: Ethereum blocks as `base` blocks, confirmed `confirmations`
-//! below the tip.
+//! [`Chain`]: Ethereum blocks as `base` blocks, finalized by the node when
+//! available, with confirmations as fallback.
 
 use alloy_primitives::B256;
 use base::{
@@ -11,7 +11,7 @@ use error::{Context as _, Kind, Wrap as _, ensure};
 use crate::{Address, Client, Tokens};
 
 /// One Ethereum network read from its node. Position and height are both the
-/// block number; a block is confirmed once `confirmations` below the tip. Legs are of ether and of the allowlisted tokens only; ether a
+/// block number. Legs are of ether and of the allowlisted tokens only; ether a
 /// contract moves internally is not seen (standard RPC records it nowhere).
 pub struct Chain {
     rpc: Client,
@@ -21,8 +21,8 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// Reads over `rpc`, indexing `tokens`, a block confirmed
-    /// `confirmations` below the tip.
+    /// Reads over `rpc`, indexing `tokens`, with `confirmations` as the
+    /// fallback finality depth.
     #[must_use]
     pub fn new(rpc: Client, tokens: Tokens, confirmations: u64) -> Self {
         let network = rpc.network().into();
@@ -49,6 +49,10 @@ impl Chained for Chain {
 
     fn confirmations(&self) -> u64 {
         self.confirmations
+    }
+
+    async fn finality(&self, tips: Tips) -> error::Result<u64> {
+        self.rpc.finality(tips, self.confirmations).await
     }
 
     /// Ethereum skips no height: a block the node does not hold yet is an
@@ -104,7 +108,7 @@ impl Balances for Chain {
             "not an address or asset of this Ethereum network"
         );
         let token = self.tokens.contract(asset)?;
-        let position = self.rpc.tips().await?.confirmed(self.confirmations);
+        let position = self.finality(self.rpc.tips().await?).await?;
         if position < at {
             return Ok(None);
         }
@@ -134,7 +138,7 @@ impl Confirmer for Chain {
             .parse()
             .wrap(Kind::InvalidArgument)
             .context("not an Ethereum transaction id")?;
-        let position = self.rpc.tips().await?.confirmed(self.confirmations);
+        let position = self.finality(self.rpc.tips().await?).await?;
         if position < at {
             return Ok(None);
         }
