@@ -115,6 +115,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    network_reported_finality (chain, network) {
+        chain -> Text,
+        network -> Text,
+        position -> BigInt,
+    }
+}
+
+diesel::table! {
     network_index (chain, network) {
         chain -> Text,
         network -> Text,

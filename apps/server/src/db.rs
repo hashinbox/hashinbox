@@ -127,7 +127,7 @@ impl Db {
     /// Opens the SQLite file at `path` (absolute). A new file (absent or
     /// empty) is created first: its folder, then the schema and its starting
     /// rows ([`Db::migrate`]), logged `app.db.created`. An existing file is
-    /// opened as it is.
+    /// opened with the table for node-reported finality added if absent.
     ///
     /// # Errors
     ///
@@ -147,7 +147,9 @@ impl Db {
             ),
         };
         if !new {
-            return Self::open(path);
+            let db = Self::open(path)?;
+            db.open_finality().await?;
+            return Ok(db);
         }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
@@ -158,6 +160,39 @@ impl Db {
         db.migrate().await?;
         tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
         Ok(db)
+    }
+
+    /// Installs the report table on an existing file. Early finality builds
+    /// linked reports to an index step; preserve those reports when switching
+    /// the parent to the network itself.
+    async fn open_finality(&self) -> error::Result<()> {
+        use diesel::{dsl::sql, sql_types::Bool};
+        use dsql::prelude::{RunQueryDsl, SimpleAsyncConnection as _};
+
+        let mut conn = self.conn().await?;
+        dsql::begin(&mut conn, async |tx| {
+            let check = diesel::select(sql::<Bool>(
+                "EXISTS (SELECT 1 FROM pragma_foreign_key_list('network_reported_finality') WHERE \"table\" = 'network_index')",
+            ));
+            let tied_to_index: bool = RunQueryDsl::get_result(check, tx).await?;
+            if tied_to_index {
+                tx.batch_execute(
+                    "ALTER TABLE network_reported_finality RENAME TO previous_finality_reports",
+                )
+                .await?;
+            }
+            tx.batch_execute(include_str!("../finality.sql")).await?;
+            if tied_to_index {
+                tx.batch_execute(
+                    "INSERT INTO network_reported_finality (chain, network, position)
+                     SELECT chain, network, position FROM previous_finality_reports;
+                     DROP TABLE previous_finality_reports;",
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Opens or creates the SQLite file at `path`; applies no schema.
@@ -187,6 +222,7 @@ impl Db {
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
             tx.batch_execute(include_str!("../init.sql")).await?;
+            tx.batch_execute(include_str!("../finality.sql")).await?;
             tx.batch_execute(include_str!("../seed.sql")).await
         })
         .await?;

@@ -20,7 +20,10 @@ use crate::{
 /// rewinds both kinds, and the index writes. It keeps no legs, totals,
 /// coins or adjustments: those are the server's SQL.
 #[derive(Default)]
-pub struct Memory(Mutex<State>);
+pub struct Memory {
+    state: Mutex<State>,
+    reports: Arc<crate::MemoryReports>,
+}
 
 #[derive(Default)]
 struct State {
@@ -42,6 +45,7 @@ impl Memory {
     #[must_use]
     pub fn storage(self: &Arc<Self>, holdings: Arc<dyn Holdings>) -> Storage {
         Storage {
+            finality: self.reports.clone(),
             blocks: self.clone(),
             indexes: self.clone(),
             transaction_indexes: self.clone(),
@@ -75,7 +79,7 @@ impl Memory {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        super::lock(&self.0)
+        super::lock(&self.state)
     }
 
     /// Applies `change` to the kept wallet index `index` names.

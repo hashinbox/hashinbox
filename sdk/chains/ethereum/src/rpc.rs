@@ -46,6 +46,7 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     node: Info,
     network: Network,
+    reports: Arc<dyn base::FinalityReports>,
     /// Set once the node refuses `eth_getBlockReceipts`: receipts then come
     /// one per transaction.
     receipts_by_transaction: AtomicBool,
@@ -55,9 +56,18 @@ impl Client {
     /// A client of `network` over `transport`.
     #[must_use]
     pub fn new(transport: Arc<dyn ::rpc::Client>, network: Network) -> Self {
+        Self::with_reports(transport, network, Arc::new(base::MemoryReports::default()))
+    }
+
+    pub(crate) fn with_reports(
+        transport: Arc<dyn ::rpc::Client>,
+        network: Network,
+        reports: Arc<dyn base::FinalityReports>,
+    ) -> Self {
         Self(Arc::new(Inner {
             node: Info::new(transport),
             network,
+            reports,
             receipts_by_transaction: AtomicBool::new(false),
         }))
     }
@@ -80,6 +90,35 @@ impl Client {
         })
     }
 
+    /// A null tag reuses the last trusted report. Only a network with no report uses depth.
+    pub(crate) async fn finality(
+        &self,
+        tips: Tips,
+        confirmations: u64,
+    ) -> error::Result<base::Finality> {
+        let block: Option<Timed> = self
+            .0
+            .node
+            .call("eth_getBlockByNumber", json!(["finalized", false]))
+            .await?;
+        let report = block.map(|block| block.number.to::<u64>().min(tips.position));
+        let last = self
+            .0
+            .reports
+            .reported(&self.network().into(), report)
+            .await?;
+        Ok(base::Finality {
+            position: last.map_or_else(
+                || tips.confirmed(confirmations),
+                |height| height.min(tips.position),
+            ),
+            source: report.map_or(
+                base::FinalitySource::Unreported,
+                base::FinalitySource::Reported,
+            ),
+        })
+    }
+
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
     /// batches, the blocks then their receipts (still needed for every
     /// transaction's status and fee), and one `eth_getLogs` of the `tokens`'
@@ -89,9 +128,8 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
-    /// not link (the chain moved mid-fetch; retry).
+    /// receipts at or below the final block count as pruned), or a run
+    /// that does not link (the chain moved mid-fetch; retry).
     pub async fn blocks(
         &self,
         start: u64,
@@ -138,10 +176,8 @@ impl Client {
             // No receipts for a block the node has: not ready yet near the
             // tip (the run ends before it), pruned at or below confirmed.
             let Some(receipts) = receipts else {
-                ensure!(
-                    height > self.tips().await?.confirmed(confirmations),
-                    NotServed { position: height }
-                );
+                let confirmed = self.finality(self.tips().await?, confirmations).await?;
+                ensure!(height > confirmed.position, NotServed { position: height });
                 break;
             };
             let block = block(wire, &receipts, &logs, network, tokens)

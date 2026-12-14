@@ -42,11 +42,10 @@ pub struct Config {
     /// Blocks the indexer fetches per step; default 100
     /// ([`base::DEFAULT_BATCH`]). Lower it for a node that limits requests.
     pub batch: u64,
-    /// Slots below the tip the indexer reads; an index further behind
-    /// settles by a balance read. Default 1,000 ([`crate::READ_DEPTH`]).
+    /// Usual read window below the tip, extended when finality lags so a
+    /// settled balance can resume. Default 1,000 ([`crate::READ_DEPTH`]).
     pub read_depth: u64,
-    /// Slots a block needs below the tip to count as confirmed: the
-    /// confirmed position is `tip - confirmations`; default 32.
+    /// Lower bound for `read_depth`, in slots. Defaults to 32.
     pub confirmations: u64,
     /// How sent payments are checked and bumped; default every 10 s, at most
     /// 5 bumps, each once the payment expired unseen (`bump_after` unused).
@@ -138,8 +137,7 @@ impl Config {
     /// # Errors
     ///
     /// For an invalid network, a zero interval, a zero read depth, or one
-    /// below `confirmations` (its line, the tip less it, would be above the
-    /// confirmed slot).
+    /// below `confirmations`.
     pub fn validate(&self) -> error::Result<()> {
         self.native().validate()?;
         ensure!(

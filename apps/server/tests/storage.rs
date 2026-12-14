@@ -1950,6 +1950,151 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
 }
 
 #[tokio::test]
+async fn a_report_supersedes_a_depth_estimate_and_survives_restart() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+    use base::FinalitySource::{Reported, Unreported};
+    use dsql::prelude::SimpleAsyncConnection as _;
+
+    let (storage, db, directory) = seeded().await;
+    let network = network();
+    let mut conn = db.conn().await.unwrap();
+    // An existing file from before wallets could be first to observe finality.
+    conn.batch_execute(
+        "DROP TABLE network_reported_finality;
+         CREATE TABLE network_reported_finality (
+           chain TEXT NOT NULL, network TEXT NOT NULL, position INTEGER NOT NULL,
+           PRIMARY KEY (chain, network),
+           FOREIGN KEY (chain, network) REFERENCES network_index (chain, network)
+             ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await
+    .unwrap();
+    for (source, height, expected) in [(Unreported, 96, 96), (Reported(90), 90, 90)] {
+        let mut observation = step(100, height);
+        observation.finality_source = source;
+        upsert(&mut conn, &network, &observation).await.unwrap();
+        assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), expected);
+    }
+    drop(conn);
+    drop(storage);
+    drop(db);
+    let path = directory.path().join(super::support::db::FILE);
+    let reopened = Db::open_or_create(&path).await.unwrap();
+    let mut conn = reopened.conn().await.unwrap();
+    let other = chain_ethereum::testing::fixtures::network();
+    assert_eq!(
+        crate::models::network_index::db::observe(&mut conn, &other, Some(90))
+            .await
+            .unwrap(),
+        Some(90)
+    );
+    for (tip, source, height, reorgs, expected) in [
+        (102, Unreported, 98, 0, 90),
+        (102, Unreported, 90, 1, 90),
+        (102, Reported(88), 90, 0, 90),
+        (102, Reported(93), 93, 0, 93),
+        (102, Reported(88), 93, 1, 88),
+        (87, Unreported, 86, 1, 86),
+        (102, Reported(84), 84, 0, 84),
+    ] {
+        let mut observation = step(tip, height);
+        observation.finality_source = source;
+        observation.reorgs = reorgs;
+        upsert(&mut conn, &network, &observation).await.unwrap();
+        assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn ethereum_wallet_payment_and_stored_finality_agree_after_90_then_null() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+    use base::{IntoIndex as _, ServiceFactory as _};
+    use chain_ethereum::{Factory, testing::fixtures};
+    use rpc::testing::{Reply, Script};
+    use serde_json::{Value, json};
+
+    let (db, directory) = super::support::db::fresh().await;
+    let network = fixtures::network();
+    let script = Script::new([]);
+    let mut config = fixtures::config();
+    config.confirmations = 2;
+    let factory = Factory::from(config);
+    let service = |db: &Db| {
+        let storage = Stores::storage(db.clone(), Default::default());
+        factory.service(&storage, Arc::new(script.clone())).unwrap()
+    };
+    let reads = |block: Value| {
+        script.push([
+            Reply::ok("eth_blockNumber", json!("0x64")),
+            Reply::ok("eth_getBlockByNumber", block).expecting(json!(["finalized", false])),
+        ]);
+    };
+    let wallet = |service: &base::Service| {
+        WalletIndexTarget::new(
+            service.indexer.chain(),
+            address(&network, &format!("0x{:040x}", 1)),
+            native(&network),
+        )
+    };
+
+    // A wallet may be the first caller to see a report, before any index step.
+    reads(json!({"number": "0x5a", "timestamp": "0x1"}));
+    assert_eq!(wallet(&service(&db)).index().await.unwrap().birthday, 90);
+    drop(db);
+    let db = Db::open_or_create(&directory.path().join(super::support::db::FILE))
+        .await
+        .unwrap();
+    // A finalized-tag read must not publish the indexer's tip before it has run.
+    assert!(matches!(
+        get_confirmed(&mut db.conn().await.unwrap(), &network).await,
+        Err(diesel::result::Error::NotFound)
+    ));
+    let service = service(&db);
+
+    // The configured estimate would be 98. Restart with a new client and only null tags.
+    reads(Value::Null);
+    assert_eq!(wallet(&service).index().await.unwrap().birthday, 90);
+    reads(Value::Null);
+    let id = TransactionId::new(network.clone(), format!("0x{:064x}", 1));
+    let confirmer = service.confirmer.as_ref().unwrap();
+    assert_eq!(confirmer.confirm(&id, 91).await.unwrap(), None);
+    reads(Value::Null);
+    script.push([Reply::ok(
+        "eth_getTransactionReceipt",
+        json!({"blockNumber": "0x5f", "status": "0x1"}),
+    )]);
+    let confirmed = confirmer.confirm(&id, 90).await.unwrap().unwrap();
+    assert_eq!((confirmed.position, confirmed.found), (90, None));
+
+    reads(Value::Null);
+    service.indexer.next().await.unwrap();
+    let step = crate::models::NetworkIndex::step(&Default::default(), &service.indexer.stats(), 1)
+        .unwrap();
+    assert_eq!(step.confirmed, 90);
+    let mut conn = db.conn().await.unwrap();
+    upsert(&mut conn, &network, &step).await.unwrap();
+    assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), 90);
+    script.exhausted();
+
+    // A wallet on a newer tip can advance finality, but only the index worker
+    // can publish a new tip. The stored snapshot stays bounded by that tip.
+    use crate::models::{network_index::db::observe, schema::network_index as rows};
+    use diesel::QueryDsl as _;
+    use dsql::prelude::RunQueryDsl as _;
+    assert_eq!(
+        observe(&mut conn, &network, Some(110)).await.unwrap(),
+        Some(110)
+    );
+    let snapshot = rows::table
+        .find((network.chain.as_str(), network.name.as_str()))
+        .select((rows::tip, rows::confirmed, rows::checked_at))
+        .first::<(i64, i64, Option<i64>)>(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(snapshot, (100, 100, Some(1)));
+}
+
+#[tokio::test]
 async fn the_network_index_moves_back_only_on_a_reorg() {
     use diesel::QueryDsl as _;
     use dsql::prelude::RunQueryDsl as _;

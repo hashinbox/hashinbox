@@ -32,11 +32,24 @@ impl Stores {
     pub(crate) fn storage(db: Db, candles: MarketCandles1hExchangeAssetMapCached) -> base::Storage {
         let stores = Arc::new(Self::new(db, candles));
         base::Storage {
+            finality: stores.clone(),
             blocks: stores.clone(),
             indexes: stores.clone(),
             transaction_indexes: stores.clone(),
             inputs: stores.clone(),
             holdings: stores,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl base::FinalityReports for Stores {
+    async fn reported(
+        &self,
+        network: &base::Network,
+        report: Option<u64>,
+    ) -> error::Result<Option<u64>> {
+        let mut conn = self.db.conn().await?;
+        crate::models::network_index::db::observe(&mut conn, network, report).await
     }
 }
