@@ -54,7 +54,83 @@ fn the_tip_is_the_confirmed_slot_and_confirmed_is_confirmations_below() {
     script.exhausted();
 }
 
-/// The line is the tip less `read_depth` (default 1,000; `settings` may set
+#[test]
+fn finality_uses_the_node_finalized_slot() {
+    let script = Script::new([
+        Reply::ok("getSlot", json!(90)).expecting(json!([{ "commitment": "finalized" }]))
+    ]);
+    let chain = chain(&script);
+
+    let finality = block_on(chain.finality(base::Tips { position: 100 })).unwrap();
+    assert_eq!(finality.position, 90);
+    assert_eq!(finality.source, base::FinalitySource::Reported);
+    script.exhausted();
+}
+
+#[test]
+fn finality_propagates_a_node_error() {
+    let error = Reply::failure("getSlot", -32_601, "the method does not exist");
+    let script = Script::new([error.expecting(json!([{ "commitment": "finalized" }]))]);
+    let chain = chain(&script);
+
+    assert!(block_on(chain.finality(base::Tips { position: 100 })).is_err());
+    script.exhausted();
+}
+
+#[test]
+fn finality_does_not_pass_the_tip() {
+    let script = Script::new([
+        Reply::ok("getSlot", json!(110)).expecting(json!([{ "commitment": "finalized" }]))
+    ]);
+    let chain = chain(&script);
+
+    let finality = block_on(chain.finality(base::Tips { position: 100 })).unwrap();
+    assert_eq!(finality.position, 100);
+    script.exhausted();
+}
+
+#[test]
+fn a_wallet_resumes_after_its_finalized_balance_when_finality_lags_the_window() {
+    use base::{WalletIndexStore as _, WalletIndexTarget, testing::Memory};
+
+    let tips = || {
+        [
+            Reply::ok("getSlot", json!(200)).expecting(json!([{ "commitment": "confirmed" }])),
+            Reply::ok("getSlot", json!(150)).expecting(json!([{ "commitment": "finalized" }])),
+        ]
+    };
+    let script = Script::new(tips());
+    let balances = Arc::new(chain(&script).with_read_depth(40));
+    let memory = Arc::new(Memory::new());
+    let indexer = base::testing::indexer(
+        chain(&script).with_read_depth(40),
+        memory.clone(),
+        Some(balances),
+        None,
+    )
+    .with_batch(1);
+    let owner = address(1);
+    let watch = WalletIndexTarget::new(indexer.chain(), owner.clone(), Asset::native(network()))
+        .with_settle(true);
+    block_on(memory.insert(&watch)).unwrap();
+    assert_eq!(memory.wallet_index(&owner.value).birthday, 150);
+
+    script.push(tips());
+    let balance_params = json!([owner.value, {"commitment": "finalized", "minContextSlot": 150}]);
+    script.push([
+        Reply::ok("getBalance", at_slot(150, json!(7))).expecting(balance_params),
+        Reply::ok("getBlocks", json!([151]))
+            .expecting(json!([151, 151, {"commitment": "confirmed"}])),
+        get_block(block(100, 2, (150, 1), json!([]))),
+    ]);
+    block_on(indexer.next()).unwrap();
+    assert_eq!(indexer.stats().line, Some(151));
+    let wallet = memory.wallet_index(&owner.value);
+    assert_eq!(wallet.progress.indexed_at, Some(151));
+    script.exhausted();
+}
+
+/// The configured line is the tip less `read_depth` (default 1,000; `settings` may set
 /// it), not the block after the confirmed one, so confirmed blocks are read
 /// and only an index further behind settles.
 #[test]
@@ -81,8 +157,7 @@ fn the_line_is_the_read_depth_below_the_tip_not_after_the_final_block() {
     let config = Config::try_from(&stored).unwrap();
     let rpc = Client::new(Arc::new(script.clone()), config.native());
     assert_eq!(Factory::from(config).chain(&rpc).line(), Line::Depth(50));
-    // A line above the confirmed slot is refused: `read_depth` is at least
-    // `confirmations`.
+    // The configured read depth must cover at least `confirmations` slots.
     let shallow = NetworkConfig {
         settings: json!({"read_depth": 31}),
         ..stored
@@ -473,8 +548,13 @@ fn a_transaction_is_confirmed_by_its_finalized_status_at_the_finalized_slot() {
     let chain = chain(&script);
     let signature = base58(7, 64);
     let id = TransactionId::new(network(), signature.clone());
-    // The tip 122: confirmed through 90 (32 confirmations).
-    let tips = || [Reply::ok("getSlot", json!(122))];
+    // The node finalizes slot 90 while its depth estimate is 98.
+    let tips = || {
+        [
+            Reply::ok("getSlot", json!(130)),
+            Reply::ok("getSlot", json!(90)).expecting(json!([{ "commitment": "finalized" }])),
+        ]
+    };
     let status = |status: Value| {
         Reply::ok(
             "getSignatureStatuses",

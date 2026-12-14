@@ -10,8 +10,10 @@ use serde::Serialize;
 pub(crate) struct NetworkIndex {
     /// The node's newest block at the indexer's last read.
     pub(crate) tip: u64,
-    /// `tip - confirmations` (saturating), written with it.
+    /// The chain's final position, written with `tip`.
     pub(crate) confirmed: u64,
+    #[serde(skip)]
+    pub(crate) finality_source: base::FinalitySource,
     /// The last kept block; always present, null: none yet.
     #[schema(required)]
     pub(crate) indexed: Option<u64>,
@@ -28,20 +30,16 @@ pub(crate) struct NetworkIndex {
 
 impl NetworkIndex {
     /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
-    /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
+    /// it, `confirmed` as the chain's final position,
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
-    /// write.
-    pub(crate) fn step(
-        before: &base::Stats,
-        after: &base::Stats,
-        confirmations: u64,
-        now: u64,
-    ) -> Option<Self> {
-        let tip = after.tip?;
+    /// write, or while finality is unknown.
+    pub(crate) fn step(before: &base::Stats, after: &base::Stats, now: u64) -> Option<Self> {
+        let (tip, confirmed) = (after.tip?, after.confirmed?);
         Some(Self {
             tip,
-            confirmed: base::Tips { position: tip }.confirmed(confirmations),
+            confirmed,
+            finality_source: after.finality_source,
             indexed: after.last.as_ref().map(|last| last.position),
             checked_at: Some(now),
             blocks: after.blocks.saturating_sub(before.blocks),
@@ -61,7 +59,54 @@ pub(crate) mod db {
     };
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    use crate::models::{int, schema::network_index};
+    use crate::models::{
+        int,
+        schema::{network_index, network_reported_finality},
+    };
+
+    /// A first report supersedes estimates, even a higher one from before a
+    /// restart. Later reports only advance unless the index observed a reorg.
+    async fn reported(
+        conn: &mut Conn,
+        network: &base::Network,
+        step: &NetworkIndex,
+    ) -> error::Result<Option<i64>> {
+        use base::FinalitySource;
+        use diesel::dsl::case_when;
+        use network_reported_finality::{chain, position, table};
+
+        let key = (network.chain.as_str(), network.name.as_str());
+        match step.finality_source {
+            FinalitySource::Depth => return Ok(None),
+            FinalitySource::Estimate if step.reorgs > 0 => {
+                diesel::delete(table.find(key)).execute(conn).await?;
+                return Ok(None);
+            }
+            FinalitySource::Estimate => {}
+            FinalitySource::Reported => {
+                let height = int(step.confirmed)?;
+                diesel::insert_into(table)
+                    .values((
+                        chain.eq(key.0),
+                        network_reported_finality::network.eq(key.1),
+                        position.eq(height),
+                    ))
+                    .on_conflict((chain, network_reported_finality::network))
+                    .do_update()
+                    .set(
+                        position.eq(case_when(
+                            position.lt(height).or((step.reorgs > 0).into_sql::<Bool>()),
+                            height.into_sql::<BigInt>(),
+                        )
+                        .otherwise(position)),
+                    )
+                    .execute(conn)
+                    .await?;
+            }
+        }
+        let last = table.find(key).select(position).first::<i64>(conn).await;
+        Ok(last.optional()?)
+    }
 
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
     /// made by the first. `tip` and `confirmed` only move forward, unless the
@@ -69,6 +114,7 @@ pub(crate) mod db {
     /// from a node behind the last one (a failover) keeps them. `indexed` takes
     /// a known position. `checked_at` moves only when the tip does (a node
     /// that stopped producing does not look fresh), and the counters add up.
+    /// The first node report can correct an estimate in either direction.
     ///
     /// # Errors
     ///
@@ -78,15 +124,30 @@ pub(crate) mod db {
         network: &base::Network,
         step: &NetworkIndex,
     ) -> error::Result<()> {
+        dsql::begin(conn, async |tx| {
+            let reported = reported(tx, network, step).await?;
+            write(tx, network, step, reported).await
+        })
+        .await
+    }
+
+    async fn write(
+        conn: &mut Conn,
+        network: &base::Network,
+        step: &NetworkIndex,
+        reported: Option<i64>,
+    ) -> error::Result<()> {
         use diesel::dsl::case_when;
         use network_index::{blocks, checked_at, confirmed, failures, indexed, reorgs, tip};
 
         let position = |value: Option<u64>| value.map(int).transpose();
-        let (new_tip, new_confirmed) = (int(step.tip)?, int(step.confirmed)?);
+        let new_tip = int(step.tip)?;
+        let new_confirmed = reported.unwrap_or(int(step.confirmed)?);
         let (new_indexed, new_checked_at) = (position(step.indexed)?, position(step.checked_at)?);
         let (new_blocks, new_reorgs, new_failures) =
             (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
         let reorged = || (new_reorgs > 0).into_sql::<Bool>();
+        let replace_confirmed = (reported.is_some() || new_reorgs > 0).into_sql::<Bool>();
         let known = new_indexed.into_sql::<Nullable<BigInt>>();
         diesel::insert_into(network_index::table)
             .values((
@@ -113,7 +174,7 @@ pub(crate) mod db {
                         .otherwise(tip),
                 ),
                 confirmed.eq(case_when(
-                    confirmed.lt(new_confirmed).or(reorged()),
+                    confirmed.lt(new_confirmed).or(replace_confirmed),
                     new_confirmed.into_sql::<BigInt>(),
                 )
                 .otherwise(confirmed)),

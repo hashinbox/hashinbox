@@ -127,7 +127,7 @@ impl Db {
     /// Opens the SQLite file at `path` (absolute). A new file (absent or
     /// empty) is created first: its folder, then the schema and its starting
     /// rows ([`Db::migrate`]), logged `app.db.created`. An existing file is
-    /// opened as it is.
+    /// opened with the table for node-reported finality added if absent.
     ///
     /// # Errors
     ///
@@ -147,7 +147,13 @@ impl Db {
             ),
         };
         if !new {
-            return Self::open(path);
+            use dsql::prelude::SimpleAsyncConnection as _;
+            let db = Self::open(path)?;
+            db.conn()
+                .await?
+                .batch_execute(include_str!("../finality.sql"))
+                .await?;
+            return Ok(db);
         }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
@@ -187,6 +193,7 @@ impl Db {
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
             tx.batch_execute(include_str!("../init.sql")).await?;
+            tx.batch_execute(include_str!("../finality.sql")).await?;
             tx.batch_execute(include_str!("../seed.sql")).await
         })
         .await?;

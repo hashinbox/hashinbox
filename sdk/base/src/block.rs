@@ -227,19 +227,39 @@ pub struct Tips {
 }
 
 impl Tips {
-    /// The confirmed position: `confirmations` (the network's config) below
-    /// the tip, saturating. The one way confirmed is computed.
+    /// The depth-based final position, saturating at genesis.
     #[must_use]
     pub const fn confirmed(self, confirmations: u64) -> u64 {
         self.position.saturating_sub(confirmations)
     }
 }
 
+/// How a chain determined its final position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FinalitySource {
+    /// The chain uses the configured confirmation depth.
+    #[default]
+    Depth,
+    /// The node returned no finalized block, so the depth is an estimate.
+    Estimate,
+    /// The node reported a finalized block or slot.
+    Reported,
+}
+
+/// A final position and the evidence for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Finality {
+    /// The block or slot, bounded by the observed tip.
+    pub position: u64,
+    /// How the position was obtained.
+    pub source: FinalitySource,
+}
+
 /// Where a chain's reading starts and an index's gaps close: its own rule,
 /// from its config ([`Chained::line`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
-    /// Ethereum: the block after the confirmed one ([`Tips::confirmed`]).
+    /// The block after the chain's final position.
     Final,
     /// The tip less this many positions: Bitcoin's `max_depth` (`u64::MAX`:
     /// no limit), Solana's `read_depth`.
@@ -253,6 +273,20 @@ impl Line {
     pub const fn at(self, tips: Tips, confirmations: u64) -> u64 {
         match self {
             Self::Final => tips.confirmed(confirmations).saturating_add(1),
+            Self::Depth(depth) => tips.position.saturating_sub(depth),
+        }
+    }
+
+    /// A depth window extends back to the slot after reported finality so a
+    /// wallet can settle its balance and resume without a gap.
+    #[must_use]
+    pub fn at_finality(self, tips: Tips, finality: Finality) -> u64 {
+        let next = finality.position.saturating_add(1);
+        match self {
+            Self::Final => next,
+            Self::Depth(depth) if finality.source == FinalitySource::Reported => {
+                tips.position.saturating_sub(depth).min(next)
+            }
             Self::Depth(depth) => tips.position.saturating_sub(depth),
         }
     }
@@ -295,9 +329,23 @@ pub trait Chained: Networked + Send + Sync {
     /// When the node cannot answer.
     async fn tips(&self) -> Result<Tips>;
 
-    /// Positions a block needs below the tip to count as confirmed (the
-    /// network's config): [`Tips::confirmed`].
+    /// Fallback positions a block needs below the tip to count as confirmed
+    /// (the network's config): [`Tips::confirmed`].
     fn confirmations(&self) -> u64;
+
+    /// The chain's safe final position for this tip. Chains with a protocol
+    /// finality signal use it, while chains without one use confirmations.
+    /// The result is never above `tips`.
+    ///
+    /// # Errors
+    ///
+    /// When the node fails to report protocol finality.
+    async fn finality(&self, tips: Tips) -> Result<Finality> {
+        Ok(Finality {
+            position: tips.confirmed(self.confirmations()),
+            source: FinalitySource::Depth,
+        })
+    }
 
     /// The block at `position`, fully interpreted; `None` where no block was
     /// produced (a skipped Solana slot).
@@ -543,7 +591,7 @@ async fn produced<C: Dated + ?Sized>(chain: &C, start: u64, end: u64) -> Result<
 ///   configured token backfills without disturbing the others.
 /// - Blocks are kept up to the produced tip, not only the confirmed one. A
 ///   confirmed balance is a read over blocks at or below
-///   the confirmed position ([`Tips::confirmed`]); a pending balance reads them all. The store records
+///   the chain's final position; a pending balance reads them all. The store records
 ///   no confirmation itself.
 /// - The store never detects a reorg. The indexer compares the last kept
 ///   block with the chain and calls [`Store::delete`]; the store only refuses

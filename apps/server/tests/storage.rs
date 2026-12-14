@@ -1950,6 +1950,42 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
 }
 
 #[tokio::test]
+async fn a_report_supersedes_a_depth_estimate_and_survives_restart() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+    use base::FinalitySource::{Estimate, Reported};
+
+    let (storage, db, directory) = seeded().await;
+    let network = network();
+    let mut conn = db.conn().await.unwrap();
+    for (source, height, expected) in [(Estimate, 96, 96), (Reported, 90, 90)] {
+        let mut observation = step(100, height);
+        observation.finality_source = source;
+        upsert(&mut conn, &network, &observation).await.unwrap();
+        assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), expected);
+    }
+    drop(conn);
+    drop(storage);
+    drop(db);
+    let path = directory.path().join(super::support::db::FILE);
+    let reopened = Db::open_or_create(&path).await.unwrap();
+    let mut conn = reopened.conn().await.unwrap();
+    for (source, height, reorgs, expected) in [
+        (Estimate, 98, 0, 90),
+        (Reported, 88, 0, 90),
+        (Reported, 93, 0, 93),
+        (Reported, 88, 1, 88),
+        (Estimate, 86, 1, 86),
+        (Reported, 84, 0, 84),
+    ] {
+        let mut observation = step(102, height);
+        observation.finality_source = source;
+        observation.reorgs = reorgs;
+        upsert(&mut conn, &network, &observation).await.unwrap();
+        assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn the_network_index_moves_back_only_on_a_reorg() {
     use diesel::QueryDsl as _;
     use dsql::prelude::RunQueryDsl as _;

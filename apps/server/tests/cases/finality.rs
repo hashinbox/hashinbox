@@ -1,8 +1,7 @@
 //! Nodes disagree on what is finalized (one a block behind its head, the
-//! other six) and the primary changes mid-way: the confirmed position and
-//! the confirmed balance only ever grow. The server's rule: confirmed is
-//! the indexed tip less the network's `confirmations`; a node's
-//! `finalized` only tells pruned receipts from receipts not ready.
+//! other six) and the primary changes mid-way: the final position and
+//! final balance only ever grow. The server uses the node's finalized
+//! position when available and confirmations as fallback.
 
 use std::cell::Cell;
 

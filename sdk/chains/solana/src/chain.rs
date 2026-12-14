@@ -1,5 +1,6 @@
-//! [`Chain`]: Solana blocks as `base` blocks, confirmed `confirmations`
-//! slots below the tip.
+//! [`Chain`]: Solana blocks as `base` blocks, finalized by the node's
+//! finalized commitment. Index steps and sent-payment confirmation read the
+//! confirmed tip and then query the finalized slot.
 
 use base::{
     Addressed as _, Asset, Balances, Block, Blocks, Chained, Confirmed, Confirmer, Dated, Holding,
@@ -14,9 +15,8 @@ use crate::{Address, Client, Tokens};
 pub const READ_DEPTH: u64 = 1_000;
 
 /// One Solana cluster read from its node at confirmed commitment. Position
-/// is the slot (skipped slots hold no block), height the block height; a
-/// block is confirmed once `confirmations` slots below the tip. Legs are of SOL and of the
-/// allowlisted tokens only.
+/// is the slot (skipped slots hold no block), height the block height. Legs
+/// are of SOL and of the allowlisted tokens only.
 pub struct Chain {
     rpc: Client,
     network: Network,
@@ -26,8 +26,8 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// Reads over `rpc`, indexing `tokens`, [`READ_DEPTH`] slots deep, a
-    /// block confirmed `confirmations` slots below the tip.
+    /// Reads over `rpc`, indexing `tokens`, [`READ_DEPTH`] slots deep, with
+    /// the node's finalized commitment for finality.
     #[must_use]
     pub fn new(rpc: Client, tokens: Tokens, confirmations: u64) -> Self {
         let network = rpc.network().into();
@@ -40,8 +40,8 @@ impl Chain {
         }
     }
 
-    /// Reads nothing more than `read_depth` slots below the tip: an index
-    /// further behind settles.
+    /// Reads `read_depth` slots below the tip, extending back to the slot
+    /// after finality when a balance snapshot cannot yet cover that window.
     #[must_use]
     pub const fn with_read_depth(mut self, read_depth: u64) -> Self {
         self.read_depth = read_depth;
@@ -65,6 +65,13 @@ impl Chained for Chain {
         self.confirmations
     }
 
+    async fn finality(&self, tips: Tips) -> error::Result<base::Finality> {
+        Ok(base::Finality {
+            position: self.rpc.finalized().await?.position.min(tips.position),
+            source: base::FinalitySource::Reported,
+        })
+    }
+
     /// `None` for a skipped slot.
     async fn block(&self, position: u64) -> error::Result<Option<Block>> {
         Ok(self.blocks(position, position).await?.first().cloned())
@@ -74,9 +81,7 @@ impl Chained for Chain {
         self.rpc.blocks(start, end, &self.tokens).await
     }
 
-    /// The tip less `read_depth`, not the block after the confirmed one
-    /// (`read_depth` is at least `confirmations`), so confirmed blocks are
-    /// read too. An index behind it settles at the chain's balance.
+    /// The read window, bounded by the first slot after finality.
     fn line(&self) -> Line {
         Line::Depth(self.read_depth)
     }
@@ -126,7 +131,7 @@ impl Confirmer for Chain {
             reason = "wrong_network",
             "not a transaction of this Solana network"
         );
-        let position = self.rpc.tips().await?.confirmed(self.confirmations);
+        let position = self.finality(self.rpc.tips().await?).await?.position;
         if position < at {
             return Ok(None);
         }
