@@ -3,12 +3,12 @@
 //! It knows no model, no schema and no queue; anything may use it.
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
-//! it. There are no migrations: a new file gets the schema once
-//! ([`Db::open_or_create`]).
+//! it. [`Db::open_or_create`] seeds new files and upgrades existing files
+//! in one transaction before lending any connections.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use diesel::{connection::SimpleConnection as _, prelude::*};
+use diesel::{QueryResult, QueryableByName, SqliteConnection, connection::SimpleConnection as _};
 use error::{Context as _, Kind, Wrap as _};
 
 /// How long a statement waits for another connection's lock.
@@ -126,8 +126,8 @@ impl AsRef<dsql::Pool> for Db {
 impl Db {
     /// Opens the SQLite file at `path` (absolute). A new file (absent or
     /// empty) is created first: its folder, then the schema and its starting
-    /// rows ([`Db::migrate`]), logged `app.db.created`. An existing file is
-    /// opened as it is.
+    /// rows ([`Db::migrate`]), logged `app.db.created`. Existing files get
+    /// only the migrations newer than their SQLite user version.
     ///
     /// # Errors
     ///
@@ -146,17 +146,16 @@ impl Db {
                 error::Error::wrap(Kind::Unavailable, error).context("sqlite file is not readable")
             ),
         };
-        if !new {
-            return Self::open(path);
-        }
-        if let Some(folder) = path.parent() {
+        if new && let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
                 .wrap(Kind::Unavailable)
                 .context("sqlite folder was not created")?;
         }
         let db = Self::open(path)?;
-        db.migrate().await?;
-        tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
+        db.migrate(new).await?;
+        if new {
+            tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
+        }
         Ok(db)
     }
 
@@ -176,21 +175,44 @@ impl Db {
         Ok(Self { pool })
     }
 
-    /// Creates the schema (`apps/server/init.sql`) and its starting rows
-    /// (`apps/server/seed.sql`) in one write on this (new) file.
+    /// Install or upgrade the schema. Read the version under the write lock
+    /// so two processes opening the same file cannot run an upgrade twice.
     ///
     /// # Errors
     ///
     /// When the schema or the rows do not apply.
-    async fn migrate(&self) -> error::Result<()> {
-        use dsql::prelude::SimpleAsyncConnection as _;
+    async fn migrate(&self, new: bool) -> error::Result<()> {
+        use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
+
+        #[derive(QueryableByName)]
+        struct Version {
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            user_version: i32,
+        }
+
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            tx.batch_execute(include_str!("../init.sql")).await?;
-            tx.batch_execute(include_str!("../seed.sql")).await
+            let version = diesel::sql_query("PRAGMA user_version")
+                .get_result::<Version>(tx)
+                .await?
+                .user_version;
+            if version == 0 && new {
+                tx.batch_execute(include_str!("../init.sql")).await?;
+                tx.batch_execute(include_str!("../seed.sql")).await?;
+            } else {
+                error::ensure!(
+                    (0..=1).contains(&version),
+                    FailedPrecondition,
+                    "unsupported database version {version}"
+                );
+                if version == 0 {
+                    tx.batch_execute(include_str!("../migrations/001_network_index.sql"))
+                        .await?;
+                }
+            }
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// A pooled connection: `dsql::begin` / `dsql::read` on it.

@@ -4,8 +4,8 @@
 -- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
 -- step (`batch`), which public nodes serve without rate-limiting. Ethereum
 -- and Solana read balances: no `max_depth`; Ethereum's line is the block
--- after its confirmed one (64 confirmations: about two epochs, where
--- `finalized` sits), Solana's its tip less `read_depth` (a setting, default
+-- after its finalized one (64 blocks for the initial wallet window),
+-- Solana's its tip less `read_depth` (a setting, default
 -- 1000; at least `confirmations`). BNB Smart Chain (`bnb`) is Ethereum's
 -- EVM under its own name: 0.45 s blocks, 15 confirmations (fast finality
 -- finalizes within a few blocks), BEP-20 stablecoins at 18 decimals. Tron

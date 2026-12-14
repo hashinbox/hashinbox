@@ -633,7 +633,7 @@ struct Row {
 fn step(tip: u64, confirmed: u64) -> crate::models::NetworkIndex {
     crate::models::NetworkIndex {
         tip,
-        confirmed,
+        confirmed: Some(confirmed),
         ..Default::default()
     }
 }
@@ -1916,7 +1916,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
         for (tip, indexed, now) in [(10, Some(4), 1), (10, None, 2), (12, None, 3)] {
             let step = NetworkIndex {
                 tip,
-                confirmed: tip.saturating_sub(6),
+                confirmed: Some(tip.saturating_sub(6)),
                 indexed,
                 checked_at: Some(now),
                 blocks: 1,
@@ -1931,7 +1931,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
                         network_index::checked_at,
                         network_index::blocks,
                     ))
-                    .first::<(i64, Option<i64>, Option<i64>, i64)>(tx)
+                    .first::<(Option<i64>, Option<i64>, Option<i64>, i64)>(tx)
                     .await?,
             );
         }
@@ -1942,11 +1942,63 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
     assert_eq!(
         rows,
         [
-            (4, Some(4), Some(1), 1),
-            (4, Some(4), Some(1), 2),
-            (6, Some(4), Some(3), 3)
+            (Some(4), Some(4), Some(1), 1),
+            (Some(4), Some(4), Some(1), 2),
+            (Some(6), Some(4), Some(3), 3)
         ]
     );
+}
+
+#[tokio::test]
+async fn upgrading_clears_only_depth_estimates_and_accepts_a_lower_first_report() {
+    use crate::models::{network::db::get, network_index::db::upsert};
+    use dsql::prelude::SimpleAsyncConnection as _;
+
+    let (db, directory) = super::support::db::fresh().await;
+    let path = directory.path().join(super::support::db::FILE);
+    // The unversioned schema used a mandatory depth estimate on every chain.
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute(
+            "PRAGMA user_version = 0;
+             DROP TABLE network_index;
+             CREATE TABLE network_index (
+                 chain TEXT NOT NULL, network TEXT NOT NULL, tip INTEGER NOT NULL,
+                 confirmed INTEGER NOT NULL, indexed INTEGER, checked_at INTEGER,
+                 blocks INTEGER NOT NULL, reorgs INTEGER NOT NULL, failures INTEGER NOT NULL,
+                 PRIMARY KEY (chain, network)
+             );
+             INSERT INTO network_index SELECT chain, network, 100, 98, 96, 42, 7, 2, 1
+             FROM network WHERE network = 'mainnet' AND chain IN ('ethereum', 'bnb', 'tron');",
+        )
+        .await
+        .unwrap();
+    drop(db);
+    let db = Db::open_or_create(&path).await.unwrap();
+    let mut conn = db.conn().await.unwrap();
+    let key = |chain| Network::new(Chain::new(chain), "mainnet");
+    for chain in ["ethereum", "bnb", "tron"] {
+        let network = key(chain);
+        let index = get(&mut conn, &network).await.unwrap().index.unwrap();
+        assert_eq!(index.confirmed, (chain == "tron").then_some(98));
+        assert_eq!((index.tip, index.indexed), (Some(100), Some(96)));
+        assert_eq!((index.checked_at, index.blocks), (Some(42), 7));
+        assert_eq!((index.reorgs, index.failures), (2, 1));
+        if chain != "tron" {
+            upsert(&mut conn, &network, &step(101, 90)).await.unwrap();
+        }
+    }
+    drop(conn);
+    drop(db);
+
+    // A second open must not clear the verified position or re-seed networks.
+    let db = Db::open_or_create(&path).await.unwrap();
+    let mut conn = db.conn().await.unwrap();
+    for chain in ["ethereum", "bnb"] {
+        let index = get(&mut conn, &key(chain)).await.unwrap().index.unwrap();
+        assert_eq!(index.confirmed, Some(90));
+    }
 }
 
 #[tokio::test]
@@ -1965,7 +2017,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
         for (tip, reorgs, now) in [(12, 0, 1), (9, 0, 2), (9, 1, 3)] {
             let step = NetworkIndex {
                 tip,
-                confirmed: tip - 6,
+                confirmed: Some(tip - 6),
                 checked_at: Some(now),
                 reorgs,
                 ..Default::default()
@@ -1978,7 +2030,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
                         network_index::confirmed,
                         network_index::checked_at,
                     ))
-                    .first::<(i64, i64, Option<i64>)>(tx)
+                    .first::<(i64, Option<i64>, Option<i64>)>(tx)
                     .await?,
             );
         }
@@ -1988,7 +2040,11 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
     .unwrap();
     assert_eq!(
         rows,
-        [(12, 6, Some(1)), (12, 6, Some(1)), (9, 3, Some(3))],
+        [
+            (12, Some(6), Some(1)),
+            (12, Some(6), Some(1)),
+            (9, Some(3), Some(3))
+        ],
         "a node behind keeps them, and does not look fresh; a reorg moves them"
     );
 }
@@ -3787,17 +3843,41 @@ async fn a_transaction_index_is_found_or_reverted_by_its_outcome() {
         vec![payment(&network, "t", "dave", 1, None)],
     );
     index(&storage, &chain).await;
+    // Both mined transactions stay pending while the tip is known but
+    // the node has not reported finality, even beyond the depth estimate.
+    let stats = base::Stats {
+        tip: Some(100),
+        ..Default::default()
+    };
+    let pending = crate::models::NetworkIndex::step(&Default::default(), &stats, 1).unwrap();
+    let mut conn = db.conn().await.unwrap();
+    // Simulate a restart with a stored height but no verified checkpoint.
+    crate::models::network_index::db::upsert(&mut conn, &network, &step(99, 98))
+        .await
+        .unwrap();
+    crate::models::network_index::db::upsert(&mut conn, &network, &pending)
+        .await
+        .unwrap();
+    assert!(matches!(
+        crate::models::network_index::db::get_confirmed(&mut conn, &network).await,
+        Err(diesel::result::Error::NotFound)
+    ));
+    let indexes = base::TransactionIndexStore::find_all(&storage, &network)
+        .await
+        .unwrap();
+    assert_eq!(indexes.len(), 2);
+    for index in indexes {
+        assert!(index.found.is_some());
+        assert_eq!(index.confirmed, None);
+        assert_eq!(index.status(), base::TransactionStatus::Unknown);
+    }
+    drop(conn);
     let read = async |confirmed: u64| {
-        let set = format!(
-            "INSERT INTO network_index (chain, network, tip, confirmed) \
-             VALUES ('bitcoin', 'regtest', {confirmed}, {confirmed}) \
-             ON CONFLICT (chain, network) DO UPDATE SET confirmed = excluded.confirmed"
-        );
-        {
-            use dsql::prelude::SimpleAsyncConnection as _;
-            let mut conn = db.conn().await.unwrap();
-            conn.batch_execute(&set).await.unwrap();
-        }
+        let mut conn = db.conn().await.unwrap();
+        crate::models::network_index::db::upsert(&mut conn, &network, &step(100, confirmed))
+            .await
+            .unwrap();
+        drop(conn);
         base::TransactionIndexStore::find_all(&storage, &network)
             .await
             .unwrap()
