@@ -72,6 +72,16 @@ impl Client {
         Ok(Tips { position })
     }
 
+    /// The slot the node reports as finalized.
+    pub async fn finalized(&self) -> error::Result<Tips> {
+        let position: u64 = self
+            .0
+            .node
+            .call("getSlot", json!([{ "commitment": "finalized" }]))
+            .await?;
+        Ok(Tips { position })
+    }
+
     /// Blocks `start..=end`, linked, skipped slots absent, legs of SOL and of
     /// `tokens` only: one `getBlocks` for the produced slots, then `getBlock`
     /// batches of ten.

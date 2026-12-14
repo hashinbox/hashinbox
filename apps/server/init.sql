@@ -382,8 +382,8 @@ LEFT JOIN leg n ON n.id = (
 -- One row per network the server knows: what does not change while it
 -- runs. `chain_id`, the chain's own id of it (Ethereum chain id, Solana
 -- genesis hash; NULL where the name is enough). `block_time_ms`, the chain's
--- block (slot) time. `confirmations`, positions below the tip before a block
--- counts as confirmed. `max_depth`, how many positions below the tip a
+-- block (slot) time. `confirmations`, the fallback positions below the tip
+-- before a block counts as confirmed. `max_depth`, how many positions below a
 -- wallet's start may be (NULL: no limit); at least `confirmations`; NULL on
 -- a chain that reads balances (its line is its final block).
 -- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
@@ -457,7 +457,7 @@ CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
 
 -- What each network's indexer last wrote, written the first time its tip is
 -- known (no row: no tip yet; the server indexes every `enabled` network):
--- `tip`, the node's newest block; `confirmed`, `tip - confirmations`
+-- `tip`, the node's newest block; `confirmed`, its final position
 -- (saturating), written with it; `indexed`, the last kept block (NULL: none
 -- yet); `checked_at`, Unix ms of the last step whose tip moved. `blocks`
 -- (kept), `reorgs` and `failures` count since the row was made. Why a step

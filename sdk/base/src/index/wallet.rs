@@ -132,6 +132,7 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
             self.asset
         );
         let tips = self.chain.tips().await?;
+        let line = self.chain.line();
         let requested_from = match self.start {
             Birthday::Fresh => tips.position,
             Birthday::At(position) => position,
@@ -143,8 +144,12 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
             "start {requested_from} is above the tip {}: start at it or below",
             tips.position
         );
+        let confirmed = match line {
+            Line::Final => Some(self.chain.finality(tips).await?),
+            Line::Depth(_) => None,
+        };
         let confirmations = self.chain.confirmations();
-        let birthday = match self.chain.line() {
+        let birthday = match line {
             line @ Line::Depth(depth) if !self.settles => {
                 let earliest = line.at(tips, confirmations);
                 ensure!(
@@ -156,7 +161,9 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
                 );
                 requested_from
             }
-            line => line.at(tips, confirmations).saturating_sub(1),
+            line => line
+                .at_confirmed(tips, confirmed.unwrap_or_default())
+                .saturating_sub(1),
         };
         Ok(WalletIndex {
             address: self.address.clone(),

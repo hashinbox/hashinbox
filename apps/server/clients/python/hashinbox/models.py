@@ -1595,8 +1595,7 @@ class NetworkIndexing:
     blocks: int
     # Unix ms of the indexer's last read whose tip moved; always present.
     checked_at: int | None
-    # `tip - confirmations` (saturating), written with it; always present,
-    # null with it.
+    # The chain's final position, written with it; always present, null with it.
     confirmed: int | None
     # Failed steps.
     failures: int

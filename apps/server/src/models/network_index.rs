@@ -10,7 +10,7 @@ use serde::Serialize;
 pub(crate) struct NetworkIndex {
     /// The node's newest block at the indexer's last read.
     pub(crate) tip: u64,
-    /// `tip - confirmations` (saturating), written with it.
+    /// The chain's final position, written with `tip`.
     pub(crate) confirmed: u64,
     /// The last kept block; always present, null: none yet.
     #[schema(required)]
@@ -24,29 +24,34 @@ pub(crate) struct NetworkIndex {
     pub(crate) reorgs: u64,
     /// Failed steps; why the last failed is the index job's `reason`.
     pub(crate) failures: u64,
+    /// Fallback confirmations to recognize a legacy value on the first
+    /// snapshot; `None` after the process has already saved one.
+    #[serde(skip)]
+    pub(crate) legacy_confirmations: Option<u64>,
 }
 
 impl NetworkIndex {
     /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
-    /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
+    /// it, `confirmed` as the chain's final position,
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
-    /// write.
+    /// write, or while finality is unknown.
     pub(crate) fn step(
         before: &base::Stats,
         after: &base::Stats,
         confirmations: u64,
         now: u64,
     ) -> Option<Self> {
-        let tip = after.tip?;
+        let (tip, confirmed) = (after.tip?, after.confirmed?);
         Some(Self {
             tip,
-            confirmed: base::Tips { position: tip }.confirmed(confirmations),
+            confirmed,
             indexed: after.last.as_ref().map(|last| last.position),
             checked_at: Some(now),
             blocks: after.blocks.saturating_sub(before.blocks),
             reorgs: after.reorgs.saturating_sub(before.reorgs),
             failures: after.failures.saturating_sub(before.failures),
+            legacy_confirmations: before.tip.is_none().then_some(confirmations),
         })
     }
 }
@@ -65,10 +70,12 @@ pub(crate) mod db {
 
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
     /// made by the first. `tip` and `confirmed` only move forward, unless the
-    /// step reorged blocks (a reorg, which may shorten the chain): a step read
-    /// from a node behind the last one (a failover) keeps them. `indexed` takes
-    /// a known position. `checked_at` moves only when the tip does (a node
-    /// that stopped producing does not look fresh), and the counters add up.
+    /// step reorged blocks (a reorg, which may shorten the chain), or the first
+    /// snapshot replaces a value written with the old confirmations rule: a
+    /// step read from a node behind the last one (a failover) keeps them.
+    /// `indexed` takes a known position. `checked_at` moves only when the tip
+    /// does (a node that stopped producing does not look fresh), and the
+    /// counters add up.
     ///
     /// # Errors
     ///
@@ -88,42 +95,69 @@ pub(crate) mod db {
             (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
         let reorged = || (new_reorgs > 0).into_sql::<Bool>();
         let known = new_indexed.into_sql::<Nullable<BigInt>>();
-        diesel::insert_into(network_index::table)
-            .values((
-                network_index::chain.eq(network.chain.as_str()),
-                network_index::network.eq(&network.name),
-                tip.eq(new_tip),
-                confirmed.eq(new_confirmed),
-                indexed.eq(new_indexed),
-                checked_at.eq(new_checked_at),
-                blocks.eq(new_blocks),
-                reorgs.eq(new_reorgs),
-                failures.eq(new_failures),
-            ))
-            .on_conflict((network_index::chain, network_index::network))
-            .do_update()
-            .set((
-                checked_at.eq(case_when(
-                    tip.lt(new_tip).or(reorged().and(tip.ne(new_tip))),
-                    new_checked_at.into_sql::<Nullable<BigInt>>(),
-                )
-                .otherwise(checked_at)),
-                tip.eq(
-                    case_when(tip.lt(new_tip).or(reorged()), new_tip.into_sql::<BigInt>())
-                        .otherwise(tip),
-                ),
-                confirmed.eq(case_when(
+        let reset_confirmed = if let Some(confirmations) = step.legacy_confirmations {
+            let confirmations = int(confirmations)?;
+            network_index::table
+                .filter(network_index::chain.eq(network.chain.as_str()))
+                .filter(network_index::network.eq(&network.name))
+                .select((tip, confirmed))
+                .first::<(i64, i64)>(conn)
+                .await
+                .optional()?
+                .is_some_and(|(old_tip, old_confirmed)| {
+                    old_confirmed == old_tip.saturating_sub(confirmations).max(0)
+                })
+        } else {
+            false
+        };
+        macro_rules! save {
+            ($confirmed_value:expr) => {
+                diesel::insert_into(network_index::table)
+                    .values((
+                        network_index::chain.eq(network.chain.as_str()),
+                        network_index::network.eq(&network.name),
+                        tip.eq(new_tip),
+                        confirmed.eq(new_confirmed),
+                        indexed.eq(new_indexed),
+                        checked_at.eq(new_checked_at),
+                        blocks.eq(new_blocks),
+                        reorgs.eq(new_reorgs),
+                        failures.eq(new_failures),
+                    ))
+                    .on_conflict((network_index::chain, network_index::network))
+                    .do_update()
+                    .set((
+                        checked_at.eq(case_when(
+                            tip.lt(new_tip).or(reorged().and(tip.ne(new_tip))),
+                            new_checked_at.into_sql::<Nullable<BigInt>>(),
+                        )
+                        .otherwise(checked_at)),
+                        tip.eq(case_when(
+                            tip.lt(new_tip).or(reorged()),
+                            new_tip.into_sql::<BigInt>(),
+                        )
+                        .otherwise(tip)),
+                        confirmed.eq($confirmed_value),
+                        indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
+                        blocks.eq(blocks + new_blocks),
+                        reorgs.eq(reorgs + new_reorgs),
+                        failures.eq(failures + new_failures),
+                    ))
+                    .execute(conn)
+                    .await?;
+            };
+        }
+        if reset_confirmed {
+            save!(new_confirmed.into_sql::<BigInt>());
+        } else {
+            save!(
+                case_when(
                     confirmed.lt(new_confirmed).or(reorged()),
                     new_confirmed.into_sql::<BigInt>(),
                 )
-                .otherwise(confirmed)),
-                indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
-                blocks.eq(blocks + new_blocks),
-                reorgs.eq(reorgs + new_reorgs),
-                failures.eq(failures + new_failures),
-            ))
-            .execute(conn)
-            .await?;
+                .otherwise(confirmed)
+            );
+        }
         Ok(())
     }
 

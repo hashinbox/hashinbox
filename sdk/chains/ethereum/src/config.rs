@@ -39,9 +39,8 @@ pub struct Config {
     /// Blocks the indexer fetches per step; default 100
     /// ([`base::DEFAULT_BATCH`]). Lower it for a node that limits requests.
     pub batch: u64,
-    /// Blocks a block needs below the tip to count as confirmed: the
-    /// confirmed position is `tip - confirmations`; default 64 (about two
-    /// epochs, where `finalized` sits).
+    /// Fallback blocks a block needs below the tip to count as confirmed;
+    /// default 64 (about two epochs, where `finalized` sits).
     pub confirmations: u64,
     /// How sent payments are checked and bumped; default every 30 s, after
     /// 50 blocks, at most 5 times.

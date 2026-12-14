@@ -1,5 +1,5 @@
-//! [`Chain`]: Solana blocks as `base` blocks, confirmed `confirmations`
-//! slots below the tip.
+//! [`Chain`]: Solana blocks as `base` blocks, finalized by the node when
+//! available, with confirmations as fallback.
 
 use base::{
     Addressed as _, Asset, Balances, Block, Blocks, Chained, Confirmed, Confirmer, Dated, Holding,
@@ -14,8 +14,7 @@ use crate::{Address, Client, Tokens};
 pub const READ_DEPTH: u64 = 1_000;
 
 /// One Solana cluster read from its node at confirmed commitment. Position
-/// is the slot (skipped slots hold no block), height the block height; a
-/// block is confirmed once `confirmations` slots below the tip. Legs are of SOL and of the
+/// is the slot (skipped slots hold no block), height the block height. Legs are of SOL and of the
 /// allowlisted tokens only.
 pub struct Chain {
     rpc: Client,
@@ -26,8 +25,8 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// Reads over `rpc`, indexing `tokens`, [`READ_DEPTH`] slots deep, a
-    /// block confirmed `confirmations` slots below the tip.
+    /// Reads over `rpc`, indexing `tokens`, [`READ_DEPTH`] slots deep, with
+    /// `confirmations` as the fallback finality depth.
     #[must_use]
     pub fn new(rpc: Client, tokens: Tokens, confirmations: u64) -> Self {
         let network = rpc.network().into();
@@ -63,6 +62,15 @@ impl Chained for Chain {
 
     fn confirmations(&self) -> u64 {
         self.confirmations
+    }
+
+    async fn finality(&self, tips: Tips) -> error::Result<u64> {
+        let fallback = tips.confirmed(self.confirmations);
+        Ok(self
+            .rpc
+            .finalized()
+            .await
+            .map_or(fallback, |finalized| finalized.position.min(tips.position)))
     }
 
     /// `None` for a skipped slot.
@@ -126,7 +134,7 @@ impl Confirmer for Chain {
             reason = "wrong_network",
             "not a transaction of this Solana network"
         );
-        let position = self.rpc.tips().await?.confirmed(self.confirmations);
+        let position = self.finality(self.rpc.tips().await?).await?;
         if position < at {
             return Ok(None);
         }

@@ -38,8 +38,8 @@ pub(crate) struct Index {
     /// null: no tip known yet (the job failed before its first).
     #[schema(required)]
     pub(crate) tip: Option<u64>,
-    /// `tip - confirmations` (saturating), written with it; always present,
-    /// null with it.
+    /// The chain's final position, written with it; always present, null with
+    /// it.
     #[schema(required)]
     pub(crate) confirmed: Option<u64>,
     /// The last kept block; always present, null: none yet.

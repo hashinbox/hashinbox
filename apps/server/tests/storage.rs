@@ -1950,6 +1950,80 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
 }
 
 #[tokio::test]
+async fn the_first_finality_snapshot_replaces_a_legacy_confirmed_position() {
+    use crate::models::{NetworkIndex, network_index::db::upsert, schema::network_index};
+    use diesel::QueryDsl as _;
+    use dsql::prelude::RunQueryDsl as _;
+
+    let (_storage, db, _directory) = seeded().await;
+    let mut conn = db.conn().await.unwrap();
+    let values = dsql::begin(&mut conn, async |tx| {
+        let network = network();
+        for step in [
+            NetworkIndex {
+                tip: 10,
+                confirmed: 8,
+                ..Default::default()
+            },
+            NetworkIndex {
+                tip: 10,
+                confirmed: 3,
+                legacy_confirmations: Some(2),
+                ..Default::default()
+            },
+        ] {
+            upsert(tx, &network, &step).await?;
+        }
+        Ok::<_, error::Error>(
+            network_index::table
+                .select(network_index::confirmed)
+                .first::<i64>(tx)
+                .await?,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(values, 3);
+}
+
+#[tokio::test]
+async fn the_first_finality_snapshot_keeps_an_already_migrated_position() {
+    use crate::models::{NetworkIndex, network_index::db::upsert, schema::network_index};
+    use diesel::QueryDsl as _;
+    use dsql::prelude::RunQueryDsl as _;
+
+    let (_storage, db, _directory) = seeded().await;
+    let mut conn = db.conn().await.unwrap();
+    let value = dsql::begin(&mut conn, async |tx| {
+        let network = network();
+        for step in [
+            NetworkIndex {
+                tip: 10,
+                confirmed: 3,
+                ..Default::default()
+            },
+            NetworkIndex {
+                tip: 10,
+                confirmed: 2,
+                legacy_confirmations: Some(2),
+                ..Default::default()
+            },
+        ] {
+            upsert(tx, &network, &step).await?;
+        }
+        Ok::<_, error::Error>(
+            network_index::table
+                .select(network_index::confirmed)
+                .first::<i64>(tx)
+                .await?,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 3);
+}
+
+#[tokio::test]
 async fn the_network_index_moves_back_only_on_a_reorg() {
     use diesel::QueryDsl as _;
     use dsql::prelude::RunQueryDsl as _;

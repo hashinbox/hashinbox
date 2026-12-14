@@ -45,8 +45,8 @@ pub struct Config {
     /// Slots below the tip the indexer reads; an index further behind
     /// settles by a balance read. Default 1,000 ([`crate::READ_DEPTH`]).
     pub read_depth: u64,
-    /// Slots a block needs below the tip to count as confirmed: the
-    /// confirmed position is `tip - confirmations`; default 32.
+    /// Fallback slots a block needs below the tip to count as confirmed;
+    /// default 32.
     pub confirmations: u64,
     /// How sent payments are checked and bumped; default every 10 s, at most
     /// 5 bumps, each once the payment expired unseen (`bump_after` unused).
