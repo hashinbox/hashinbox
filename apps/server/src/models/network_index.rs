@@ -10,8 +10,9 @@ use serde::Serialize;
 pub(crate) struct NetworkIndex {
     /// The node's newest block at the indexer's last read.
     pub(crate) tip: u64,
-    /// `tip - confirmations` (saturating), written with it.
-    pub(crate) confirmed: u64,
+    /// The chain's final position, absent before the first report.
+    #[schema(required)]
+    pub(crate) confirmed: Option<u64>,
     /// The last kept block; always present, null: none yet.
     #[schema(required)]
     pub(crate) indexed: Option<u64>,
@@ -28,20 +29,15 @@ pub(crate) struct NetworkIndex {
 
 impl NetworkIndex {
     /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
-    /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
+    /// it, the final position the chain supplied at that tip,
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
     /// write.
-    pub(crate) fn step(
-        before: &base::Stats,
-        after: &base::Stats,
-        confirmations: u64,
-        now: u64,
-    ) -> Option<Self> {
+    pub(crate) fn step(before: &base::Stats, after: &base::Stats, now: u64) -> Option<Self> {
         let tip = after.tip?;
         Some(Self {
             tip,
-            confirmed: base::Tips { position: tip }.confirmed(confirmations),
+            confirmed: after.confirmed,
             indexed: after.last.as_ref().map(|last| last.position),
             checked_at: Some(now),
             blocks: after.blocks.saturating_sub(before.blocks),
@@ -64,9 +60,9 @@ pub(crate) mod db {
     use crate::models::{int, schema::network_index};
 
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
-    /// made by the first. `tip` and `confirmed` only move forward, unless the
-    /// step reorged blocks (a reorg, which may shorten the chain): a step read
-    /// from a node behind the last one (a failover) keeps them. `indexed` takes
+    /// made by the first. Known positions only move forward unless the step
+    /// reorged blocks. An unknown final position clears the previous one:
+    /// a height alone cannot establish finality after a restart. `indexed` takes
     /// a known position. `checked_at` moves only when the tip does (a node
     /// that stopped producing does not look fresh), and the counters add up.
     ///
@@ -82,11 +78,18 @@ pub(crate) mod db {
         use network_index::{blocks, checked_at, confirmed, failures, indexed, reorgs, tip};
 
         let position = |value: Option<u64>| value.map(int).transpose();
-        let (new_tip, new_confirmed) = (int(step.tip)?, int(step.confirmed)?);
+        let (new_tip, new_confirmed) = (int(step.tip)?, position(step.confirmed)?);
         let (new_indexed, new_checked_at) = (position(step.indexed)?, position(step.checked_at)?);
         let (new_blocks, new_reorgs, new_failures) =
             (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
         let reorged = || (new_reorgs > 0).into_sql::<Bool>();
+        let reset = new_reorgs > 0 || new_confirmed.is_none();
+        let advance = confirmed
+            .is_null()
+            .or(confirmed
+                .assume_not_null()
+                .lt(new_confirmed.unwrap_or_default()))
+            .or(reset.into_sql::<Bool>());
         let known = new_indexed.into_sql::<Nullable<BigInt>>();
         diesel::insert_into(network_index::table)
             .values((
@@ -112,11 +115,10 @@ pub(crate) mod db {
                     case_when(tip.lt(new_tip).or(reorged()), new_tip.into_sql::<BigInt>())
                         .otherwise(tip),
                 ),
-                confirmed.eq(case_when(
-                    confirmed.lt(new_confirmed).or(reorged()),
-                    new_confirmed.into_sql::<BigInt>(),
-                )
-                .otherwise(confirmed)),
+                confirmed.eq(
+                    case_when(advance, new_confirmed.into_sql::<Nullable<BigInt>>())
+                        .otherwise(confirmed),
+                ),
                 indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
                 blocks.eq(blocks + new_blocks),
                 reorgs.eq(reorgs + new_reorgs),
@@ -127,8 +129,7 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// `network`'s confirmed position; not found while unknown (no row: no
-    /// tip yet).
+    /// Not found before the first tip or while finality is unknown.
     pub(crate) async fn get_confirmed(
         conn: &mut Conn,
         network: &base::Network,
@@ -136,7 +137,8 @@ pub(crate) mod db {
         network_index::table
             .filter(network_index::chain.eq(network.chain.as_str()))
             .filter(network_index::network.eq(&network.name))
-            .select(network_index::confirmed)
+            .filter(network_index::confirmed.is_not_null())
+            .select(network_index::confirmed.assume_not_null())
             .first::<i64>(conn)
             .await
     }
