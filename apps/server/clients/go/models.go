@@ -756,8 +756,7 @@ type NetworkIndexing struct {
 	Blocks int64 `json:"blocks"`
 	// Unix ms of the indexer's last read whose tip moved; always present.
 	CheckedAt *int64 `json:"checked_at"`
-	// `tip - confirmations` (saturating), written with it; always present,
-	// null with it.
+	// The chain's final position, written with it; always present, null with it.
 	Confirmed *int64 `json:"confirmed"`
 	// Failed steps.
 	Failures int64 `json:"failures"`

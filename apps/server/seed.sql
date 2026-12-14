@@ -4,14 +4,14 @@
 -- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
 -- step (`batch`), which public nodes serve without rate-limiting. Ethereum
 -- and Solana read balances: no `max_depth`; Ethereum's line is the block
--- after its confirmed one (64 confirmations: about two epochs, where
--- `finalized` sits), Solana's its tip less `read_depth` (a setting, default
--- 1000; at least `confirmations`). BNB Smart Chain (`bnb`) is Ethereum's
+-- after its final one (Ethereum's `finalized` when available), Solana's its
+-- tip less `read_depth` (a setting, default 1000; at least `confirmations`).
+-- BNB Smart Chain (`bnb`) is Ethereum's
 -- EVM under its own name: 0.45 s blocks, 15 confirmations (fast finality
 -- finalizes within a few blocks), BEP-20 stablecoins at 18 decimals. Tron
 -- reads no balance: it reads every block from a watch's start (no
--- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
--- block), 10 blocks a step (two requests each).
+-- `max_depth`: no limit), confirmed by the fallback 19 below the tip (about
+-- its solidified block), 10 blocks a step (two requests each).
 
 INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
     confirmations, max_depth, explorer_address, explorer_transaction, settings)

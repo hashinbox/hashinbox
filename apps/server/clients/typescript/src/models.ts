@@ -825,10 +825,7 @@ export interface NetworkIndexing {
   blocks: number;
   /** Unix ms of the indexer's last read whose tip moved; always present. */
   checked_at: number | null;
-  /**
-   * `tip - confirmations` (saturating), written with it; always present,
-   * null with it.
-   */
+  /** The chain's final position, written with it; always present, null with it. */
   confirmed: number | null;
   /** Failed steps. */
   failures: number;

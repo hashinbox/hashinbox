@@ -2217,8 +2217,7 @@ final readonly class NetworkIndexing
     /**
      * @param int $blocks Blocks kept.
      * @param ?int $checkedAt Unix ms of the indexer's last read whose tip moved; always present.
-     * @param ?int $confirmed `tip - confirmations` (saturating), written with it; always present,
-     *     null with it.
+     * @param ?int $confirmed The chain's final position, written with it; always present, null with it.
      * @param int $failures Failed steps.
      * @param ?int $indexed The last kept block; always present, null: none yet.
      * @param ?string $jobReason Why its index job's last run failed or idles (the job's `reason`),

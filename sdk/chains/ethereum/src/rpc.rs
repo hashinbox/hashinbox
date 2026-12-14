@@ -80,6 +80,23 @@ impl Client {
         })
     }
 
+    /// The block the node reports as finalized. `None` means the node has no
+    /// finalized block yet.
+    pub async fn finalized(&self) -> error::Result<Option<Tips>> {
+        let reply = self
+            .0
+            .node
+            .request(Request::new(
+                "eth_getBlockByNumber",
+                json!(["finalized", false]),
+            ))
+            .await;
+        let block: Option<WireBlock> = decode("eth_getBlockByNumber", reply)?;
+        Ok(block.map(|block| Tips {
+            position: block.number(),
+        }))
+    }
+
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
     /// batches, the blocks then their receipts (still needed for every
     /// transaction's status and fee), and one `eth_getLogs` of the `tokens`'
@@ -89,8 +106,8 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
+    /// receipts of a block at or below the fallback confirmation boundary
+    /// count as pruned), or a run that does
     /// not link (the chain moved mid-fetch; retry).
     pub async fn blocks(
         &self,

@@ -1014,8 +1014,7 @@ pub struct NetworkIndexing {
     pub blocks: i64,
     /// Unix ms of the indexer's last read whose tip moved; always present.
     pub checked_at: Option<i64>,
-    /// `tip - confirmations` (saturating), written with it; always present,
-    /// null with it.
+    /// The chain's final position, written with it; always present, null with it.
     pub confirmed: Option<i64>,
     /// Failed steps.
     pub failures: i64,

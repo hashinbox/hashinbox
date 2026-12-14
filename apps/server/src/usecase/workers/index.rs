@@ -1,7 +1,7 @@
 //! The index job: one per `enabled` network, never finished. Each run
 //! steps the network's indexer (`base::Indexer::next`), writes each step to
 //! its `network_index` row, made by the first step that knows the tip (tip,
-//! confirmed position `tip - confirmations`, last kept block, and what the
+//! chain final position, last kept block, and what the
 //! counters grew by since the last write), and asks to run
 //! again: at once while behind, one interval later once at the tip. A
 //! network whose every node is disabled stops (`Ack::Idle`), asking

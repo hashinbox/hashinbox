@@ -7308,7 +7308,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "`tip - confirmations` (saturating), written with it; always present,\nnull with it.",
+            "description": "The chain's final position, written with it; always present, null with it.",
             "minimum": 0
           },
           "failures": {

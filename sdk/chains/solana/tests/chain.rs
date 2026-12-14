@@ -54,6 +54,49 @@ fn the_tip_is_the_confirmed_slot_and_confirmed_is_confirmations_below() {
     script.exhausted();
 }
 
+#[test]
+fn finality_uses_the_node_finalized_slot() {
+    let script = Script::new([
+        Reply::ok("getSlot", json!(90)).expecting(json!([{ "commitment": "finalized" }]))
+    ]);
+    let chain = chain(&script);
+
+    assert_eq!(
+        block_on(chain.finality(base::Tips { position: 100 })).unwrap(),
+        90
+    );
+    script.exhausted();
+}
+
+#[test]
+fn finality_falls_back_to_confirmations_when_finalized_is_unavailable() {
+    let script = Script::new([
+        Reply::failure("getSlot", -32_601, "the method does not exist")
+            .expecting(json!([{ "commitment": "finalized" }])),
+    ]);
+    let chain = chain(&script);
+
+    assert_eq!(
+        block_on(chain.finality(base::Tips { position: 100 })).unwrap(),
+        68
+    );
+    script.exhausted();
+}
+
+#[test]
+fn finality_does_not_pass_the_tip() {
+    let script = Script::new([
+        Reply::ok("getSlot", json!(110)).expecting(json!([{ "commitment": "finalized" }]))
+    ]);
+    let chain = chain(&script);
+
+    assert_eq!(
+        block_on(chain.finality(base::Tips { position: 100 })).unwrap(),
+        100
+    );
+    script.exhausted();
+}
+
 /// The line is the tip less `read_depth` (default 1,000; `settings` may set
 /// it), not the block after the confirmed one, so confirmed blocks are read
 /// and only an index further behind settles.
@@ -474,7 +517,12 @@ fn a_transaction_is_confirmed_by_its_finalized_status_at_the_finalized_slot() {
     let signature = base58(7, 64);
     let id = TransactionId::new(network(), signature.clone());
     // The tip 122: confirmed through 90 (32 confirmations).
-    let tips = || [Reply::ok("getSlot", json!(122))];
+    let tips = || {
+        [
+            Reply::ok("getSlot", json!(122)),
+            Reply::ok("getSlot", json!(90)).expecting(json!([{ "commitment": "finalized" }])),
+        ]
+    };
     let status = |status: Value| {
         Reply::ok(
             "getSignatureStatuses",

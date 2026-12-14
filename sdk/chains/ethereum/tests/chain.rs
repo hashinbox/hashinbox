@@ -141,6 +141,45 @@ fn the_tip_is_the_newest_block_and_confirmed_is_confirmations_below() {
 }
 
 #[test]
+fn finality_uses_the_node_finalized_block() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(12, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 12);
+    script.exhausted();
+}
+
+#[test]
+fn finality_falls_back_to_confirmations_when_finalized_is_unavailable() {
+    let script =
+        Script::new([
+            Reply::failure("eth_getBlockByNumber", -32_601, "the method does not exist")
+                .expecting(json!(["finalized", false])),
+        ]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 12);
+    script.exhausted();
+}
+
+#[test]
+fn finality_does_not_pass_the_tip() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(20, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert_eq!(block_on(chain.finality(Tips { position: 16 })).unwrap(), 16);
+    script.exhausted();
+}
+
+#[test]
 fn a_block_becomes_double_entry_legs() {
     let script = Script::new([]);
     let chain = connect(&script, &config());
@@ -560,6 +599,11 @@ fn the_settings_batch_is_the_indexers_step() {
         Reply::ok("eth_blockNumber", json!("0x10")),
         Reply::ok(
             "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+        Reply::ok(
+            "eth_getBlockByNumber",
             block(13, 0xdd, 0xcc, vec![], json!([])),
         )
         .expecting(json!(["0xd", true])),
@@ -593,9 +637,16 @@ fn a_network_builds_with_its_node_down_and_asks_it_nothing() {
     script.exhausted();
 }
 
-/// The tip at 16: confirmed through 12 ([`config`]).
-fn confirmed_at_12() -> [Reply; 1] {
-    [Reply::ok("eth_blockNumber", json!("0x10"))]
+/// The tip at 16 and the node's finalized block at 12 ([`config`]).
+fn confirmed_at_12() -> [Reply; 2] {
+    [
+        Reply::ok("eth_blockNumber", json!("0x10")),
+        Reply::ok(
+            "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+    ]
 }
 
 #[test]
