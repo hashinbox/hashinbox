@@ -80,6 +80,57 @@ impl Client {
         })
     }
 
+    /// The transport may rotate nodes between requests. A batch is dispatched
+    /// to one endpoint, including retries, so check the anchor alongside the read.
+    async fn checked<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        anchor: Option<&base::FinalizedBlock>,
+    ) -> error::Result<T> {
+        let Some(anchor) = anchor else {
+            return self.0.node.call(method, params).await;
+        };
+        let height = anchor.position;
+        let [reply, proof] = self
+            .batch(vec![
+                Call::new(method, params),
+                Call::new(
+                    "eth_getBlockByNumber",
+                    json!([format!("{height:#x}"), false]),
+                ),
+            ])
+            .await?
+            .try_into()
+            .map_err(|_| error::Error::unavailable("missing Ethereum block proof"))?;
+        let block: Option<Identity> = decode("eth_getBlockByNumber", proof)?;
+        ensure!(
+            block.is_some_and(
+                |b| b.number == U64::from(height) && b.hash.as_slice() == anchor.hash.0
+            ),
+            Unavailable,
+            "Ethereum node cannot verify finalized block {height}"
+        );
+        decode(method, reply)
+    }
+
+    pub(crate) async fn finalized(
+        &self,
+        previous: Option<&base::FinalizedBlock>,
+    ) -> error::Result<Option<base::FinalizedBlock>> {
+        let block: Option<Identity> = self
+            .checked(
+                "eth_getBlockByNumber",
+                json!(["finalized", false]),
+                previous,
+            )
+            .await?;
+        Ok(block.map(|b| base::FinalizedBlock {
+            position: b.number.to(),
+            hash: BlockHash(b.hash.to_vec()),
+        }))
+    }
+
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
     /// batches, the blocks then their receipts (still needed for every
     /// transaction's status and fee), and one `eth_getLogs` of the `tokens`'
@@ -89,9 +140,8 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
-    /// not link (the chain moved mid-fetch; retry).
+    /// receipts at or below the final block count as pruned), or a run
+    /// that does not link (the chain moved mid-fetch; retry).
     pub async fn blocks(
         &self,
         start: u64,
@@ -99,10 +149,24 @@ impl Client {
         tokens: &Tokens,
         confirmations: u64,
     ) -> error::Result<Blocks> {
+        use base::Chained as _;
+        crate::Chain::new(self.clone(), tokens.clone(), confirmations)
+            .blocks(start, end)
+            .await
+    }
+
+    /// A missing receipt needs the chain's finality policy to distinguish
+    /// pruned history from a node still catching up.
+    pub(crate) async fn read_blocks(
+        &self,
+        start: u64,
+        end: u64,
+        tokens: &Tokens,
+    ) -> error::Result<(Blocks, Option<u64>)> {
         let network = self.network();
         let mut run = Blocks::new(network.into());
         if start > end {
-            return Ok(run);
+            return Ok((run, None));
         }
         let calls = (start..=end)
             .map(|height| {
@@ -138,11 +202,7 @@ impl Client {
             // No receipts for a block the node has: not ready yet near the
             // tip (the run ends before it), pruned at or below confirmed.
             let Some(receipts) = receipts else {
-                ensure!(
-                    height > self.tips().await?.confirmed(confirmations),
-                    NotServed { position: height }
-                );
-                break;
+                return Ok((run, Some(height)));
             };
             let block = block(wire, &receipts, &logs, network, tokens)
                 .with_context(|| format!("Ethereum block {height}"))?;
@@ -153,7 +213,7 @@ impl Client {
                 "Ethereum block {height} does not link; retry"
             );
         }
-        Ok(run)
+        Ok((run, None))
     }
 
     /// The time of block `height`: `eth_getBlockByNumber(n, false)`, no
@@ -319,12 +379,24 @@ impl Client {
         token: Option<&alloy_primitives::Address>,
         height: u64,
     ) -> error::Result<Decimal> {
-        let at = format!("{height:#x}");
+        self.balance_at(owner, token, &base::Finality::Depth(height))
+            .await
+    }
+
+    pub(crate) async fn balance_at(
+        &self,
+        owner: &alloy_primitives::Address,
+        token: Option<&alloy_primitives::Address>,
+        finality: &base::Finality,
+    ) -> error::Result<Decimal> {
+        let at = format!("{:#x}", finality.position());
         let Some(token) = token else {
             let wei: U256 = self
-                .0
-                .node
-                .call("eth_getBalance", json!([hex::encode_prefixed(owner), at]))
+                .checked(
+                    "eth_getBalance",
+                    json!([hex::encode_prefixed(owner), at]),
+                    finality.block(),
+                )
                 .await?;
             return Ok(decimal(wei));
         };
@@ -332,7 +404,9 @@ impl Client {
             "to": hex::encode_prefixed(token),
             "data": hex::encode_prefixed(erc20::balance_of(*owner)),
         });
-        let word: Bytes = self.0.node.call("eth_call", json!([call, at])).await?;
+        let word: Bytes = self
+            .checked("eth_call", json!([call, at]), finality.block())
+            .await?;
         let amount = erc20::decode_balance(&word).with_context(|| format!("ERC-20 {token}"))?;
         Ok(decimal(amount))
     }
@@ -391,12 +465,19 @@ impl Client {
     ///
     /// A node failure.
     pub async fn mined_in(&self, id: B256) -> error::Result<Option<(u64, bool)>> {
+        self.mined_at(id, None).await
+    }
+
+    pub(crate) async fn mined_at(
+        &self,
+        id: B256,
+        anchor: Option<&base::FinalizedBlock>,
+    ) -> error::Result<Option<(u64, bool)>> {
         let receipt: Option<Receipt> = self
-            .0
-            .node
-            .call(
+            .checked(
                 "eth_getTransactionReceipt",
                 json!([hex::encode_prefixed(id)]),
+                anchor,
             )
             .await?;
         Ok(receipt.map(|receipt| {
@@ -722,6 +803,13 @@ struct Receipt {
     block_number: U64,
     /// 1 succeeded, 0 reverted; absent before Byzantium.
     status: Option<U64>,
+}
+
+/// Both fields are mandatory: never trust a height without its hash.
+#[derive(Deserialize)]
+struct Identity {
+    number: U64,
+    hash: B256,
 }
 
 /// `eth_getBlockByNumber(n, false)`, for its time.

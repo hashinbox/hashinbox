@@ -1,10 +1,9 @@
 -- The hashinbox server's one SQLite file, created by `hashinbox serve`
--- on a new file (`Db::open_or_create`, embedded from here). No migrations: a schema
--- change means a fresh file.
+-- on a new file (`Db::open_or_create`, embedded from here).
 
 -- The SDK schema: what `base`'s stores keep (BlockStore, TransactionStore,
 -- InputStore, WalletStore, WalletIndexStore), in the one SQLite file. Applied
--- once to a new file by the caller (`hashinbox serve`); no migrations.
+-- once to a new file by the caller (`hashinbox serve`).
 -- Enable foreign_keys on every connection.
 --
 -- A network is (chain, network). Positions and heights are SQLite integers;
@@ -382,10 +381,10 @@ LEFT JOIN leg n ON n.id = (
 -- One row per network the server knows: what does not change while it
 -- runs. `chain_id`, the chain's own id of it (Ethereum chain id, Solana
 -- genesis hash; NULL where the name is enough). `block_time_ms`, the chain's
--- block (slot) time. `confirmations`, positions below the tip before a block
--- counts as confirmed. `max_depth`, how many positions below the tip a
--- wallet's start may be (NULL: no limit); at least `confirmations`; NULL on
--- a chain that reads balances (its line is its final block).
+-- block (slot) time. `confirmations`, the fallback positions below the tip
+-- before a block counts as confirmed. `max_depth`, how many positions below
+-- the tip a wallet's start may be (NULL: no limit); at least `confirmations`;
+-- NULL on a chain that reads balances.
 -- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
 -- `{tx}` filled in (NULL: none). `settings`, the chain's own knobs as a JSON
 -- object (fee limits, poll interval, ...); an absent key is the chain's
@@ -455,10 +454,22 @@ CREATE TABLE market_candle_1h (
 -- Every market's candles of an hour (and asset): one seek.
 CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
 
+-- A finalized block can be seen before the first index step. Keep its
+-- identity across restarts without publishing a tip or indexing progress.
+CREATE TABLE network_finality (
+    chain    TEXT    NOT NULL,
+    network  TEXT    NOT NULL,
+    position INTEGER NOT NULL,
+    hash     BLOB    NOT NULL,
+    PRIMARY KEY (chain, network),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
+);
+
 -- What each network's indexer last wrote, written the first time its tip is
 -- known (no row: no tip yet; the server indexes every `enabled` network):
--- `tip`, the node's newest block; `confirmed`, `tip - confirmations`
--- (saturating), written with it; `indexed`, the last kept block (NULL: none
+-- `tip`, the node's newest block; `confirmed`, its final position
+-- written with it; `reported`, whether it came from a node rather than a
+-- depth estimate; `indexed`, the last kept block (NULL: none
 -- yet); `checked_at`, Unix ms of the last step whose tip moved. `blocks`
 -- (kept), `reorgs` and `failures` count since the row was made. Why a step
 -- failed is the index job's `q.reason`.
@@ -467,6 +478,7 @@ CREATE TABLE network_index (
     network    TEXT    NOT NULL,
     tip        INTEGER NOT NULL,
     confirmed  INTEGER NOT NULL,
+    reported   INTEGER NOT NULL DEFAULT 0,
     indexed    INTEGER,
     checked_at INTEGER,
     blocks     INTEGER NOT NULL DEFAULT 0,

@@ -8,7 +8,9 @@ use std::{
 
 use tracing::Instrument as _;
 
-use crate::{BlockHeader, BlockStore, Chained, Kept, Network, Networked, NotServed, Skipped};
+use crate::{
+    BlockHeader, BlockStore, Chained, Finality, Kept, Network, Networked, NotServed, Skipped,
+};
 
 /// Blocks fetched per step unless [`Indexer::with_batch`] says otherwise.
 pub const DEFAULT_BATCH: u64 = 100;
@@ -33,9 +35,10 @@ pub struct Stats {
     pub last: Option<BlockHeader>,
     /// The chain's newest block at the last step; with `last`, the lag.
     pub tip: Option<u64>,
-    /// The confirmed position at the last step: `confirmations` below
-    /// `tip` ([`crate::Tips::confirmed`]).
+    /// The chain's final position at the last step.
     pub confirmed: Option<u64>,
+    /// Whether the node reported finality rather than a depth estimate.
+    pub reported: bool,
     /// The chain's line ([`Chained::line`]) at the last step: nothing below
     /// it is read.
     pub line: Option<u64>,
@@ -81,7 +84,7 @@ pub trait Indexes: Send + Sync {
     async fn next(&self, from: u64, through: Option<u64>) -> error::Result<Option<u64>>;
 
     /// Closes the gaps of its items whose next block is below `line`, the
-    /// chain's, `confirmed` its confirmed position ([`crate::Tips::confirmed`]).
+    /// chain's final boundary, with `confirmed` as its final position.
     ///
     /// # Errors
     ///
@@ -274,13 +277,14 @@ impl Indexer {
             .instrument(tracing::info_span!("index.tips"));
         let tips = tips.await?;
         let tip = tips.position;
-        let confirmations = self.chain.confirmations();
-        let confirmed = tips.confirmed(confirmations);
-        let line = self.chain.line().at(tips, confirmations);
+        let finality = self.chain.finality(tips).await?;
+        let confirmed = finality.position();
+        let line = self.chain.line().at_confirmed(tips, confirmed);
         {
             let mut stats = self.stats.get();
             stats.tip = Some(tip);
             stats.confirmed = Some(confirmed);
+            stats.reported = matches!(finality, Finality::Reported(_));
             stats.line = Some(line);
         }
         if let Some(reorged) = self.check(line, last.as_ref()).await? {
@@ -372,6 +376,7 @@ impl Indexer {
     /// back.
     async fn reorg(&self, last: &BlockHeader) -> error::Result<Next> {
         self.blocks.delete(self.network(), last.position).await?;
+        // A reorg of kept blocks cannot establish a new finalized block.
         self.stats.get().reorgs += 1;
         tracing::info!(target: crate::events::INDEX_REORG, position = last.position);
         Ok(Next::Reorged(last.position))

@@ -141,6 +141,144 @@ fn the_tip_is_the_newest_block_and_confirmed_is_confirmations_below() {
 }
 
 #[test]
+fn finality_uses_the_node_finalized_block() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(9, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    let finality = block_on(chain.finality(Tips { position: 16 })).unwrap();
+    assert_eq!(finality.position(), 9);
+    assert_eq!(finality.block().unwrap().hash.0[31], 0xcc);
+    script.exhausted();
+}
+
+fn proof(height: u64, own: u64) -> Reply {
+    Reply::ok(
+        "eth_getBlockByNumber",
+        block(height, own, 0, vec![], json!([])),
+    )
+    .expecting(json!([format!("{height:#x}"), false]))
+}
+
+#[test]
+fn a_null_finalized_tag_uses_depth_only_before_the_first_report() {
+    let tag =
+        |block| Reply::ok("eth_getBlockByNumber", block).expecting(json!(["finalized", false]));
+    let script = Script::new([
+        tag(Value::Null),
+        tag(block(90, 0xaa, 0, vec![], json!([]))),
+        tag(Value::Null),
+        proof(90, 0xaa),
+    ]);
+    let chain = connect(&script, &config());
+    let tips = Tips { position: 102 };
+    for (height, reported) in [(98, false), (90, true), (90, true)] {
+        let finality = block_on(chain.finality(tips)).unwrap();
+        assert_eq!(
+            (finality.position(), finality.block().is_some()),
+            (height, reported)
+        );
+    }
+    script.exhausted();
+}
+
+#[test]
+fn a_receipt_requires_the_same_finalized_block_on_the_node_serving_it() {
+    let script = Script::new([]);
+    let chain = connect(&script, &config());
+    let id = TransactionId::new(network(), hash(0xab));
+    let tag = |height| {
+        Reply::ok(
+            "eth_getBlockByNumber",
+            block(height, 0xaa, 0, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false]))
+    };
+    script.push([tag(90)]);
+    block_on(chain.finality(Tips { position: 100 })).unwrap();
+    let lagging = || [Reply::ok("eth_blockNumber", json!("0x64")), tag(85)];
+    // A different fork already at the tag read.
+    script.push(lagging());
+    script.push([proof(90, 0xbb)]);
+    assert!(block_on(chain.confirm(&id, 88)).is_err());
+    script.push(lagging());
+    script.push([Reply::ok("eth_getBlockByNumber", Value::Null)]);
+    assert!(block_on(chain.confirm(&id, 88)).is_err());
+    // The receipt can be routed to a different node after reading the tag.
+    for own in [0xbb, 0xaa] {
+        script.push(lagging());
+        script.push([
+            proof(90, 0xaa),
+            Reply::ok(
+                "eth_getTransactionReceipt",
+                json!({"blockNumber": "0x58", "status": "0x1"}),
+            ),
+            proof(90, own),
+        ]);
+        let confirmed = block_on(chain.confirm(&id, 88));
+        if own == 0xaa {
+            assert_eq!(confirmed.unwrap().unwrap().found, Some(88));
+        } else {
+            assert!(confirmed.is_err());
+        }
+    }
+    script.exhausted();
+}
+
+#[test]
+fn finality_propagates_a_node_error() {
+    let error = Reply::failure("eth_getBlockByNumber", -32_601, "the method does not exist");
+    let script = Script::new([error.expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert!(block_on(chain.finality(Tips { position: 16 })).is_err());
+    script.exhausted();
+}
+
+#[test]
+fn missing_receipts_are_pruned_only_through_the_finalized_block() {
+    let script = Script::new([]);
+    let chain = connect(&script, &config());
+    let tx = transaction(0, 1, &account(2), 1);
+    let wire = block(HEIGHT, OWN, 4, vec![tx], json!([]));
+    let read = |finalized: u64| {
+        let header = block(finalized, finalized, 0, vec![], json!([]));
+        script.push([
+            Reply::ok("eth_getBlockByNumber", wire.clone()),
+            Reply::ok("eth_getBlockReceipts", Value::Null),
+            no_logs(),
+            Reply::ok("eth_blockNumber", json!("0x10")),
+            Reply::ok("eth_getBlockByNumber", header).expecting(json!(["finalized", false])),
+        ]);
+        if finalized == HEIGHT {
+            script.push([proof(HEIGHT - 1, HEIGHT - 1)]);
+        }
+        block_on(chain.blocks(HEIGHT, HEIGHT))
+    };
+    assert!(read(HEIGHT - 1).unwrap().is_empty());
+    let error = read(HEIGHT).unwrap_err();
+    let pruned = NotServed { position: HEIGHT };
+    assert_eq!(error.find::<NotServed>(), Some(&pruned));
+    script.exhausted();
+}
+
+#[test]
+fn finality_does_not_pass_the_tip() {
+    let script = Script::new([Reply::ok(
+        "eth_getBlockByNumber",
+        block(20, 0xcc, 0xbb, vec![], json!([])),
+    )
+    .expecting(json!(["finalized", false]))]);
+    let chain = connect(&script, &config());
+
+    assert!(block_on(chain.finality(Tips { position: 16 })).is_err());
+    script.exhausted();
+}
+
+#[test]
 fn a_block_becomes_double_entry_legs() {
     let script = Script::new([]);
     let chain = connect(&script, &config());
@@ -560,6 +698,11 @@ fn the_settings_batch_is_the_indexers_step() {
         Reply::ok("eth_blockNumber", json!("0x10")),
         Reply::ok(
             "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+        Reply::ok(
+            "eth_getBlockByNumber",
             block(13, 0xdd, 0xcc, vec![], json!([])),
         )
         .expecting(json!(["0xd", true])),
@@ -593,9 +736,16 @@ fn a_network_builds_with_its_node_down_and_asks_it_nothing() {
     script.exhausted();
 }
 
-/// The tip at 16: confirmed through 12 ([`config`]).
-fn confirmed_at_12() -> [Reply; 1] {
-    [Reply::ok("eth_blockNumber", json!("0x10"))]
+/// A tip at 20 with a finalized block at 12, behind the depth estimate of 16.
+fn confirmed_at_12() -> [Reply; 2] {
+    [
+        Reply::ok("eth_blockNumber", json!("0x14")),
+        Reply::ok(
+            "eth_getBlockByNumber",
+            block(12, 0xcc, 0xbb, vec![], json!([])),
+        )
+        .expecting(json!(["finalized", false])),
+    ]
 }
 
 #[test]
@@ -611,7 +761,9 @@ fn a_balance_is_read_at_the_finalized_block() {
     script
         .push([Reply::ok("eth_getBalance", json!("0xde0b6b3a7640000"))
             .expecting(json!([owner, "0xc"]))]);
+    script.push([proof(12, 0xcc)]);
     script.push(confirmed_at_12());
+    script.push([proof(12, 0xcc)]);
     script.push([Reply::ok(
         "eth_call",
         json!("0x00000000000000000000000000000000000000000000000000000000004c4b40"),
@@ -621,6 +773,7 @@ fn a_balance_is_read_at_the_finalized_block() {
         "0xc",
     ]))]);
 
+    script.push([proof(12, 0xcc)]);
     let native = block_on(chain.balance(&address(0xb1), &Asset::native(network()), 5));
     let token = block_on(chain.balance(&address(0xb1), &usdc, 12));
 
@@ -662,14 +815,20 @@ fn a_transaction_is_confirmed_by_its_receipt_at_the_finalized_block() {
     // Mined at 10, final through 12, succeeded or reverted; at 14 (reverted),
     // not final yet; not mined.
     let mined = |block: &str, status: &str| json!({ "blockNumber": block, "status": status });
-    for (mined, found, reverted) in [
+    for (index, (mined, found, reverted)) in [
         (mined("0xa", "0x1"), Some(10), false),
         (mined("0xa", "0x0"), Some(10), true),
         (mined("0xe", "0x0"), None, false),
         (Value::Null, None, false),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         script.push(confirmed_at_12());
-        script.push([receipt(mined)]);
+        if index > 0 {
+            script.push([proof(12, 0xcc)]);
+        }
+        script.push([receipt(mined), proof(12, 0xcc)]);
         let confirmed = block_on(chain.confirm(&id, 12)).unwrap();
         assert_eq!(
             confirmed,
@@ -682,6 +841,7 @@ fn a_transaction_is_confirmed_by_its_receipt_at_the_finalized_block() {
     }
     // Not finalized through 13 yet: no receipt asked.
     script.push(confirmed_at_12());
+    script.push([proof(12, 0xcc)]);
     assert_eq!(block_on(chain.confirm(&id, 13)).unwrap(), None);
     script.exhausted();
 }

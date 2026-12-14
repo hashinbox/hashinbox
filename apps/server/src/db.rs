@@ -3,8 +3,7 @@
 //! It knows no model, no schema and no queue; anything may use it.
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
-//! it. There are no migrations: a new file gets the schema once
-//! ([`Db::open_or_create`]).
+//! it. [`Db::open_or_create`] initializes new files and upgrades existing ones.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -127,7 +126,7 @@ impl Db {
     /// Opens the SQLite file at `path` (absolute). A new file (absent or
     /// empty) is created first: its folder, then the schema and its starting
     /// rows ([`Db::migrate`]), logged `app.db.created`. An existing file is
-    /// opened as it is.
+    /// upgraded in one transaction.
     ///
     /// # Errors
     ///
@@ -147,7 +146,9 @@ impl Db {
             ),
         };
         if !new {
-            return Self::open(path);
+            let db = Self::open(path)?;
+            db.upgrade().await?;
+            return Ok(db);
         }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
@@ -174,6 +175,26 @@ impl Db {
         config.on_connect = Some(Arc::new(on_connect));
         let pool = dsql::Pool::open(config).context("sqlite pool did not open")?;
         Ok(Self { pool })
+    }
+
+    /// Upgrade files created before the indexer distinguished node reports.
+    async fn upgrade(&self) -> error::Result<()> {
+        use diesel::{dsl::sql, sql_types::Bool};
+        use dsql::prelude::{RunQueryDsl, SimpleAsyncConnection as _};
+
+        let mut conn = self.conn().await?;
+        dsql::begin(&mut conn, async |tx| {
+            let present = diesel::select(sql::<Bool>(
+                "EXISTS (SELECT 1 FROM pragma_table_info('network_index') WHERE name = 'reported')",
+            ));
+            if !RunQueryDsl::get_result::<bool>(present, tx).await? {
+                tx.batch_execute(include_str!("../migrations/001_finality.sql"))
+                    .await?;
+            }
+            Ok::<_, diesel::result::Error>(())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Creates the schema (`apps/server/init.sql`) and its starting rows
