@@ -633,7 +633,7 @@ struct Row {
 fn step(tip: u64, confirmed: u64) -> crate::models::NetworkIndex {
     crate::models::NetworkIndex {
         tip,
-        confirmed,
+        confirmed: Some(confirmed),
         ..Default::default()
     }
 }
@@ -1916,7 +1916,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
         for (tip, indexed, now) in [(10, Some(4), 1), (10, None, 2), (12, None, 3)] {
             let step = NetworkIndex {
                 tip,
-                confirmed: tip.saturating_sub(6),
+                confirmed: Some(tip.saturating_sub(6)),
                 indexed,
                 checked_at: Some(now),
                 blocks: 1,
@@ -1931,7 +1931,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
                         network_index::checked_at,
                         network_index::blocks,
                     ))
-                    .first::<(i64, Option<i64>, Option<i64>, i64)>(tx)
+                    .first::<(Option<i64>, Option<i64>, Option<i64>, i64)>(tx)
                     .await?,
             );
         }
@@ -1942,11 +1942,30 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
     assert_eq!(
         rows,
         [
-            (4, Some(4), Some(1), 1),
-            (4, Some(4), Some(1), 2),
-            (6, Some(4), Some(3), 3)
+            (Some(4), Some(4), Some(1), 1),
+            (Some(4), Some(4), Some(1), 2),
+            (Some(6), Some(4), Some(3), 3)
         ]
     );
+}
+
+#[tokio::test]
+async fn an_unknown_confirmation_height_is_distinct_from_zero() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+
+    let (_storage, db, _directory) = seeded().await;
+    let mut conn = db.conn().await.unwrap();
+    let key = network();
+    upsert(&mut conn, &key, &step(100, 98)).await.unwrap();
+    let mut unknown = step(100, 98);
+    unknown.confirmed = None;
+    upsert(&mut conn, &key, &unknown).await.unwrap();
+    assert!(matches!(
+        get_confirmed(&mut conn, &key).await,
+        Err(diesel::result::Error::NotFound)
+    ));
+    upsert(&mut conn, &key, &step(100, 0)).await.unwrap();
+    assert_eq!(get_confirmed(&mut conn, &key).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1965,7 +1984,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
         for (tip, reorgs, now) in [(12, 0, 1), (9, 0, 2), (9, 1, 3)] {
             let step = NetworkIndex {
                 tip,
-                confirmed: tip - 6,
+                confirmed: Some(tip - 6),
                 checked_at: Some(now),
                 reorgs,
                 ..Default::default()
@@ -1978,7 +1997,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
                         network_index::confirmed,
                         network_index::checked_at,
                     ))
-                    .first::<(i64, i64, Option<i64>)>(tx)
+                    .first::<(i64, Option<i64>, Option<i64>)>(tx)
                     .await?,
             );
         }
@@ -1988,7 +2007,11 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
     .unwrap();
     assert_eq!(
         rows,
-        [(12, 6, Some(1)), (12, 6, Some(1)), (9, 3, Some(3))],
+        [
+            (12, Some(6), Some(1)),
+            (12, Some(6), Some(1)),
+            (9, Some(3), Some(3))
+        ],
         "a node behind keeps them, and does not look fresh; a reorg moves them"
     );
 }

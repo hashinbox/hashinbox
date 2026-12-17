@@ -1,10 +1,10 @@
 -- The hashinbox server's one SQLite file, created by `hashinbox serve`
--- on a new file (`Db::open_or_create`, embedded from here). No migrations: a schema
--- change means a fresh file.
+-- on a new file (`Db::open_or_create`, embedded from here). Keep this schema
+-- in sync with the upgrades registered in `db.rs`.
 
 -- The SDK schema: what `base`'s stores keep (BlockStore, TransactionStore,
 -- InputStore, WalletStore, WalletIndexStore), in the one SQLite file. Applied
--- once to a new file by the caller (`hashinbox serve`); no migrations.
+-- once to a new file by the caller (`hashinbox serve`).
 -- Enable foreign_keys on every connection.
 --
 -- A network is (chain, network). Positions and heights are SQLite integers;
@@ -458,7 +458,7 @@ CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
 -- What each network's indexer last wrote, written the first time its tip is
 -- known (no row: no tip yet; the server indexes every `enabled` network):
 -- `tip`, the node's newest block; `confirmed`, `tip - confirmations`
--- (saturating), written with it; `indexed`, the last kept block (NULL: none
+-- (saturating) or NULL if unknown; `indexed`, the last kept block (NULL: none
 -- yet); `checked_at`, Unix ms of the last step whose tip moved. `blocks`
 -- (kept), `reorgs` and `failures` count since the row was made. Why a step
 -- failed is the index job's `q.reason`.
@@ -466,7 +466,7 @@ CREATE TABLE network_index (
     chain      TEXT    NOT NULL,
     network    TEXT    NOT NULL,
     tip        INTEGER NOT NULL,
-    confirmed  INTEGER NOT NULL,
+    confirmed  INTEGER,
     indexed    INTEGER,
     checked_at INTEGER,
     blocks     INTEGER NOT NULL DEFAULT 0,
