@@ -227,8 +227,7 @@ pub struct Tips {
 }
 
 impl Tips {
-    /// The confirmed position: `confirmations` (the network's config) below
-    /// the tip, saturating. The one way confirmed is computed.
+    /// The depth-based confirmed position, saturating at genesis.
     #[must_use]
     pub const fn confirmed(self, confirmations: u64) -> u64 {
         self.position.saturating_sub(confirmations)
@@ -295,9 +294,18 @@ pub trait Chained: Networked + Send + Sync {
     /// When the node cannot answer.
     async fn tips(&self) -> Result<Tips>;
 
-    /// Positions a block needs below the tip to count as confirmed (the
-    /// network's config): [`Tips::confirmed`].
+    /// Configured depth below the tip ([`Tips::confirmed`]).
     fn confirmations(&self) -> u64;
+
+    /// The last final position, or none before the first protocol report.
+    /// Chains without that signal use their configured depth.
+    ///
+    /// # Errors
+    ///
+    /// When a node cannot answer or the report cannot be verified.
+    async fn finality(&self, tips: Tips) -> Result<Option<u64>> {
+        Ok(Some(tips.confirmed(self.confirmations())))
+    }
 
     /// The block at `position`, fully interpreted; `None` where no block was
     /// produced (a skipped Solana slot).

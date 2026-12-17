@@ -51,6 +51,10 @@ impl Chained for Chain {
         self.confirmations
     }
 
+    async fn finality(&self, tips: Tips) -> error::Result<Option<u64>> {
+        self.rpc.finality(tips).await
+    }
+
     /// Ethereum skips no height: a block the node does not hold yet is an
     /// error, not `None`.
     async fn block(&self, position: u64) -> error::Result<Option<Block>> {
