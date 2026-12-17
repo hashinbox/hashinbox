@@ -1,10 +1,10 @@
 -- The hashinbox server's one SQLite file, created by `hashinbox serve`
--- on a new file (`Db::open_or_create`, embedded from here). No migrations: a schema
--- change means a fresh file.
+-- on a new file (`Db::open_or_create`, embedded from here). Keep this schema
+-- in sync with the upgrades registered in `db.rs`.
 
 -- The SDK schema: what `base`'s stores keep (BlockStore, TransactionStore,
 -- InputStore, WalletStore, WalletIndexStore), in the one SQLite file. Applied
--- once to a new file by the caller (`hashinbox serve`); no migrations.
+-- once to a new file by the caller (`hashinbox serve`).
 -- Enable foreign_keys on every connection.
 --
 -- A network is (chain, network). Positions and heights are SQLite integers;

@@ -3,13 +3,17 @@
 //! It knows no model, no schema and no queue; anything may use it.
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
-//! it. There are no migrations: a new file gets the schema once
-//! ([`Db::open_or_create`]).
+//! it. [`Db::open_or_create`] installs the current schema or upgrades an
+//! existing file before lending any connections.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use diesel::{connection::SimpleConnection as _, prelude::*};
+use diesel::{QueryResult, QueryableByName, SqliteConnection, connection::SimpleConnection as _};
 use error::{Context as _, Kind, Wrap as _};
+
+/// Version zero is the original unversioned schema. Append one SQL script
+/// per version, in order. New databases start with the latest `init.sql`.
+const MIGRATIONS: &[&str] = &[];
 
 /// How long a statement waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,8 +130,8 @@ impl AsRef<dsql::Pool> for Db {
 impl Db {
     /// Opens the SQLite file at `path` (absolute). A new file (absent or
     /// empty) is created first: its folder, then the schema and its starting
-    /// rows ([`Db::migrate`]), logged `app.db.created`. An existing file is
-    /// opened as it is.
+    /// rows ([`Db::migrate`]), logged `app.db.created`. Existing files only
+    /// receive the upgrades missing from their SQLite user version.
     ///
     /// # Errors
     ///
@@ -139,24 +143,15 @@ impl Db {
             InvalidArgument,
             "sqlite path must be absolute"
         );
-        let new = match std::fs::metadata(path) {
-            Ok(file) => file.len() == 0,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => error::bail!(
-                error::Error::wrap(Kind::Unavailable, error).context("sqlite file is not readable")
-            ),
-        };
-        if !new {
-            return Self::open(path);
-        }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
                 .wrap(Kind::Unavailable)
                 .context("sqlite folder was not created")?;
         }
         let db = Self::open(path)?;
-        db.migrate().await?;
-        tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
+        if db.migrate(MIGRATIONS).await? {
+            tracing::info!(target: crate::events::APP_DB_CREATED, path = %path.display());
+        }
         Ok(db)
     }
 
@@ -176,21 +171,51 @@ impl Db {
         Ok(Self { pool })
     }
 
-    /// Creates the schema (`apps/server/init.sql`) and its starting rows
-    /// (`apps/server/seed.sql`) in one write on this (new) file.
-    ///
-    /// # Errors
-    ///
-    /// When the schema or the rows do not apply.
-    async fn migrate(&self) -> error::Result<()> {
-        use dsql::prelude::SimpleAsyncConnection as _;
+    /// Determine whether to seed or upgrade under the same write lock as
+    /// the schema change. A failed upgrade rolls back the version too.
+    /// Returns whether this call created the schema.
+    async fn migrate(&self, migrations: &[&str]) -> error::Result<bool> {
+        use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
+
+        #[derive(QueryableByName)]
+        struct State {
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            user_version: i32,
+            #[diesel(sql_type = diesel::sql_types::Bool)]
+            empty: bool,
+        }
+
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            tx.batch_execute(include_str!("../init.sql")).await?;
-            tx.batch_execute(include_str!("../seed.sql")).await
+            let state = diesel::sql_query(
+                "SELECT user_version, NOT EXISTS (SELECT 1 FROM sqlite_schema) AS empty
+                 FROM pragma_user_version",
+            )
+            .get_result::<State>(tx)
+            .await?;
+            let version = state.user_version;
+            let Some(pending) = usize::try_from(version)
+                .ok()
+                .and_then(|i| migrations.get(i..))
+            else {
+                error::bail!(FailedPrecondition, "unsupported database version {version}");
+            };
+
+            if state.empty {
+                tx.batch_execute(include_str!("../init.sql")).await?;
+                tx.batch_execute(include_str!("../seed.sql")).await?;
+            } else {
+                for sql in pending {
+                    tx.batch_execute(sql).await?;
+                }
+            }
+            if !pending.is_empty() {
+                tx.batch_execute(&format!("PRAGMA user_version = {}", migrations.len()))
+                    .await?;
+            }
+            Ok(state.empty)
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// A pooled connection: `dsql::begin` / `dsql::read` on it.
@@ -228,6 +253,52 @@ mod tests {
         .bind::<Text, _>(values)
         .get_result::<Sum>(&mut connection)
         .map(|row| row.sum)
+    }
+
+    #[tokio::test]
+    async fn a_fresh_file_skips_old_scripts_and_refuses_a_downgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new.db");
+        let db = super::Db::open(&path).unwrap();
+        let scripts = ["DROP TABLE absent"];
+        assert!(db.migrate(&scripts).await.unwrap());
+        drop(db);
+
+        let reopened = super::Db::open(&path).unwrap();
+        assert!(reopened.migrate(&[]).await.is_err());
+        assert!(!reopened.migrate(&scripts).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn upgrades_run_once_in_order_and_roll_back_together() {
+        use dsql::prelude::SimpleAsyncConnection as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.db");
+        let db = super::Db::open(&path).unwrap();
+        db.conn()
+            .await
+            .unwrap()
+            .batch_execute(
+                "CREATE TABLE original (id INTEGER PRIMARY KEY);
+                 INSERT INTO original VALUES (7);",
+            )
+            .await
+            .unwrap();
+
+        let first = "CREATE TABLE copy AS SELECT id FROM original;";
+        let second = "CREATE UNIQUE INDEX copied ON copy (id);";
+        let duplicate = "INSERT INTO copy VALUES (7);";
+        assert!(db.migrate(&[first, second, duplicate]).await.is_err());
+        drop(db);
+
+        // Retrying the first CREATE requires both the schema and version to
+        // have rolled back. The original row must still reach the copy.
+        let db = super::Db::open(&path).unwrap();
+        assert!(!db.migrate(&[first]).await.unwrap());
+        assert!(!db.migrate(&[first, second]).await.unwrap());
+        assert!(!db.migrate(&[first, second]).await.unwrap());
+        assert!(db.migrate(&[first, second, duplicate]).await.is_err());
     }
 
     #[test]
