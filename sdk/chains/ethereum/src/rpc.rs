@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Address, Info, Network, Tokens, erc20,
+    finality::{Checkpoints, Identity},
     rpc_info::decode,
     transaction::{Log, Transaction, decimal},
 };
@@ -46,7 +47,7 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     node: Info,
     network: Network,
-    finalized: Mutex<Option<Identity>>,
+    finalized: Checkpoints,
     /// Set once the node refuses `eth_getBlockReceipts`: receipts then come
     /// one per transaction.
     receipts_by_transaction: AtomicBool,
@@ -56,10 +57,18 @@ impl Client {
     /// A client of `network` over `transport`.
     #[must_use]
     pub fn new(transport: Arc<dyn ::rpc::Client>, network: Network) -> Self {
+        Self::with_checkpoints(transport, network, Checkpoints::Local(Default::default()))
+    }
+
+    pub(crate) fn with_checkpoints(
+        transport: Arc<dyn ::rpc::Client>,
+        network: Network,
+        finalized: Checkpoints,
+    ) -> Self {
         Self(Arc::new(Inner {
             node: Info::new(transport),
             network,
-            finalized: Mutex::default(),
+            finalized,
             receipts_by_transaction: AtomicBool::new(false),
         }))
     }
@@ -114,60 +123,20 @@ impl Client {
         decode(method, reply)
     }
 
-    /// Client clones share the finalized block. Do not hold the lock across
-    /// the node call or overwrite a newer report from a concurrent reader.
     pub(crate) async fn finality(&self, tips: Tips) -> error::Result<Option<u64>> {
-        let previous = self.checkpoint();
-        let report: Option<Identity> = self
-            .checked(
-                "eth_getBlockByNumber",
-                json!(["finalized", false]),
-                previous,
-            )
-            .await?;
-        let mut last = self
-            .0
-            .finalized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ensure!(
-            *last == previous || *last == report,
-            Aborted,
-            "finalized block changed, retry"
-        );
-        if let Some(old) = previous {
-            ensure!(
-                old.height() <= tips.position,
-                Unavailable,
-                "tip behind finalized block"
-            );
-            if let Some(new) = report
-                && new.number == old.number
-            {
-                ensure!(new == old, Unavailable, "conflicting finalized block");
-            }
-            if report.is_none_or(|new| new.number <= old.number) {
-                return Ok(Some(old.height()));
-            }
-        }
-        let Some(next) = report else {
-            return Ok(None);
-        };
-        ensure!(
-            next.height() <= tips.position,
-            Unavailable,
-            "finalized block above tip"
-        );
-        *last = Some(next);
-        Ok(Some(next.height()))
+        self.0.finalized.resolve(self, tips).await
     }
 
-    fn checkpoint(&self) -> Option<Identity> {
-        *self
-            .0
-            .finalized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub(crate) async fn report(
+        &self,
+        previous: Option<Identity>,
+    ) -> error::Result<Option<Identity>> {
+        self.checked(
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            previous,
+        )
+        .await
     }
 
     /// Blocks `start..=end`, linked, legs of ether and of `tokens` only. Two
@@ -410,7 +379,7 @@ impl Client {
         height: u64,
     ) -> error::Result<Decimal> {
         let at = format!("{height:#x}");
-        let anchor = self.checkpoint();
+        let anchor = self.0.finalized.get().await?;
         let Some(token) = token else {
             let wei: U256 = self
                 .checked(
@@ -484,7 +453,7 @@ impl Client {
     ///
     /// A node failure.
     pub async fn mined_in(&self, id: B256) -> error::Result<Option<(u64, bool)>> {
-        let anchor = self.checkpoint();
+        let anchor = self.0.finalized.get().await?;
         let receipt: Option<Receipt> = self
             .checked(
                 "eth_getTransactionReceipt",
@@ -815,19 +784,6 @@ struct Receipt {
     block_number: U64,
     /// 1 succeeded, 0 reverted; absent before Byzantium.
     status: Option<U64>,
-}
-
-/// Both fields are mandatory: never trust a height without its hash.
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-struct Identity {
-    number: U64,
-    hash: B256,
-}
-
-impl Identity {
-    fn height(self) -> u64 {
-        self.number.to()
-    }
 }
 
 /// `eth_getBlockByNumber(n, false)`, for its time.

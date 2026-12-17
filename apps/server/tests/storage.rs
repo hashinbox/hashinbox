@@ -1950,6 +1950,132 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
 }
 
 #[tokio::test]
+async fn ethereum_wallet_payment_and_stored_finality_agree_after_90_then_null() {
+    use crate::models::network_index::db::{get_confirmed, upsert};
+    use base::{IntoIndex as _, ServiceFactory as _};
+    use chain_ethereum::{Factory, testing::fixtures};
+    use dsql::prelude::SimpleAsyncConnection as _;
+    use rpc::testing::{Reply, Script};
+    use serde_json::{Value, json};
+
+    let (db, directory) = super::support::db::fresh().await;
+    let network = fixtures::network();
+    let script = Script::new([]);
+    let mut config = fixtures::config();
+    config.confirmations = 2;
+    let factory = Factory::from(config);
+    let service = |db: &Db| {
+        let storage = Stores::storage(db.clone(), Default::default());
+        factory.service(&storage, Arc::new(script.clone())).unwrap()
+    };
+    let reads = |block: Value| {
+        script.push([
+            Reply::ok("eth_blockNumber", json!("0x64")),
+            Reply::ok("eth_getBlockByNumber", block).expecting(json!(["finalized", false])),
+        ]);
+    };
+    let wallet = |service: &base::Service| {
+        WalletIndexTarget::new(
+            service.indexer.chain(),
+            address(&network, &format!("0x{:040x}", 1)),
+            native(&network),
+        )
+    };
+
+    let header =
+        |height: u64| json!({"number": format!("{height:#x}"), "hash": format!("0x{height:064x}")});
+    let proof = || Reply::ok("eth_getBlockByNumber", header(90)).expecting(json!(["0x5a", false]));
+    let first = service(&db);
+    // A wallet cannot use a report that did not commit.
+    let mut conn = db.conn().await.unwrap();
+    conn.batch_execute(
+        "CREATE TRIGGER fail_save BEFORE INSERT ON network_finality
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )
+    .await
+    .unwrap();
+    reads(header(90));
+    assert!(wallet(&first).index().await.is_err());
+    conn.batch_execute("DROP TRIGGER fail_save").await.unwrap();
+    drop(conn);
+    reads(header(90));
+    assert_eq!(wallet(&first).index().await.unwrap().birthday, 90);
+    assert!(matches!(
+        get_confirmed(&mut db.conn().await.unwrap(), &network).await,
+        Err(diesel::result::Error::NotFound)
+    ));
+    // Restart before the indexer has ever run. The wallet must resume at 90.
+    drop(first);
+    drop(db);
+    let db = Db::open_or_create(&directory.path().join(super::support::db::FILE))
+        .await
+        .unwrap();
+    let mut conn = db.conn().await.unwrap();
+    let service = service(&db);
+    let missing = || {
+        reads(Value::Null);
+        script.push([proof()]);
+    };
+    missing();
+    assert_eq!(wallet(&service).index().await.unwrap().birthday, 90);
+    missing();
+    let id = TransactionId::new(network.clone(), format!("0x{:064x}", 1));
+    let confirmer = service.confirmer.as_ref().unwrap();
+    assert_eq!(confirmer.confirm(&id, 91).await.unwrap(), None);
+    missing();
+    script.push([
+        Reply::ok(
+            "eth_getTransactionReceipt",
+            json!({"blockNumber": "0x5f", "status": "0x1"}),
+        ),
+        proof(),
+    ]);
+    let confirmed = confirmer.confirm(&id, 90).await.unwrap().unwrap();
+    assert_eq!((confirmed.position, confirmed.found), (90, None));
+
+    missing();
+    service.indexer.next().await.unwrap();
+    let step = crate::models::NetworkIndex::step(&Default::default(), &service.indexer.stats(), 1)
+        .unwrap();
+    assert_eq!(step.confirmed, Some(90));
+    upsert(&mut conn, &network, &step).await.unwrap();
+    assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), 90);
+    reads(header(94));
+    script.push([proof()]);
+    assert_eq!(wallet(&service).index().await.unwrap().birthday, 94);
+    assert_eq!(get_confirmed(&mut conn, &network).await.unwrap(), 90);
+    // A missing store must not silently reset the wallet to depth.
+    conn.batch_execute("DROP TABLE network_finality")
+        .await
+        .unwrap();
+    script.push([Reply::ok("eth_blockNumber", json!("0x64"))]);
+    assert!(wallet(&service).index().await.is_err());
+    script.exhausted();
+}
+
+#[tokio::test]
+async fn stale_reads_cannot_overwrite_a_newer_finalized_block() {
+    let (store, _db, _directory) = seeded().await;
+    let memory = testing::Memory::new();
+    let stores: [&dyn BlockStore; 2] = [&store, &memory];
+    let key = network();
+    let block = |position, byte| base::FinalizedBlock {
+        position,
+        hash: base::BlockHash(vec![byte; 32]),
+    };
+    let first = block(90, 1);
+    let next = block(94, 2);
+    for store in stores {
+        store.finalize(&key, None, &first).await.unwrap();
+        store.finalize(&key, None, &first).await.unwrap();
+        store.finalize(&key, Some(&first), &next).await.unwrap();
+        let stale = store.finalize(&key, Some(&first), &block(95, 3)).await;
+        assert!(stale.is_err());
+        assert_eq!(store.finalized(&key).await.unwrap().as_ref(), Some(&next));
+    }
+}
+
+#[tokio::test]
 async fn the_network_index_moves_back_only_on_a_reorg() {
     use diesel::QueryDsl as _;
     use dsql::prelude::RunQueryDsl as _;
