@@ -89,22 +89,15 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, a block or
     /// receipts it keeps no history for ([`NotServed`], EIP-4444; `null`
-    /// receipts of a confirmed block, `confirmations` below the tip, count
-    /// as pruned), or a run that does
-    /// not link (the chain moved mid-fetch; retry).
-    pub async fn blocks(
-        &self,
-        start: u64,
-        end: u64,
-        tokens: &Tokens,
-        confirmations: u64,
-    ) -> error::Result<Blocks> {
+    /// receipts count as pruned only if the retrying node confirms the same
+    /// block is final), or a run that does not link (retry).
+    pub async fn blocks(&self, start: u64, end: u64, tokens: &Tokens) -> error::Result<Blocks> {
         let network = self.network();
         let mut run = Blocks::new(network.into());
         if start > end {
             return Ok(run);
         }
-        let calls = (start..=end)
+        let block_calls = (start..=end)
             .map(|height| {
                 Call::new(
                     "eth_getBlockByNumber",
@@ -113,7 +106,7 @@ impl Client {
             })
             .collect();
         let mut wires = Vec::new();
-        for (height, reply) in (start..).zip(self.batch(calls).await?) {
+        for (height, reply) in (start..).zip(self.batch(block_calls).await?) {
             expired(height, &reply)?;
             // `null`: this node does not have it yet; the run ends before it.
             let Some(wire) = decode::<Option<WireBlock>>("eth_getBlockByNumber", reply)? else {
@@ -135,14 +128,59 @@ impl Client {
         }
         for (wire, receipts) in wires.into_iter().zip(receipts) {
             let height = wire.number();
-            // No receipts for a block the node has: not ready yet near the
-            // tip (the run ends before it), pruned at or below confirmed.
-            let Some(receipts) = receipts else {
+            let receipts = if let Some(receipts) = receipts {
+                receipts
+            } else {
+                // The next request may reach another node. Ask for its copy of
+                // the block and its finalized height alongside the retry.
+                let one = std::slice::from_ref(&wire);
+                let by_tx = self.0.receipts_by_transaction.load(Ordering::Acquire);
+                let mut retry = calls(one, by_tx);
+                let method = "eth_getBlockByNumber";
+                retry.extend([
+                    Call::new(method, json!([format!("{height:#x}"), false])),
+                    Call::new("eth_blockNumber", json!([])),
+                    Call::new(method, json!(["finalized", false])),
+                ]);
+                let mut replies = self.batch(retry).await?;
+                let finalized = replies.pop().context("missing finalized block")?;
+                let tip = replies.pop().context("missing tip")?;
+                let header = replies.pop().context("missing block header")?;
+                let Some(header) = decode::<Option<Identity>>(method, header)? else {
+                    break;
+                };
                 ensure!(
-                    height > self.tips().await?.confirmed(confirmations),
-                    NotServed { position: height }
+                    header.number == U64::from(height) && header.hash == wire.header.hash,
+                    Aborted,
+                    "Ethereum block {height} changed while fetching receipts"
                 );
-                break;
+                let receipts = collect(one, by_tx, replies)?
+                    .context("Ethereum receipt method changed during retry")?
+                    .pop()
+                    .context("missing Ethereum receipts")?;
+                let Some(receipts) = receipts else {
+                    let Some(end) = decode::<Option<Identity>>(method, finalized)? else {
+                        break;
+                    };
+                    let tip: U64 = decode("eth_blockNumber", tip)?;
+                    ensure!(end.number <= tip, Unavailable, "finalized block above tip");
+                    ensure!(
+                        end.number != header.number || end.hash == header.hash,
+                        Unavailable,
+                        "conflicting finalized block"
+                    );
+                    ensure!(end.number < header.number, NotServed { position: height });
+                    break;
+                };
+                // A transaction may have been mined again on another fork.
+                for receipt in &receipts {
+                    ensure!(
+                        B256::deserialize(&receipt["blockHash"]).ok() == Some(header.hash),
+                        Aborted,
+                        "receipt is not from Ethereum block {height}"
+                    );
+                }
+                receipts
             };
             let block = block(wire, &receipts, &logs, network, tokens)
                 .with_context(|| format!("Ethereum block {height}"))?;
@@ -666,7 +704,11 @@ fn collect(
                     expired(height, &reply)?;
                     decode::<Option<Value>>("eth_getTransactionReceipt", reply)
                 })
-                .collect::<error::Result<Option<Vec<_>>>>()?
+                // A retry may recover this block. Consume all of its replies
+                // even after a null so the next block keeps its own receipts.
+                .collect::<error::Result<Vec<_>>>()?
+                .into_iter()
+                .collect()
         } else {
             match next()? {
                 Err(::rpc::Error::Remote(failure)) if failure.code == METHOD_NOT_FOUND => {
@@ -722,6 +764,13 @@ struct Receipt {
     block_number: U64,
     /// 1 succeeded, 0 reverted; absent before Byzantium.
     status: Option<U64>,
+}
+
+/// The two fields needed to identify a block during a receipt retry.
+#[derive(Deserialize)]
+struct Identity {
+    number: U64,
+    hash: B256,
 }
 
 /// `eth_getBlockByNumber(n, false)`, for its time.
