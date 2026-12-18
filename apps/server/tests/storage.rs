@@ -4156,7 +4156,7 @@ dsql::pg! {
 /// does serve whose SQLite plan still says SCAN (wallets, the whole log).
 #[tokio::test]
 async fn paged_lists_are_served_by_an_index() {
-    use crate::models::{block, endpoint_failure, leg, log, trigger, user};
+    use crate::models::{block, endpoint_failure, leg, log, organization, trigger, user};
     fn after<K>(key: K) -> Page<K> {
         Page {
             after: Some(key),
@@ -4213,5 +4213,18 @@ async fn paged_lists_are_served_by_an_index() {
     });
     served!("users", async |c| {
         user::db::find_page(c, after("a".to_owned())).await.unwrap();
+    });
+    served!("organization lookup exact", async |c| {
+        organization::db::find_by_domains(
+            c,
+            &["upcomers.hashinbox.cloud", organization::CATCH_ALL],
+        )
+        .await
+        .unwrap();
+    });
+    served!("organization lookup catch-all", async |c| {
+        organization::db::find_by_domains(c, &[organization::CATCH_ALL])
+            .await
+            .unwrap();
     });
 }

@@ -64,6 +64,27 @@ AS $$
        AND (status = 1 OR (status = 0 AND id < job AND (run_at <= now OR attempts > 0)))
 $$;
 
+-- One tenant (organization): `default` with catch-all domain `*` on
+-- self-hosted installs; cloud maps each host (`xyz.hashinbox.cloud`) to its
+-- row. `config` holds branding JSON.
+CREATE TABLE organization (
+    id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    domain     TEXT COLLATE "C" NOT NULL UNIQUE,
+    config     TEXT COLLATE "C" NOT NULL DEFAULT '{}' CHECK (config IS JSON),
+    created_at BIGINT           NOT NULL DEFAULT 0,
+    CHECK (length(id) BETWEEN 1 AND 64 AND id !~ '[^a-z0-9-]'),
+    CHECK (
+        domain = '*'
+        OR (
+            domain <> ''
+            AND domain !~ '[^a-z0-9._-]'
+            AND left(domain, 1) <> '.'
+            AND right(domain, 1) <> '.'
+            AND strpos(domain, '..') = 0
+        )
+    )
+);
+
 -- id: "{chain}.{network}.{hash}". Kept again, it is not inserted twice.
 CREATE TABLE block (
     id              TEXT COLLATE "C" NOT NULL PRIMARY KEY,
@@ -912,6 +933,12 @@ CREATE TABLE setting (
 -- reads no balance: it reads every block from a watch's start (no
 -- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
 -- block), 10 blocks a step (two requests each).
+
+-- Default organization on a new database: catch-all domain `*` for
+-- self-hosted installs; cloud installs replace or delete it and add one row
+-- per host.
+INSERT INTO organization (id, domain, config, created_at)
+VALUES ('default', '*', '{}', 0);
 
 INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
     confirmations, max_depth, explorer_address, explorer_transaction, settings)

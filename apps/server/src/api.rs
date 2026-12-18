@@ -126,16 +126,24 @@ pub(crate) fn openapi() -> utoipa::openapi::OpenApi {
 /// middleware finding who is calling (`api::middleware`). The OpenAPI
 /// contract is built from the same handlers.
 pub(crate) fn router(state: Arc<AppState>) -> Router {
-    let (routes, contract) = routes::all().split_for_parts();
-    // The order a request goes through: the bearer token read, a session
-    // JWT parsed, the caller found, its session renewed.
+    let (api_routes, mut contract) = routes::api().split_for_parts();
+    let (infra_routes, infra_doc) = routes::infra().split_for_parts();
+    contract.merge(infra_doc);
+    // The order a request goes through on `/v1/*`: the organization resolved
+    // from its host, the bearer token read, a session JWT parsed, the caller
+    // found, its session renewed. Infrastructure routes (`/health`,
+    // `/openapi.json`) bypass organization matching so IP health probes work
+    // without a catch-all organization.
     let jwt = middleware::SessionJwt::new(jwt_rejected).with_leeway(SKEW);
     let auth = ServiceBuilder::new()
         .layer(BearerMiddleware::new(bearer_rejected).layer())
         .layer(jwt.layer())
         .layer(middleware::AuthMiddleware::new(state.clone()).layer())
         .layer(middleware::RenewalMiddleware.layer());
-    let routes = routes.layer(auth).with_state(state);
+    let api_routes = api_routes
+        .layer(auth.clone())
+        .layer(middleware::OrgMiddleware::new(state.clone()).layer());
+    let routes = api_routes.merge(infra_routes.layer(auth)).with_state(state);
     // A larger body is answered 413.
     let routes = routes.layer(DefaultBodyLimit::max(1024 * 1024));
     let routes = routes.layer(Extension(Arc::new(contract)));

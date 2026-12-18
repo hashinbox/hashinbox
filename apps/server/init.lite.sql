@@ -33,6 +33,27 @@
 -- asset ids and txids; the server refuses a part with a dot (or an empty one)
 -- when it builds an id (`models::key`).
 
+-- One tenant (organization): `default` with catch-all domain `*` on
+-- self-hosted installs; cloud maps each host (`xyz.hashinbox.cloud`) to its
+-- row. `config` holds branding JSON.
+CREATE TABLE organization (
+    id         TEXT    NOT NULL PRIMARY KEY,
+    domain     TEXT    NOT NULL UNIQUE,
+    config     TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(config)),
+    created_at INTEGER NOT NULL DEFAULT 0,
+    CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9-]*'),
+    CHECK (
+        domain = '*'
+        OR (
+            domain <> ''
+            AND domain NOT GLOB '*[^a-z0-9._-]*'
+            AND domain NOT GLOB '.*'
+            AND domain NOT GLOB '*.'
+            AND domain NOT GLOB '*..*'
+        )
+    )
+);
+
 -- id: "{chain}.{network}.{hash}". Kept again, it is not inserted twice.
 CREATE TABLE block (
     id              TEXT    NOT NULL PRIMARY KEY,
@@ -860,6 +881,11 @@ CREATE TABLE setting (
 -- reads no balance: it reads every block from a watch's start (no
 -- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
 -- block), 10 blocks a step (two requests each).
+
+-- Default organization on a new file: catch-all domain `*` for self-hosted
+-- installs; cloud installs replace or delete it and add one row per host.
+INSERT INTO organization (id, domain, config, created_at)
+VALUES ('default', '*', '{}', 0);
 
 INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
     confirmations, max_depth, explorer_address, explorer_transaction, settings)
