@@ -24,7 +24,7 @@ use crate::{
 /// The organization found for the request.
 #[derive(Clone)]
 struct Found(
-    #[allow(dead_code, reason = "read by org extractors in PR 2 and org tests")] Arc<Organization>,
+    #[allow(dead_code, reason = "no route reads the resolved organization yet")] Arc<Organization>,
 );
 
 /// A request whose host headers contradict each other.
@@ -32,7 +32,8 @@ struct Found(
 enum BadHost {
     /// More than one `Host` header was sent (RFC 9112 §3.2).
     Duplicate,
-    /// Request URI authority and `Host` named different hosts (RFC 9112 §3.2.2).
+    /// Request URI authority and `Host` disagreed (stricter than RFC 9112
+    /// §3.2.2, enforcing §3.2's client requirement).
     Mismatch,
 }
 
@@ -61,10 +62,13 @@ impl OrgMiddleware {
     }
 
     /// Reads the request's normalized host from the URI authority and `Host`
-    /// header. Duplicate `Host` headers or a URI authority that disagrees with
-    /// `Host` return `Err(BadHost)`. A missing or unparseable host returns
-    /// `Ok(None)` so self-hosted installs with a `*` row keep working while
-    /// cloud installs without `*` answer 404.
+    /// header. Duplicate `Host` headers return `Err(BadHost::Duplicate)`. When
+    /// both URI authority and `Host` are present, their normalized values
+    /// (including `None` for unparseable or `*` values) must match or
+    /// `Err(BadHost::Mismatch)` is returned. When neither is sent, or only one
+    /// is sent and does not normalize to a host, returns `Ok(None)` so
+    /// self-hosted installs with a `*` row keep working while cloud installs
+    /// without `*` answer 404.
     fn host(request: &Request) -> Result<Option<Cow<'_, str>>, BadHost> {
         let mut headers = request.headers().get_all(HOST).iter();
         let header = headers.next();

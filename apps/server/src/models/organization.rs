@@ -96,10 +96,10 @@ pub(crate) struct Organization {
     /// Its matched host, or `"*"` for the catch-all fallback row.
     pub(crate) domain: String,
     /// Branding JSON (`{}` by default).
-    #[allow(dead_code, reason = "kept with the row; read by upcoming org routes")]
+    #[allow(dead_code, reason = "kept with the row; no route reads it yet")]
     pub(crate) config: Json<serde_json::Value>,
     /// Unix ms when created; `0` for the seeded default row.
-    #[allow(dead_code, reason = "kept with the row; read by upcoming org routes")]
+    #[allow(dead_code, reason = "kept with the row; no route reads it yet")]
     pub(crate) created_at: i64,
 }
 

@@ -199,7 +199,8 @@ async fn org_middleware_matches_hosts_and_exempts_infra_routes() {
     assert_eq!(body["config"], json!({"brand": "upcomers"}));
 
     // Request URI authority matches on its own and when `Host` agrees; a
-    // conflicting `Host` is rejected with 400 (RFC 9112 §3.2.2).
+    // conflicting `Host` is rejected with 400 (enforcing RFC 9112 §3.2
+    // strictly rather than ignoring `Host` per §3.2.2).
     let req = Request::builder()
         .method(Method::GET)
         .uri("https://exalted.hashinbox.cloud:8443/probe")
