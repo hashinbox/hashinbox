@@ -1,6 +1,6 @@
-//! Organization lookup: reads the request's host (URI authority first per RFC
-//! 9112 §3.2.2, then `Host`) and finds its [`Organization`] row before auth
-//! runs.
+//! Organization lookup: reads the request's host (URI authority and `Host`,
+//! rejecting mismatches or duplicate `Host` headers) and finds its
+//! [`Organization`] row before auth runs.
 
 use std::{borrow::Cow, sync::Arc};
 
@@ -27,14 +27,19 @@ struct Found(
     #[allow(dead_code, reason = "read by org extractors in PR 2 and org tests")] Arc<Organization>,
 );
 
-/// More than one `Host` header was sent (RFC 9112 §3.2).
+/// A request whose host headers contradict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DuplicateHost;
+enum BadHost {
+    /// More than one `Host` header was sent (RFC 9112 §3.2).
+    Duplicate,
+    /// Request URI authority and `Host` named different hosts (RFC 9112 §3.2.2).
+    Mismatch,
+}
 
 /// Looks up the request's [`Organization`] from its host (exact domain, or the
 /// catch-all `*` row), records `org` on the request's span
 /// ([`super::SpanMiddleware`]), and stores it in request extensions. Answers
-/// 400 on duplicate `Host` headers and 404 when no organization matches.
+/// 400 on duplicate or conflicting hosts and 404 when no organization matches.
 #[derive(Clone)]
 pub(crate) struct OrgMiddleware {
     state: Arc<AppState>,
@@ -55,26 +60,36 @@ impl OrgMiddleware {
         Some(&found.0)
     }
 
-    /// Reads the request's normalized host: URI authority first (RFC 9112
-    /// §3.2.2), then the single `Host` header. A missing or unparseable host
-    /// returns `Ok(None)` so self-hosted installs with a `*` row keep working
-    /// while cloud installs without `*` answer 404.
-    fn host(request: &Request) -> Result<Option<Cow<'_, str>>, DuplicateHost> {
+    /// Reads the request's normalized host from the URI authority and `Host`
+    /// header. Duplicate `Host` headers or a URI authority that disagrees with
+    /// `Host` return `Err(BadHost)`. A missing or unparseable host returns
+    /// `Ok(None)` so self-hosted installs with a `*` row keep working while
+    /// cloud installs without `*` answer 404.
+    fn host(request: &Request) -> Result<Option<Cow<'_, str>>, BadHost> {
         let mut headers = request.headers().get_all(HOST).iter();
         let header = headers.next();
         if headers.next().is_some() {
-            return Err(DuplicateHost);
+            return Err(BadHost::Duplicate);
         }
-        if let Some(authority) = request.uri().authority() {
-            return Ok(authority_host(authority));
+        let uri = request.uri().authority().map(authority_host);
+        let hdr = header.map(|value| {
+            Authority::try_from(value.as_bytes())
+                .ok()
+                .and_then(|authority| {
+                    authority_host(&authority).map(|host| Cow::Owned(host.into_owned()))
+                })
+        });
+        match (uri, hdr) {
+            (Some(uri), Some(hdr)) => {
+                if uri.as_deref() != hdr.as_deref() {
+                    return Err(BadHost::Mismatch);
+                }
+                Ok(uri)
+            }
+            (Some(uri), None) => Ok(uri),
+            (None, Some(hdr)) => Ok(hdr),
+            (None, None) => Ok(None),
         }
-        let Some(header) = header else {
-            return Ok(None);
-        };
-        let Ok(authority) = Authority::try_from(header.as_bytes()) else {
-            return Ok(None);
-        };
-        Ok(authority_host(&authority).map(|host| Cow::Owned(host.into_owned())))
     }
 }
 
@@ -92,7 +107,13 @@ impl Middleware for OrgMiddleware {
     async fn run(self, mut request: Request, next: Next) -> Result<Response, Error> {
         let host = match Self::host(&request) {
             Ok(host) => host,
-            Err(DuplicateHost) => bail!(InvalidArgument, "multiple Host headers"),
+            Err(BadHost::Duplicate) => bail!(InvalidArgument, "multiple Host headers"),
+            Err(BadHost::Mismatch) => {
+                bail!(
+                    InvalidArgument,
+                    "conflicting Host and request URI authority"
+                )
+            }
         };
         let rows = dsql::with_conn(&self.state.db, async |c| match host.as_deref() {
             Some(host) => organization::db::find_by_domains(c, &[host, CATCH_ALL]).await,
@@ -113,10 +134,10 @@ impl Middleware for OrgMiddleware {
 mod tests {
     use axum::{body::Body, http::Request};
 
-    use super::{DuplicateHost, OrgMiddleware};
+    use super::{BadHost, OrgMiddleware};
 
     #[test]
-    fn host_reads_uri_authority_before_host_header() {
+    fn host_checks_uri_authority_and_host_header() {
         let req = Request::builder()
             .uri("/v1/version")
             .body(Body::empty())
@@ -135,13 +156,31 @@ mod tests {
 
         let req = Request::builder()
             .uri("https://exalted.hashinbox.cloud:8443/v1/version")
-            .header("host", "upcomers.hashinbox.cloud")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
             OrgMiddleware::host(&req).as_ref().map(Option::as_deref),
             Ok(Some("exalted.hashinbox.cloud"))
         );
+
+        let matching = Request::builder()
+            .uri("https://exalted.hashinbox.cloud:8443/v1/version")
+            .header("host", "EXALTED.HASHINBOX.CLOUD.:443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            OrgMiddleware::host(&matching)
+                .as_ref()
+                .map(Option::as_deref),
+            Ok(Some("exalted.hashinbox.cloud"))
+        );
+
+        let mismatch = Request::builder()
+            .uri("https://exalted.hashinbox.cloud:8443/v1/version")
+            .header("host", "upcomers.hashinbox.cloud")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(OrgMiddleware::host(&mismatch), Err(BadHost::Mismatch));
 
         let docker = Request::builder()
             .uri("/v1/version")
@@ -168,6 +207,6 @@ mod tests {
             .header("host", "b.hashinbox.cloud")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(OrgMiddleware::host(&dup), Err(DuplicateHost));
+        assert_eq!(OrgMiddleware::host(&dup), Err(BadHost::Duplicate));
     }
 }

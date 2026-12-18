@@ -66,12 +66,13 @@ $$;
 
 -- One tenant (organization): `default` with catch-all domain `*` on
 -- self-hosted installs; cloud maps each host (`xyz.hashinbox.cloud`) to its
--- row. `config` holds branding JSON.
+-- row. `config` holds branding JSON. Declared first so tenant tables below
+-- can reference `organization (id)`.
 CREATE TABLE organization (
     id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
     domain     TEXT COLLATE "C" NOT NULL UNIQUE,
     config     TEXT COLLATE "C" NOT NULL DEFAULT '{}' CHECK (config IS JSON),
-    created_at BIGINT           NOT NULL DEFAULT 0,
+    created_at BIGINT           NOT NULL,
     CHECK (length(id) BETWEEN 1 AND 64 AND id !~ '[^a-z0-9-]'),
     CHECK (
         domain = '*'

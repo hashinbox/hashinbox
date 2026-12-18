@@ -2,7 +2,7 @@
 //! `domain` (or the catch-all `*` row on self-hosted installs). `config` holds
 //! branding JSON.
 
-use std::{borrow::Cow, fmt, ops::Deref, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use diesel::{deserialize::FromSqlRow, expression::AsExpression, prelude::*, sql_types::Text};
 use error::ensure;
@@ -58,20 +58,6 @@ impl OrgId {
     }
 }
 
-impl Deref for OrgId {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for OrgId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
 impl fmt::Display for OrgId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
@@ -83,12 +69,6 @@ impl FromStr for OrgId {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text)
-    }
-}
-
-impl From<OrgId> for String {
-    fn from(id: OrgId) -> Self {
-        id.0
     }
 }
 
@@ -125,15 +105,13 @@ pub(crate) struct Organization {
 
 impl Organization {
     /// Picks the exact match for `host` from `rows` when present, otherwise
-    /// the fallback row (`*`), if any.
+    /// the catch-all row (`*`), if any.
     #[must_use]
     pub(crate) fn pick(mut rows: Vec<Self>, host: Option<&str>) -> Option<Self> {
-        if let Some(host) = host
-            && let Some(exact) = rows.iter().position(|org| org.domain == host)
-        {
-            return Some(rows.swap_remove(exact));
-        }
-        rows.pop()
+        let target = host
+            .and_then(|host| rows.iter().position(|org| org.domain == host))
+            .or_else(|| rows.iter().position(|org| org.domain == CATCH_ALL))?;
+        Some(rows.swap_remove(target))
     }
 }
 
@@ -190,7 +168,18 @@ pub(crate) mod db {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{OrgId, normalize_host};
+    use serde_json::json;
+
+    use super::{CATCH_ALL, Json, OrgId, Organization, normalize_host};
+
+    fn org(id: &str, domain: &str) -> Organization {
+        Organization {
+            id: OrgId::parse(id).expect("valid org id"),
+            domain: domain.to_owned(),
+            config: Json(json!({})),
+            created_at: 0,
+        }
+    }
 
     #[test]
     fn org_id_follows_slug_rule() {
@@ -233,5 +222,32 @@ mod tests {
         for rejected in ["", ".", "*", "*."] {
             assert_eq!(normalize_host(rejected), None, "must ignore {rejected:?}");
         }
+    }
+
+    #[test]
+    fn pick_only_returns_exact_or_catch_all() {
+        let exalted = org("exalted", "exalted.hashinbox.cloud");
+        let upcomers = org("upcomers", "upcomers.hashinbox.cloud");
+        let default = org("default", CATCH_ALL);
+
+        assert_eq!(
+            Organization::pick(vec![exalted.clone()], Some("upcomers.hashinbox.cloud")),
+            None
+        );
+        assert_eq!(Organization::pick(vec![exalted.clone()], None), None);
+        assert_eq!(
+            Organization::pick(
+                vec![exalted, default.clone()],
+                Some("upcomers.hashinbox.cloud")
+            ),
+            Some(default.clone())
+        );
+        assert_eq!(
+            Organization::pick(
+                vec![default, upcomers.clone()],
+                Some("upcomers.hashinbox.cloud")
+            ),
+            Some(upcomers)
+        );
     }
 }

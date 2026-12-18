@@ -121,22 +121,23 @@ async fn organization_db_lookup_and_constraints() {
     assert_eq!(exact.id.as_str(), "upcomers");
 
     // DB CHECK and UNIQUE constraints reject invalid slugs, non-canonical or
-    // malformed domains, invalid JSON config, and duplicate domains.
+    // malformed domains, missing created_at, invalid JSON config, and duplicate domains.
     let mut conn = db.conn().await.expect("a connection");
     for bad_sql in [
-        "INSERT INTO organization (id, domain, config) VALUES ('Bad.Slug', 'a.example', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('', 'b.example', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('empty-dom', '', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('upper-dom', 'Upcomers.hashinbox.cloud', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('port-dom', 'acme.hashinbox.cloud:443', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('dot-end', 'acme.hashinbox.cloud.', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('dot-start', '.acme.hashinbox.cloud', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('dot-dup', 'acme..hashinbox.cloud', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('slash-dom', 'acme.hashinbox.cloud/x', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('space-dom', 'acme hashinbox.cloud', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('wild-sub', '*.hashinbox.cloud', '{}')",
-        "INSERT INTO organization (id, domain, config) VALUES ('bad-json', 'c.example', 'not-json')",
-        "INSERT INTO organization (id, domain, config) VALUES ('dup-dom', 'upcomers.hashinbox.cloud', '{}')",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('Bad.Slug', 'a.example', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('', 'b.example', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('empty-dom', '', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('upper-dom', 'Upcomers.hashinbox.cloud', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('port-dom', 'acme.hashinbox.cloud:443', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('dot-end', 'acme.hashinbox.cloud.', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('dot-start', '.acme.hashinbox.cloud', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('dot-dup', 'acme..hashinbox.cloud', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('slash-dom', 'acme.hashinbox.cloud/x', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('space-dom', 'acme hashinbox.cloud', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('wild-sub', '*.hashinbox.cloud', '{}', 0)",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('bad-json', 'c.example', 'not-json', 0)",
+        "INSERT INTO organization (id, domain, config) VALUES ('no-ts', 'd.example', '{}')",
+        "INSERT INTO organization (id, domain, config, created_at) VALUES ('dup-dom', 'upcomers.hashinbox.cloud', '{}', 0)",
     ] {
         assert!(
             conn.batch_execute(bad_sql).await.is_err(),
@@ -197,16 +198,35 @@ async fn org_middleware_matches_hosts_and_exempts_infra_routes() {
     assert_eq!(body["id"], "upcomers");
     assert_eq!(body["config"], json!({"brand": "upcomers"}));
 
-    // Request URI authority wins over `Host` (RFC 9112 §3.2.2).
+    // Request URI authority matches on its own and when `Host` agrees; a
+    // conflicting `Host` is rejected with 400 (RFC 9112 §3.2.2).
     let req = Request::builder()
         .method(Method::GET)
         .uri("https://exalted.hashinbox.cloud:8443/probe")
-        .header("host", "upcomers.hashinbox.cloud")
         .body(Body::empty())
         .unwrap();
     let (status, body) = send(&probe, req).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["id"], "exalted");
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://exalted.hashinbox.cloud:8443/probe")
+        .header("host", "EXALTED.HASHINBOX.CLOUD.:443")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(&probe, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "exalted");
+
+    let mismatch = Request::builder()
+        .method(Method::GET)
+        .uri("https://exalted.hashinbox.cloud:8443/v1/version")
+        .header("host", "upcomers.hashinbox.cloud")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(&router, mismatch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "mismatched host: {body}");
 
     // Duplicate `Host` headers are rejected with 400 (RFC 9112 §3.2).
     let dup = Request::builder()
