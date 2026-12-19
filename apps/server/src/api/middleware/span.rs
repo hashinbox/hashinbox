@@ -1,6 +1,7 @@
 //! The request's span: every event logged while serving it carries its
-//! `method` and `path`, and, once [`super::AuthMiddleware`] accepts its
-//! session, `session` (its id), `user`, `key` and `sub`.
+//! `method` and `path`, its `org` once [`super::OrgMiddleware`] resolves it,
+//! and, once [`super::AuthMiddleware`] accepts its session, `session` (its
+//! id), `user`, `key` and `sub`.
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -11,7 +12,8 @@ use httpio::middleware::Middleware;
 use tracing::{Instrument as _, field::Empty};
 
 /// Runs the request in its `request` span: `method`, `path` (the matched
-/// route, else the URI's), and the session's fields, empty until recorded.
+/// route, else the URI's), and the org and session fields, empty until
+/// recorded.
 #[derive(Clone, Copy)]
 pub(crate) struct SpanMiddleware;
 
@@ -25,6 +27,7 @@ impl Middleware for SpanMiddleware {
             "request",
             method = %request.method(),
             path,
+            org = Empty,
             session = Empty,
             user = Empty,
             key = Empty,

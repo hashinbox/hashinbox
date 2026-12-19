@@ -35,8 +35,8 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::api::{AppState, Contract};
 
-/// Every route.
-pub(super) fn all() -> OpenApiRouter<Arc<AppState>> {
+/// Organization-scoped API routes (`/v1/*`).
+pub(super) fn api() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::with_openapi(Contract::openapi())
         .merge(assets::routes())
         .merge(wallets::routes())
@@ -60,7 +60,18 @@ pub(super) fn all() -> OpenApiRouter<Arc<AppState>> {
         .merge(users::routes())
         .merge(keys::routes())
         .merge(settings::routes())
+        .merge(version::routes())
+}
+
+/// Infrastructure routes outside organization resolution (`/health`,
+/// `/openapi.json`).
+pub(super) fn infra() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
         .merge(health::routes())
         .merge(openapi::routes())
-        .merge(version::routes())
+}
+
+/// Every route, for generating the complete OpenAPI document.
+pub(super) fn all() -> OpenApiRouter<Arc<AppState>> {
+    api().merge(infra())
 }

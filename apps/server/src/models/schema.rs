@@ -3,6 +3,15 @@
 //! creates a table.
 
 diesel::table! {
+    organization (id) {
+        id -> Text,
+        domain -> Text,
+        config -> Text,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
     block (id) {
         id -> Text,
         chain -> Text,
@@ -413,6 +422,7 @@ diesel::joinable!(network_endpoint_failure -> network_endpoint (endpoint_id));
 diesel::joinable!(user_key -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    organization,
     block,
     transactions,
     transaction_index,
