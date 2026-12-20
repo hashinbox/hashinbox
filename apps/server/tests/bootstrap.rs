@@ -13,7 +13,7 @@ use super::support::db::fresh;
 use crate::{
     auth,
     db::Db,
-    models::{setting, user},
+    models::{organization::OrgId, setting, user},
     usecase::{
         bootstrap::bootstrap,
         sessions::{self, Credential, Login},
@@ -40,17 +40,20 @@ async fn signs_in(db: &Db, credential: Credential) -> bool {
         scopes: None,
         ttl: None,
     };
-    sessions::login(db, login).await.is_ok()
+    sessions::login(db, &OrgId::default_org(), login)
+        .await
+        .is_ok()
 }
 
-/// The users kept and the `instance` setting.
+/// The users kept and the default organization's `instance` setting.
 async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
+    let org = OrgId::default_org();
     let mut conn = db.conn().await.expect("a connection");
     dsql::read(&mut conn, async |tx| {
         Ok::<_, error::Error>((
             user::db::get_by_email(tx, EMAIL).await.optional()?,
-            setting::instance(tx).await?,
-            setting::recovery_passphrase(tx).await?.is_some(),
+            setting::instance(tx, &org).await?,
+            setting::recovery_passphrase(tx, &org).await?.is_some(),
         ))
     })
     .await

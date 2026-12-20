@@ -1,5 +1,5 @@
-//! `setting`: the instance's settings, one row per key written; a key with
-//! no row is its default. Every key is declared here, in code, by
+//! `setting`: an organization's settings, one row per key written; a key
+//! with no row is its default. Every key is declared here, in code, by
 //! `settings!`: its description, type, default, visibility (public,
 //! private or secret), its check and how a written value is stored
 //! (`store`, default as written). A row's `public` mirrors the
@@ -15,7 +15,7 @@ use error::{Context as _, Kind, ResultExt as _, Wrap as _};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::schema::setting;
+use super::{organization::OrgId, schema::setting};
 use error::Error;
 
 /// Declares the settings, each as
@@ -27,8 +27,8 @@ use error::Error;
 /// ```
 ///
 /// and generates, from them:
-/// - `name(conn)`: the key's typed value, its default when no row is
-///   kept (the doc comment is the function's);
+/// - `name(conn, org)`: the key's typed value in organization `org`, its
+///   default when no row is kept (the doc comment is the function's);
 /// - [`writable`]: a key's JSON value parsed into its type, reading
 ///   nothing; an unknown key or a wrong type is
 ///   [`Error::invalid_argument`]; [`write`] keeps it;
@@ -37,7 +37,7 @@ use error::Error;
 /// - [`Setting::stored`]: its value as kept, through its key's `store`
 ///   (on a blocking thread: it may be slow, an argon2 hash), else as
 ///   written;
-/// - [`list`]: every key, as a [`Listed`].
+/// - [`list`]: every key of an organization, as a [`Listed`].
 ///
 /// `Type` is (de)serialized by serde. `public` means its value may be sent
 /// in any response, to anyone (`GET /v1/version`); `private`, only to a
@@ -67,8 +67,9 @@ macro_rules! settings {
             ///
             /// The read, or a kept value that is not its type.
             #[allow(dead_code, reason = "a reader is there for each key, used or not")]
-            pub(crate) async fn $key(conn: &mut Conn) -> error::Result<$type> {
-                let kept = error::ResultExt::optional(db::get(conn, stringify!($key)).await)?;
+            pub(crate) async fn $key(conn: &mut Conn, org: &OrgId) -> error::Result<$type> {
+                let kept =
+                    error::ResultExt::optional(db::get(conn, org, stringify!($key)).await)?;
                 value_of(stringify!($key), kept.as_deref(), || $default)
             }
         )+
@@ -157,15 +158,15 @@ macro_rules! settings {
             }
         }
 
-        /// Every key, in declaration order: a public or private one with
-        /// its value (its default when no row is kept), a secret one only
-        /// as set or not; one read.
+        /// Every key of organization `org`, in declaration order: a public
+        /// or private one with its value (its default when no row is kept),
+        /// a secret one only as set or not; one read.
         ///
         /// # Errors
         ///
         /// The read, or a kept value that is not its key's type.
-        pub(crate) async fn list(conn: &mut Conn) -> error::Result<Vec<Listed>> {
-            let kept = db::find_all(conn).await?;
+        pub(crate) async fn list(conn: &mut Conn, org: &OrgId) -> error::Result<Vec<Listed>> {
+            let kept = db::find_all(conn, org).await?;
             Ok(vec![$({
                 let (key, visibility) = (stringify!($key), settings!(@visibility $visibility));
                 let description = description(&[$($doc),+]);
@@ -197,30 +198,36 @@ macro_rules! settings {
     };
 }
 
-/// Keeps `setting` (from [`writable`], validated, [`Setting::stored`]) at
-/// `now` (Unix ms); a `null` value drops its row: the key reads its
-/// default again.
+/// Keeps `setting` (from [`writable`], validated, [`Setting::stored`]) as
+/// organization `org`'s at `now` (Unix ms); a `null` value drops its row:
+/// the key reads its default again.
 ///
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn write(conn: &mut Conn, setting: &Setting, now: i64) -> Result<(), Error> {
+pub(crate) async fn write(
+    conn: &mut Conn,
+    org: &OrgId,
+    setting: &Setting,
+    now: i64,
+) -> Result<(), Error> {
     if setting.value.is_null() {
-        db::delete(conn, &setting.key).await?;
+        db::delete(conn, org, &setting.key).await?;
         return Ok(());
     }
     let value = setting.value.to_string();
-    db::upsert(conn, &setting.key, &value, setting.public, now).await?;
+    db::upsert(conn, org, &setting.key, &value, setting.public, now).await?;
     Ok(())
 }
 
-/// The public settings' values, by key (the default when never written).
+/// Organization `org`'s public settings' values, by key (the default when
+/// never written).
 ///
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn public(conn: &mut Conn) -> Result<BTreeMap<String, Value>, Error> {
-    let settings = list(conn).await?.into_iter();
+pub(crate) async fn public(conn: &mut Conn, org: &OrgId) -> Result<BTreeMap<String, Value>, Error> {
+    let settings = list(conn, org).await?.into_iter();
     let public = settings.filter_map(|listed| match listed {
         Listed::Value(setting) if setting.public => Some((setting.key, setting.value)),
         _ => None,
@@ -376,18 +383,23 @@ pub(crate) mod db {
     use diesel::upsert::excluded;
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    /// Key `key`'s kept JSON; not found unless written.
-    pub(crate) async fn get(conn: &mut Conn, key: &str) -> QueryResult<String> {
+    /// Organization `org`'s kept JSON of key `key`; not found unless written.
+    pub(crate) async fn get(conn: &mut Conn, org: &OrgId, key: &str) -> QueryResult<String> {
         setting::table
-            .find(key)
+            .find((org, key))
             .select(setting::value)
             .first(conn)
             .await
     }
 
-    /// Every kept JSON and when it was written (Unix ms), by key.
-    pub(crate) async fn find_all(conn: &mut Conn) -> QueryResult<BTreeMap<String, (String, i64)>> {
+    /// Organization `org`'s every kept JSON and when it was written (Unix
+    /// ms), by key.
+    pub(crate) async fn find_all(
+        conn: &mut Conn,
+        org: &OrgId,
+    ) -> QueryResult<BTreeMap<String, (String, i64)>> {
         let rows = setting::table
+            .filter(setting::org_id.eq(org))
             .select((setting::key, setting::value, setting::updated_at))
             .load::<(String, String, i64)>(conn)
             .await?;
@@ -397,18 +409,20 @@ pub(crate) mod db {
             .collect())
     }
 
-    /// Drops key `key`'s row (its default again): whether one was kept.
-    pub(crate) async fn delete(conn: &mut Conn, key: &str) -> QueryResult<bool> {
-        diesel::delete(setting::table.find(key))
+    /// Drops organization `org`'s row of key `key` (its default again):
+    /// whether one was kept.
+    pub(crate) async fn delete(conn: &mut Conn, org: &OrgId, key: &str) -> QueryResult<bool> {
+        diesel::delete(setting::table.find((org, key)))
             .execute(conn)
             .await
             .map(|deleted| deleted == 1)
     }
 
-    /// Keeps `value` (JSON) as key `key`'s at `now` (Unix ms), `public` as
-    /// declared; replaces the row when there is one.
+    /// Keeps `value` (JSON) as organization `org`'s key `key` at `now` (Unix
+    /// ms), `public` as declared; replaces the row when there is one.
     pub(crate) async fn upsert(
         conn: &mut Conn,
+        org: &OrgId,
         key: &str,
         value: &str,
         public: bool,
@@ -416,12 +430,13 @@ pub(crate) mod db {
     ) -> QueryResult<()> {
         diesel::insert_into(setting::table)
             .values((
+                setting::org_id.eq(org),
                 setting::key.eq(key),
                 setting::value.eq(value),
                 setting::public.eq(public),
                 setting::updated_at.eq(now),
             ))
-            .on_conflict(setting::key)
+            .on_conflict((setting::org_id, setting::key))
             .do_update()
             .set((
                 setting::value.eq(excluded(setting::value)),

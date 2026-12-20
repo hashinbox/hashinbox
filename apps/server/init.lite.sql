@@ -858,13 +858,16 @@ CREATE TABLE user_2fa (
     created_at   INTEGER NOT NULL
 );
 
--- The instance's settings (`models/setting.rs` declares every key): one
--- row per key written; a key with no row is its default.
+-- An organization's settings (`models/setting.rs` declares every key): one
+-- row per key written; a key with no row is its default. An organization
+-- that still has a row cannot be deleted.
 CREATE TABLE setting (
-    key        TEXT    PRIMARY KEY,
+    org_id     TEXT    NOT NULL REFERENCES organization (id),
+    key        TEXT    NOT NULL,
     value      TEXT    NOT NULL,                -- JSON of the key's type.
     public     INTEGER NOT NULL,                -- 1: may be sent in any response, to anyone.
-    updated_at INTEGER NOT NULL                 -- Unix ms.
+    updated_at INTEGER NOT NULL,                -- Unix ms.
+    PRIMARY KEY (org_id, key)
 );
 
 

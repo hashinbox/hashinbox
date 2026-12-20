@@ -1,5 +1,5 @@
 //! `GET /v1/version`: the server's version, what setup still misses, and
-//! its public settings.
+//! the organization's public settings.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -11,7 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::{AppState, Error},
     config::VERSION,
-    models::setting,
+    models::{organization::OrgId, setting},
     usecase::users,
 };
 
@@ -47,12 +47,12 @@ struct ReadResponse {
     ),
     tag = "health"
 )]
-async fn read(State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, Error> {
+async fn read(org: OrgId, State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, Error> {
     let mut conn = state.db.conn().await?;
     let root_exists = users::root_exists(&mut conn, &state.root_exists).await?;
     Ok(Json(ReadResponse {
         version: VERSION.to_owned(),
         missing_root: (!root_exists).then_some(true),
-        settings: setting::public(&mut conn).await?,
+        settings: setting::public(&mut conn, &org).await?,
     }))
 }

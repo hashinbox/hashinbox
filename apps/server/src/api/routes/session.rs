@@ -24,6 +24,7 @@ use crate::{
     auth,
     models::{
         Client, Session, User, UserKey,
+        organization::OrgId,
         session::{Amr, Claimed},
         user, user_key,
     },
@@ -170,6 +171,7 @@ pub(super) fn totp_of(headers: &HeaderMap) -> Option<String> {
     tag = "auth"
 )]
 async fn create(
+    org: OrgId,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: Result<Json<CreateRequest>, JsonRejection>,
@@ -177,7 +179,7 @@ async fn create(
     let Json(request) = request?;
     request.validate()?;
     let login = request.login(totp_of(&headers))?;
-    let (token, session, user) = sessions::login(&state.db, login).await?;
+    let (token, session, user) = sessions::login(&state.db, &org, login).await?;
     Ok((
         StatusCode::CREATED,
         Json(CreateResponse::new(token, session, Some(user))),

@@ -35,6 +35,7 @@ use crate::{
     models::user_key::KeySecret,
     models::{
         Client,
+        organization::OrgId,
         session::{Amr, Claimed, SessionId},
         setting, user_2fa,
     },
@@ -590,7 +591,7 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
         ok,
     )
     .await;
-    let kept = setting::recovery_passphrase(&mut db.conn().await.unwrap())
+    let kept = setting::recovery_passphrase(&mut db.conn().await.unwrap(), &OrgId::default_org())
         .await
         .expect("a read")
         .expect("kept");

@@ -10,7 +10,6 @@ use error::ensure;
 use super::{Json, schema::organization, wallet::is_tag};
 
 /// The default organization seeded into every fresh database.
-#[cfg(test)]
 pub(crate) const DEFAULT: &str = "default";
 
 /// The catch-all domain matched when no row matches the request host.
@@ -39,7 +38,6 @@ impl OrgId {
     }
 
     /// The seeded default organization's id (`"default"`).
-    #[cfg(test)]
     pub(crate) fn default_org() -> Self {
         Self(DEFAULT.to_owned())
     }

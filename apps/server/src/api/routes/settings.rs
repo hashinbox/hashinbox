@@ -1,4 +1,4 @@
-//! `/v1/settings`: the instance's settings, each declared in code
+//! `/v1/settings`: the organization's settings, each declared in code
 //! (`models::setting`). List them (a secret one only as set or not), write
 //! one (checked and stored by its declaration; a secret one never shown).
 
@@ -20,6 +20,7 @@ use crate::{
     events,
     models::{
         Session,
+        organization::OrgId,
         setting::{self, Listed},
     },
     usecase::now,
@@ -58,13 +59,13 @@ struct ListResponse {
     tag = "settings"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.settings:read");
-    Ok(Json(ListResponse {
-        settings: dsql::with_conn(&state.db, setting::list).await?,
-    }))
+    let settings = dsql::with_conn(&state.db, async |c| setting::list(c, &org).await).await?;
+    Ok(Json(ListResponse { settings }))
 }
 
 /// The setting a route acts on.
@@ -108,6 +109,7 @@ struct WriteRequest {
     tag = "settings"
 )]
 async fn write(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<SettingPath>,
@@ -124,7 +126,10 @@ async fn write(
     // Stored (a slow hash, maybe) before the connection is taken.
     let written = written.stored().await?;
     let at = now();
-    dsql::with_conn(&state.db, async |c| setting::write(c, &written, at).await).await?;
+    dsql::with_conn(&state.db, async |c| {
+        setting::write(c, &org, &written, at).await
+    })
+    .await?;
     // Logged with the value only when the setting is public.
     if written.public {
         tracing::info!(target: events::SETTING_CHANGED, key = written.key, value = %written.value);
