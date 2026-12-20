@@ -23,9 +23,7 @@ use crate::{
 
 /// The organization found for the request.
 #[derive(Clone)]
-struct Found(
-    #[allow(dead_code, reason = "no route reads the resolved organization yet")] Arc<Organization>,
-);
+struct Found(Arc<Organization>);
 
 /// A request whose host headers contradict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +51,6 @@ impl OrgMiddleware {
     }
 
     /// The resolved organization.
-    #[cfg(test)]
     pub(crate) fn get(
         request: &impl httpio::middleware::HasExtensions,
     ) -> Option<&Arc<Organization>> {
