@@ -2,7 +2,10 @@
 //! belong to (its user, and its key when a key signed it). No table:
 //! every JWT is a session, HS256, issued by a user (the server signs
 //! it at login with the user's `session_secret`) or by a key (signed with
-//! its secret's text, `his/…`), told apart by its [`Client`].
+//! its secret's text, `his/…`), told apart by its [`Client`]. Both are one
+//! organization's: a user has a `session_secret` for each organization it
+//! is in, and a key is kept in one, so a session of one organization does
+//! not verify in another.
 //! `httpio::middleware::jwt` encodes it; `httpio`'s `JwtMiddleware` parses
 //! it and checks its times, `api::middleware::auth` its issuer's signature.
 
