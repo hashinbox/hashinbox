@@ -1,6 +1,7 @@
 //! Organizations: `organization` schema checks, domain lookup, `OrgMiddleware`
 //! host matching (RFC 9112 authority-first order), and infrastructure route
-//! exemption (`/health`, `/openapi.json`).
+//! exemption (`/health`, `/openapi.json`); settings and the recovery
+//! passphrase kept per organization.
 
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use axum::{
     http::{Method, Request, StatusCode, header::AUTHORIZATION},
     routing::get,
 };
+use crypto::mnemonic::Mnemonic;
 use dsql::prelude::SimpleAsyncConnection as _;
 use http_body_util::BodyExt as _;
 use httpio::middleware::Middleware as _;
@@ -17,6 +19,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
 use super::support::{
+    ROOT_EMAIL, ROOT_PASSWORD,
     db::{fresh, seeded},
     scripted::{Script, container},
 };
@@ -25,6 +28,7 @@ use crate::{
     models::{
         Json as DbJson, Organization,
         organization::{self, CATCH_ALL, OrgId},
+        setting,
     },
 };
 
@@ -66,6 +70,38 @@ async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let bytes = response.into_body().collect().await.expect("a body");
     let body = serde_json::from_slice(&bytes.to_bytes()).unwrap_or(Value::Null);
     (status, body)
+}
+
+/// `method uri` through `router` with `host` as `Host`, `token` as the
+/// bearer and `body`: its status and JSON body.
+async fn call(
+    router: &Router,
+    (method, uri): (Method, &str),
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(host) = host {
+        request = request.header("host", host);
+    }
+    if let Some(token) = token {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+    send(router, request.body(body).expect("a request")).await
+}
+
+/// Writes organization `org`'s `instance` setting as `name`, through the
+/// model.
+async fn name_org(db: &crate::db::Db, org: &OrgId, name: &str) {
+    let written = setting::writable("instance", json!(name)).expect("a setting");
+    dsql::with_conn(db, async |c| setting::write(c, org, &written, 1).await)
+        .await
+        .expect("written");
 }
 
 /// Looks up `host` (or `*` when `None`) and picks exact over `*`.
@@ -300,4 +336,87 @@ async fn org_middleware_matches_hosts_and_exempts_infra_routes() {
         let (status, body) = send(&router, req).await;
         assert_eq!(status, expected, "GET {uri}: {body}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_and_the_recovery_passphrase_are_per_organization() {
+    const UPCOMERS: &str = "upcomers.hashinbox.cloud";
+    let (router, state, _directory) = app().await;
+    insert_org(&state.db, "upcomers", UPCOMERS).await;
+    let upcomers = OrgId::parse("upcomers").expect("valid org id");
+    // The public `instance` setting `/v1/version` answers on `host`.
+    let instance = async |host: Option<&str>| {
+        let (status, version) = call(&router, (Method::GET, "/v1/version"), host, None, None).await;
+        assert_eq!(status, StatusCode::OK, "host={host:?}: {version}");
+        version["settings"]["instance"].clone()
+    };
+
+    // A setting kept for one organization shows on its host only.
+    name_org(&state.db, &upcomers, "Upcomers").await;
+    assert_eq!(instance(Some(UPCOMERS)).await, json!("Upcomers"));
+    assert_eq!(instance(None).await, json!("hashinbox"));
+
+    // A write through the API changes the organization of its host only.
+    let root = json!({"email": ROOT_EMAIL, "name": "root", "password": ROOT_PASSWORD});
+    let users = (Method::POST, "/v1/users");
+    let (status, created) = call(&router, users, None, None, Some(root)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str();
+    let put = |value: Value| Some(json!({ "value": value }));
+    let uri = (Method::PUT, "/v1/settings/instance");
+    let (status, body) = call(&router, uri, None, token, put(json!("Shop"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(instance(None).await, json!("Shop"));
+    assert_eq!(instance(Some(UPCOMERS)).await, json!("Upcomers"));
+    let (status, listed) = call(&router, (Method::GET, "/v1/settings"), None, token, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["settings"][0]["value"], json!("Shop"));
+
+    // The recovery passphrase signs in on its own organization's host only.
+    let words = Mnemonic::generate().expect("words").to_string();
+    let uri = (Method::PUT, "/v1/settings/recovery_passphrase");
+    let (status, body) = call(&router, uri, None, token, put(json!(words))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let login = json!({"email": ROOT_EMAIL, "passphrase": words});
+    let session = (Method::POST, "/v1/session");
+    let (status, body) = call(&router, session.clone(), None, None, Some(login.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(&router, session, Some(UPCOMERS), None, Some(login)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["reason"], json!("wrong_credentials"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_needs_its_organization_and_keeps_it_from_deletion() {
+    let (db, _directory) = fresh().await;
+    insert_org(&db, "upcomers", "upcomers.hashinbox.cloud").await;
+    let upcomers = OrgId::parse("upcomers").expect("valid org id");
+    name_org(&db, &upcomers, "Upcomers").await;
+
+    // A setting of no organization, of an unknown one, or kept twice for one
+    // key of an organization is refused.
+    let mut conn = db.conn().await.expect("a connection");
+    for bad_sql in [
+        "INSERT INTO setting (key, value, public, updated_at) VALUES ('instance', '\"a\"', TRUE, 0)",
+        "INSERT INTO setting (org_id, key, value, public, updated_at) VALUES ('nope', 'instance', '\"a\"', TRUE, 0)",
+        "INSERT INTO setting (org_id, key, value, public, updated_at) VALUES ('upcomers', 'instance', '\"a\"', TRUE, 0)",
+    ] {
+        assert!(
+            conn.batch_execute(bad_sql).await.is_err(),
+            "DB must reject: {bad_sql}"
+        );
+    }
+    drop(conn);
+
+    // An organization that still has a setting is not deleted; without one
+    // it is.
+    let delete =
+        async || dsql::with_conn(&db, async |c| organization::db::delete(c, &upcomers).await).await;
+    assert!(delete().await.is_err(), "deleted with a setting kept");
+    dsql::with_conn(&db, async |c| {
+        setting::db::delete(c, &upcomers, "instance").await
+    })
+    .await
+    .expect("the setting dropped");
+    assert_eq!(delete().await.expect("deleted"), 1);
 }

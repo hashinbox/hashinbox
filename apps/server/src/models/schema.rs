@@ -404,7 +404,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    setting (key) {
+    setting (org_id, key) {
+        org_id -> Text,
         key -> Text,
         value -> Text,
         public -> Bool,

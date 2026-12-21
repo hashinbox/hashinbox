@@ -16,6 +16,7 @@ use crate::{
     events,
     models::{
         Client, User,
+        organization::OrgId,
         session::{Amr, Claimed, SessionId},
         setting, user, user_2fa,
     },
@@ -52,7 +53,7 @@ pub(crate) const TOTP_REQUIRED: &str = "a two-factor code is required";
 pub(crate) enum Credential {
     /// The user's password.
     Password(String),
-    /// The instance's recovery passphrase: 12 BIP39 words, for any user.
+    /// The organization's recovery passphrase: 12 BIP39 words, for any user.
     Passphrase(String),
 }
 
@@ -97,12 +98,12 @@ pub(crate) fn issue(
     (session.to_jwt(&user.session_secret), session)
 }
 
-/// A login: the session it asks for (its JWT and it) and its user. A
-/// wrong email, password, passphrase or code answers the same, after the
-/// same hash check: an unknown email's password is checked against a
-/// decoy hash, and the passphrase against the recovery hash (the decoy
-/// when none is set) whatever the email. The hash check, slow, holds no
-/// connection; the two-factor code is used in one write.
+/// A login in organization `org`: the session it asks for (its JWT and it)
+/// and its user. A wrong email, password, passphrase or code answers the
+/// same, after the same hash check: an unknown email's password is checked
+/// against a decoy hash, and the passphrase against `org`'s recovery hash
+/// (the decoy when none is set) whatever the email. The hash check, slow,
+/// holds no connection; the two-factor code is used in one write.
 ///
 /// It is issued as of the read that found the hash it was checked against:
 /// a password replaced since ends it (`invalidated_at`), however long the
@@ -113,7 +114,11 @@ pub(crate) fn issue(
 /// Unauthenticated, `wrong_credentials`, for a wrong email, password,
 /// passphrase or code, or a disabled user; `totp_required` when the rest is
 /// right and no code was sent; denied scopes; the store.
-pub(crate) async fn login(db: &Db, login: Login) -> Result<(String, Claimed, User), Error> {
+pub(crate) async fn login(
+    db: &Db,
+    org: &OrgId,
+    login: Login,
+) -> Result<(String, Claimed, User), Error> {
     let Login {
         email,
         credential,
@@ -126,7 +131,7 @@ pub(crate) async fn login(db: &Db, login: Login) -> Result<(String, Claimed, Use
     let read = async |tx: &mut Conn| {
         let user = user::db::get_by_email(tx, email).await.optional()?;
         let recovery = if method == Amr::Passphrase {
-            setting::recovery_passphrase(tx).await?
+            setting::recovery_passphrase(tx, org).await?
         } else {
             None
         };

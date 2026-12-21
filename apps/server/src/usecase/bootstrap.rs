@@ -1,7 +1,7 @@
 //! The preset an empty database is seeded with (`--config`,
-//! `HASHINBOX_CONFIG`): the root user and settings, in one write, each
-//! checked and stored as `POST /v1/users` and `PUT /v1/settings/{key}`
-//! do. Once a user exists it is not read. Its
+//! `HASHINBOX_CONFIG`): the root user and the default organization's
+//! settings, in one write, each checked and stored as `POST /v1/users` and
+//! `PUT /v1/settings/{key}` do. Once a user exists it is not read. Its
 //! content is never logged; its errors name the field, never the password
 //! or the words.
 
@@ -18,7 +18,7 @@ use super::{
 use crate::{
     db::Db,
     events,
-    models::{setting, user},
+    models::{organization::OrgId, setting, user},
 };
 
 /// The preset: `{"root": {…}, "settings": {…}}`, both optional.
@@ -110,13 +110,14 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
         written.push(setting.stored().await.with_context(context)?);
     }
     let (email, at) = (root.email.clone(), now());
+    let org = OrgId::default_org();
     let mut conn = db.conn().await?;
     dsql::begin(&mut conn, async |tx| {
         users::insert(tx, &root, true)
             .await?
             .context("config root")?;
         for written in &written {
-            setting::write(tx, written, at)
+            setting::write(tx, &org, written, at)
                 .await
                 .with_context(|| format!("config settings.{}", written.key))?;
         }
