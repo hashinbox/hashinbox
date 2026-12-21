@@ -266,10 +266,9 @@ async fn change(
     id: &str,
     change: impl AsyncFnOnce(&mut dsql::Conn, &OrgId, &str, &str, i64) -> diesel::QueryResult<usize>,
 ) -> Result<UserKey, Error> {
-    let at = now();
     let changed = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
-            if change(tx, &user.org_id, &user.id, id, at).await? == 0 {
+            if change(tx, &user.org_id, &user.id, id, now()).await? == 0 {
                 return Ok::<_, Error>(None);
             }
             user_key::db::get(tx, &user.org_id, id).await.optional()

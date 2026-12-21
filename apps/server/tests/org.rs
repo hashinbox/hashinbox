@@ -152,7 +152,6 @@ async fn member(db: &crate::db::Db, org: &OrgId, email: &str, scopes: &str) -> U
         dsql::begin(c, async |tx| users::insert(tx, &user, false).await).await
     })
     .await
-    .expect("a write")
     .expect("a new user");
     user
 }
@@ -1191,4 +1190,93 @@ async fn a_recovery_passphrase_changes_a_login_in_the_default_organization_only(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalidation_never_moves_backwards() {
+    let (db, _directory) = fresh().await;
+    let (a, b) = two_orgs(&db).await;
+    let alice = member(&db, &a, "alice@example.com", "com.hashinbox").await;
+    join(&db, &b, &alice, "com.hashinbox").await;
+    let secret = user_key::KeySecret::generate().expect("a secret");
+    let key = user_key::UserKey::new(
+        a.clone(),
+        alice.id.clone(),
+        "backend".to_owned(),
+        "com.hashinbox".parse().expect("scopes"),
+        None,
+        &secret,
+        1,
+    )
+    .expect("a key");
+    dsql::with_conn(&db, async |c| user_key::db::insert(c, &key).await)
+        .await
+        .expect("kept");
+
+    // Password/2FA invalidation advances every org; a stale per-org logout
+    // arriving later must not roll `a` back.
+    dsql::with_conn(&db, async |c| {
+        assert_eq!(user::db::invalidate_all(c, &alice.id, 2_000).await?, 2);
+        assert_eq!(user::db::invalidate(c, &a, &alice.id, 1_000).await?, 1);
+        assert_eq!(user::db::invalidate_all(c, &alice.id, 1_500).await?, 2);
+        assert_eq!(
+            user_key::db::invalidate(c, &a, &alice.id, &key.id, 2_000).await?,
+            1
+        );
+        assert_eq!(
+            user_key::db::invalidate(c, &a, &alice.id, &key.id, 1_000).await?,
+            1
+        );
+        Ok::<_, error::Error>(())
+    })
+    .await
+    .expect("invalidated");
+
+    let (in_a, in_b, kept_key) = dsql::with_conn(&db, async |c| {
+        Ok::<_, error::Error>((
+            user::db::get(c, &a, &alice.id).await?,
+            user::db::get(c, &b, &alice.id).await?,
+            user_key::db::get(c, &a, &key.id).await?,
+        ))
+    })
+    .await
+    .expect("read back");
+    assert_eq!(in_a.invalidated_at, Some(2_000));
+    assert_eq!(in_b.invalidated_at, Some(2_000));
+    assert_eq!(kept_key.invalidated_at, Some(2_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_email_rolls_back_the_whole_write() {
+    let (db, _directory) = fresh().await;
+    let (a, b) = two_orgs(&db).await;
+    member(&db, &a, "taken@example.com", "com.hashinbox").await;
+    let duplicate = User::new(
+        b.clone(),
+        "taken@example.com".to_owned(),
+        "Dup".to_owned(),
+        None,
+        "com.hashinbox".parse().expect("scopes"),
+        1,
+    )
+    .expect("a user");
+    let written = setting::writable("instance", json!("ShouldRollBack")).expect("a setting");
+
+    // Returning `Err` from `users::insert` makes `dsql::begin` roll back
+    // earlier writes in the same transaction on both SQLite and Postgres.
+    let err = dsql::with_conn(&db, async |c| {
+        dsql::begin(c, async |tx| {
+            setting::write(tx, &b, &written, 1).await?;
+            users::insert(tx, &duplicate, false).await
+        })
+        .await
+    })
+    .await
+    .expect_err("duplicate email must fail");
+    assert_eq!(err.kind, error::Kind::AlreadyExists);
+
+    let instance = dsql::with_conn(&db, async |c| setting::instance(c, &b).await)
+        .await
+        .expect("read setting");
+    assert_eq!(instance, "hashinbox");
 }

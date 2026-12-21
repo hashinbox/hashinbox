@@ -293,10 +293,13 @@ async fn delete(
     if query.all {
         // Every session the caller's issuer (its user, or its key) issued
         // in this organization until now refused.
-        let (org, user, at) = (&session.user.org_id, &session.user.id, now());
-        dsql::with_conn(&state.db, async |c| match &session.claims.client {
-            Client::User(_) => user::db::invalidate(c, org, user, at).await,
-            Client::Key(id) => user_key::db::invalidate(c, org, user, id, at).await,
+        let (org, user) = (&session.user.org_id, &session.user.id);
+        dsql::with_conn(&state.db, async |c| {
+            let at = now();
+            match &session.claims.client {
+                Client::User(_) => user::db::invalidate(c, org, user, at).await,
+                Client::Key(id) => user_key::db::invalidate(c, org, user, id, at).await,
+            }
         })
         .await?;
     }

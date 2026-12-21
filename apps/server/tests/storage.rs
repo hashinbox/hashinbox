@@ -4150,14 +4150,15 @@ dsql::pg! {
 
 /// Paged lists an index serves, on every backend: for a page of blocks, of
 /// an index's legs, of a job's or a network's log, of a node's failures, of
-/// triggers or of an organization's users, the database neither scans a
-/// whole table nor sorts; nor for a user's login and a user's
-/// organizations. Not here: the lists that sort on SQLite as well (transactions,
-/// jobs, a trigger's runs, a user's keys, the tags in use), and two an index
-/// does serve whose SQLite plan still says SCAN (wallets, the whole log).
+/// triggers, of an organization's users or of a user's keys, the database
+/// neither scans a whole table nor sorts; nor for a user's or key's
+/// session, a user's login and a user's organizations. Not here: the lists
+/// that sort on SQLite as well (transactions, jobs, a trigger's runs, the
+/// tags in use), and two an index does serve whose SQLite plan still says
+/// SCAN (wallets, the whole log).
 #[tokio::test]
 async fn paged_lists_are_served_by_an_index() {
-    use crate::models::{block, endpoint_failure, leg, log, organization, trigger, user};
+    use crate::models::{block, endpoint_failure, leg, log, organization, trigger, user, user_key};
     fn after<K>(key: K) -> Page<K> {
         Page {
             after: Some(key),
@@ -4225,8 +4226,22 @@ async fn paged_lists_are_served_by_an_index() {
         let org = organization::OrgId::default_org();
         drop(user::db::get_by_email(c, &org, "a@example.com").await);
     });
+    served!("a user's session", async |c| {
+        let org = organization::OrgId::default_org();
+        drop(user::db::get(c, &org, "a").await);
+    });
     served!("a user's organizations", async |c| {
         user::db::invalidate_all(c, "a", 1).await.unwrap();
+    });
+    served!("a user's keys", async |c| {
+        let org = organization::OrgId::default_org();
+        user_key::db::find_page(c, &org, "a", after("hip/a".to_owned()))
+            .await
+            .unwrap();
+    });
+    served!("a key's session", async |c| {
+        let org = organization::OrgId::default_org();
+        drop(user_key::db::get_with_user(c, &org, "hip/a").await);
     });
     served!("organization lookup exact", async |c| {
         organization::db::find_by_domains(

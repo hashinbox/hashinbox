@@ -116,7 +116,7 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
     let mut conn = db.conn().await?;
     dsql::begin(&mut conn, async |tx| {
         users::insert(tx, &root, true)
-            .await?
+            .await
             .context("config root")?;
         for written in &written {
             setting::write(tx, &org, written, at)

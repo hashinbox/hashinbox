@@ -164,19 +164,7 @@ async fn update(
     let Json(request) = request?;
     request.validate()?;
     let hash = users::hashed(request.password).await?;
-    // Every other session ends, in every organization the user is in:
-    // `invalidated_at` is now, in the write that sets the password. The
-    // fresh session is issued the next second, so the invalidation (second
-    // precision) spares it alone.
-    let at = now();
-    dsql::with_conn(&state.db, async |c| {
-        dsql::begin(c, async |tx| {
-            user::db::update_password_hash(tx, &user.id, &hash).await?;
-            user::db::invalidate_all(tx, &user.id, at).await
-        })
-        .await
-    })
-    .await?;
+    let at = save_password(&state.db, &session, &hash).await?;
     let (scopes, amr) = (session.claims.scopes.clone(), session.claims.amr.clone());
     let next_second = at.div_euclid(1000) + 1;
     let ttl = sessions::DEFAULT_TTL;
@@ -187,6 +175,36 @@ async fn update(
         issued,
         Some(session.user.clone()),
     )))
+}
+
+/// Writes `hash` and invalidates every organization's sessions of `session`'s
+/// user in one transaction, returning the invalidation timestamp (Unix ms).
+/// Re-checks the user's membership and secret inside the transaction so a
+/// user disabled, removed, recreated or logged out while hashing cannot
+/// change the shared password or end another organization's sessions.
+async fn save_password(db: &crate::db::Db, session: &Session, hash: &str) -> Result<i64, Error> {
+    let user = &session.user;
+    dsql::with_conn(db, async |c| {
+        dsql::begin(c, async |tx| {
+            let current = user::db::get(tx, &user.org_id, &user.id).await.optional()?;
+            let still_ok = current.is_some_and(|current| {
+                current.session_secret == user.session_secret
+                    && current.accepts(&session.claims, None)
+            });
+            ensure!(
+                still_ok,
+                Unauthenticated,
+                reason = reason::SESSION_EXPIRED,
+                "the session expired or was ended: log in again"
+            );
+            let at = now();
+            user::db::update_password_hash(tx, &user.id, hash).await?;
+            user::db::invalidate_all(tx, &user.id, at).await?;
+            Ok::<_, Error>(at)
+        })
+        .await
+    })
+    .await
 }
 
 /// `POST /v1/user/2fa`.
@@ -310,12 +328,12 @@ async fn stop_two_factor(
     };
     // Logs the user out everywhere; the code used and two-factor off in
     // one transaction.
-    let (id, at) = (&user.id, now());
+    let id = &user.id;
     dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             users::use_code(tx, user, code).await?;
             user_2fa::db::delete(tx, id).await?;
-            user::db::invalidate_all(tx, id, at).await?;
+            user::db::invalidate_all(tx, id, now()).await?;
             Ok::<_, Error>(())
         })
         .await
@@ -323,4 +341,138 @@ async fn stop_two_factor(
     .await?;
     tracing::info!(target: events::AUTH_2FA_OFF, user = user.id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use dsql::prelude::SimpleAsyncConnection as _;
+
+    use super::*;
+    use crate::{
+        models::{
+            Client, Json as DbJson, Organization,
+            organization::{self, OrgId},
+            session::{Claimed, SessionId},
+        },
+        tests::support::db::fresh,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_password_rejects_a_session_ended_while_hashing() {
+        let (db, _dir) = fresh().await;
+        let a = OrgId::parse("a").unwrap();
+        let b = OrgId::parse("b").unwrap();
+        for (id, domain) in [(&a, "a.example"), (&b, "b.example")] {
+            let org = Organization {
+                id: id.clone(),
+                domain: domain.to_owned(),
+                config: DbJson(serde_json::json!({})),
+                created_at: 1,
+            };
+            dsql::with_conn(&db, async |c| organization::db::insert(c, &org).await)
+                .await
+                .unwrap();
+        }
+        let scopes: scope::Scopes = "com.hashinbox".parse().unwrap();
+        let alice_a = User::new(
+            a.clone(),
+            "alice@example.com".to_owned(),
+            "Alice".to_owned(),
+            Some("old-hash".to_owned()),
+            scopes.clone(),
+            1,
+        )
+        .unwrap();
+        let alice_b = User {
+            org_id: b.clone(),
+            session_secret: crypto::random::<32>().unwrap().to_vec(),
+            ..alice_a.clone()
+        };
+        dsql::with_conn(&db, async |c| {
+            user::db::insert(c, &alice_a).await?;
+            user::db::insert_member(c, &alice_a).await?;
+            user::db::insert_member(c, &alice_b).await
+        })
+        .await
+        .unwrap();
+
+        let claims = Claimed::new(
+            Client::User(alice_a.id.clone()),
+            SessionId::new().unwrap(),
+            Some(alice_a.id.clone()),
+            scopes.clone(),
+            1_000,
+            600,
+        );
+        let stale_session = Session {
+            claims,
+            user: alice_a.clone(),
+            key: None,
+        };
+
+        let assert_rejected = async || {
+            let err = save_password(&db, &stale_session, "new-hash")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, error::Kind::Unauthenticated);
+            assert_eq!(err.reason.as_deref(), Some(reason::SESSION_EXPIRED));
+            let in_b = dsql::with_conn(&db, async |c| user::db::get(c, &b, &alice_a.id).await)
+                .await
+                .unwrap();
+            assert_eq!(in_b.password_hash.as_deref(), Some("old-hash"));
+            assert_eq!(in_b.invalidated_at, None);
+        };
+
+        // 1. Disabled in org A before commit.
+        dsql::with_conn(&db, async |c| {
+            user::db::update_disabled_at(c, &a, &alice_a.id, Some(2_000)).await
+        })
+        .await
+        .unwrap();
+        assert_rejected().await;
+        dsql::with_conn(&db, async |c| {
+            user::db::update_disabled_at(c, &a, &alice_a.id, None).await
+        })
+        .await
+        .unwrap();
+
+        // 2. Invalidated in org A before commit.
+        dsql::with_conn(&db, async |c| {
+            user::db::invalidate(c, &a, &alice_a.id, 1_000_000).await
+        })
+        .await
+        .unwrap();
+        assert_rejected().await;
+
+        // 3. Membership removed and recreated with a fresh secret (ABA).
+        let mut conn = db.conn().await.unwrap();
+        conn.batch_execute(&format!(
+            "DELETE FROM organization_user WHERE org_id = 'a' AND user_id = '{}'",
+            alice_a.id
+        ))
+        .await
+        .unwrap();
+        drop(conn);
+        let recreated = User {
+            session_secret: crypto::random::<32>().unwrap().to_vec(),
+            ..alice_a.clone()
+        };
+        dsql::with_conn(&db, async |c| user::db::insert_member(c, &recreated).await)
+            .await
+            .unwrap();
+        assert_rejected().await;
+
+        // 4. A session bound to the current membership still commits and
+        // invalidates every organization.
+        let live_session = Session {
+            user: recreated,
+            ..stale_session
+        };
+        let at = save_password(&db, &live_session, "new-hash").await.unwrap();
+        let in_b = dsql::with_conn(&db, async |c| user::db::get(c, &b, &alice_a.id).await)
+            .await
+            .unwrap();
+        assert_eq!(in_b.password_hash.as_deref(), Some("new-hash"));
+        assert_eq!(in_b.invalidated_at, Some(at));
+    }
 }

@@ -167,10 +167,11 @@ async fn create(
         // Only the default organization is set up through this open call:
         // another one gets its first user from whoever creates it.
         ensure!(org.is_default(), Unauthenticated, "{BEARER_REQUIRED}");
-        if dsql::with_conn(&state.db, async |c| {
-            users::root_exists(c, &state.root_exists).await
-        })
-        .await?
+        if state.root_exists.load(Ordering::Relaxed)
+            || dsql::with_conn(&state.db, async |c| {
+                users::root_exists(c, &state.root_exists).await
+            })
+            .await?
         {
             bail!(Unauthenticated, "{BEARER_REQUIRED}");
         }
@@ -190,7 +191,7 @@ async fn create(
         dsql::with_conn(&state.db, async |c| {
             dsql::begin(c, async |tx| users::insert(tx, &user, true).await).await
         })
-        .await??;
+        .await?;
         state.root_exists.store(true, Ordering::Relaxed);
         tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = "bootstrap");
         // Logged in at once.
@@ -218,7 +219,7 @@ async fn create(
     dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| users::insert(tx, &user, false).await).await
     })
-    .await??;
+    .await?;
     tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = session.user.id);
     let created = CreateResponse {
         user,

@@ -294,25 +294,51 @@ pub(crate) mod db {
     }
 
     /// Invalidates every session user `id` and its keys issued in
-    /// organization `org` up to `at` (Unix ms); how many.
+    /// organization `org` up to `at` (Unix ms); how many. Never moves an
+    /// existing `invalidated_at` backwards.
     pub(crate) async fn invalidate(
         conn: &mut Conn,
         org: &OrgId,
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
+        use diesel::{
+            dsl::case_when,
+            sql_types::{BigInt, Nullable},
+        };
+
+        let later = case_when(
+            organization_user::invalidated_at
+                .is_null()
+                .or(organization_user::invalidated_at.lt(at)),
+            Some(at).into_sql::<Nullable<BigInt>>(),
+        )
+        .otherwise(organization_user::invalidated_at);
         diesel::update(organization_user::table.find((org, id)))
-            .set(organization_user::invalidated_at.eq(at))
+            .set(organization_user::invalidated_at.eq(later))
             .execute(conn)
             .await
     }
 
     /// Invalidates every session user `id` and its keys issued up to `at`
     /// (Unix ms) in every organization it is in; how many organizations.
+    /// Never moves an existing `invalidated_at` backwards.
     pub(crate) async fn invalidate_all(conn: &mut Conn, id: &str, at: i64) -> QueryResult<usize> {
+        use diesel::{
+            dsl::case_when,
+            sql_types::{BigInt, Nullable},
+        };
+
+        let later = case_when(
+            organization_user::invalidated_at
+                .is_null()
+                .or(organization_user::invalidated_at.lt(at)),
+            Some(at).into_sql::<Nullable<BigInt>>(),
+        )
+        .otherwise(organization_user::invalidated_at);
         diesel::update(organization_user::table)
             .filter(organization_user::user_id.eq(id))
-            .set(organization_user::invalidated_at.eq(at))
+            .set(organization_user::invalidated_at.eq(later))
             .execute(conn)
             .await
     }

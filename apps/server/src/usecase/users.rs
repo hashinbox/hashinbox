@@ -101,24 +101,21 @@ pub(crate) async fn user_of(new: NewUser, scopes: Scopes, org: OrgId) -> Result<
 ///
 /// # Errors
 ///
-/// The store.
-pub(crate) async fn insert(
-    conn: &mut Conn,
-    user: &User,
-    root: bool,
-) -> error::Result<Result<(), Error>> {
+/// [`error::Kind::AlreadyExists`] when the root exists or the email is
+/// taken; the store.
+pub(crate) async fn insert(conn: &mut Conn, user: &User, root: bool) -> error::Result<()> {
     if root && user::db::any(conn, &user.org_id).await? {
-        return Ok(Err(Error::already_exists("the root user exists already")));
+        bail!(AlreadyExists, "the root user exists already");
     }
     match user::db::insert(conn, user).await {
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        )) => return Ok(Err(Error::already_exists("the email is taken"))),
+        )) => bail!(AlreadyExists, "the email is taken"),
         kept => kept?,
     }
     user::db::insert_member(conn, user).await?;
-    Ok(Ok(()))
+    Ok(())
 }
 
 /// The root user of organization `org` `new` asks for: every scope, its

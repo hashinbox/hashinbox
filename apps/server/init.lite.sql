@@ -862,7 +862,7 @@ CREATE TABLE user_key (
     last_used_at   INTEGER,
     FOREIGN KEY (org_id, user_id) REFERENCES organization_user (org_id, user_id) ON DELETE CASCADE
 );
-CREATE INDEX user_key_user ON user_key (org_id, user_id);
+CREATE INDEX user_key_user ON user_key (org_id, user_id, id);
 
 -- A user's TOTP (RFC 6238), on once confirmed.
 CREATE TABLE user_2fa (

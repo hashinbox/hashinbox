@@ -257,7 +257,8 @@ pub(crate) mod db {
     }
 
     /// Invalidates every session user `user_id`'s key `id` of organization
-    /// `org` issued up to `at` (Unix ms); how many.
+    /// `org` issued up to `at` (Unix ms); how many. Never moves an existing
+    /// `invalidated_at` backwards.
     pub(crate) async fn invalidate(
         conn: &mut Conn,
         org: &OrgId,
@@ -265,10 +266,22 @@ pub(crate) mod db {
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
+        use diesel::{
+            dsl::case_when,
+            sql_types::{BigInt, Nullable},
+        };
+
+        let later = case_when(
+            user_key::invalidated_at
+                .is_null()
+                .or(user_key::invalidated_at.lt(at)),
+            Some(at).into_sql::<Nullable<BigInt>>(),
+        )
+        .otherwise(user_key::invalidated_at);
         diesel::update(user_key::table.find(id))
             .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
-            .set(user_key::invalidated_at.eq(at))
+            .set(user_key::invalidated_at.eq(later))
             .execute(conn)
             .await
     }
