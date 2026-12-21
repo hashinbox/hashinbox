@@ -12,7 +12,7 @@ use axum::{
     http::{Method, Request, StatusCode, header::AUTHORIZATION},
     routing::get,
 };
-use crypto::mnemonic::Mnemonic;
+use crypto::{mnemonic::Mnemonic, totp};
 use dsql::prelude::SimpleAsyncConnection as _;
 use error::ResultExt as _;
 use http_body_util::BodyExt as _;
@@ -84,12 +84,13 @@ async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
 }
 
 /// `method uri` through `router` with `host` as `Host`, `token` as the
-/// bearer and `body`: its status and JSON body.
-async fn call(
+/// bearer, `totp` as `X-Totp` and `body`: its status and JSON body.
+async fn call_totp(
     router: &Router,
     (method, uri): (Method, &str),
     host: Option<&str>,
     token: Option<&str>,
+    totp: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut request = Request::builder()
@@ -102,8 +103,23 @@ async fn call(
     if let Some(token) = token {
         request = request.header(AUTHORIZATION, format!("Bearer {token}"));
     }
+    if let Some(totp) = totp {
+        request = request.header("x-totp", totp);
+    }
     let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
     send(router, request.body(body).expect("a request")).await
+}
+
+/// `method uri` through `router` with `host` as `Host`, `token` as the
+/// bearer and `body`: its status and JSON body.
+async fn call(
+    router: &Router,
+    uri: (Method, &str),
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    call_totp(router, uri, host, token, None, body).await
 }
 
 /// Writes organization `org`'s `instance` setting as `name`, through the
@@ -184,14 +200,74 @@ async fn session(router: &Router, host: Option<&str>, email: &str) -> String {
     body["token"].as_str().expect("a token").to_owned()
 }
 
-/// A session key `id` signs with `secret` (its `his/…` text), holding every
-/// scope, as a client of the key makes one.
-fn key_session(id: &str, secret: &str) -> String {
+/// A session key `id` signs with `secret` (its `his/…` text), holding
+/// `scopes`, as a client of the key makes one.
+fn key_session_with(id: &str, secret: &str, scopes: &str) -> String {
     let client = Client::Key(id.to_owned());
-    let scopes = "com.hashinbox".parse().expect("scopes");
+    let scopes = scopes.parse().expect("scopes");
     let id = SessionId::new().expect("an id");
     let now = crate::usecase::now().div_euclid(1000);
     Claimed::new(client, id, None, scopes, now, 600).to_jwt(secret.as_bytes())
+}
+
+/// A session key `id` signs with `secret` (its `his/…` text), holding every
+/// scope, as a client of the key makes one.
+fn key_session(id: &str, secret: &str) -> String {
+    key_session_with(id, secret, "com.hashinbox")
+}
+
+/// Creates a key on `host` with `token` and returns a session it signed
+/// holding `scopes`.
+async fn issue_key(router: &Router, host: &str, token: &str, scopes: &str) -> String {
+    let new = Some(json!({"name": "backend"}));
+    let (status, created) = call(
+        router,
+        (Method::POST, "/v1/user/keys"),
+        Some(host),
+        Some(token),
+        new,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["key"]["id"].as_str().expect("a key id");
+    let secret = created["secret"].as_str().expect("a secret");
+    key_session_with(id, secret, scopes)
+}
+
+/// Turns two-factor on for `user_id` on `host` with `token`, returning its
+/// TOTP secret and the confirmed step.
+async fn confirm_two_factor(
+    router: &Router,
+    db: &crate::db::Db,
+    host: &str,
+    token: &str,
+    user_id: &str,
+) -> (Vec<u8>, i64) {
+    let (status, started) = call(
+        router,
+        (Method::POST, "/v1/user/2fa"),
+        Some(host),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let row = dsql::with_conn(db, async |c| user_2fa::db::get(c, user_id).await)
+        .await
+        .expect("a pending two-factor");
+    let step = crate::usecase::now().div_euclid(1000) / totp::STEP;
+    let code = totp::code(&row.secret, step);
+    let (status, body) = call_totp(
+        router,
+        (Method::POST, "/v1/user/2fa/confirm"),
+        Some(host),
+        Some(token),
+        Some(&code),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    (row.secret, step)
 }
 
 /// `GET /v1/user` on `host` with `token`: its status and the user.
@@ -522,7 +598,7 @@ async fn a_session_and_a_login_belong_to_one_organization() {
     let (router, state, _directory) = app().await;
     let (a, b) = two_orgs(&state.db).await;
     let alice = member(&state.db, &a, "alice@example.com", "com.hashinbox").await;
-    join(&state.db, &b, &alice, "com.hashinbox.users:read").await;
+    join(&state.db, &b, &alice, "com.hashinbox.users.keys").await;
     member(&state.db, &a, "bob@example.com", "com.hashinbox").await;
 
     // A user of two organizations logs in on each host, and holds on each
@@ -534,7 +610,7 @@ async fn a_session_and_a_login_belong_to_one_organization() {
     assert_eq!(read["scopes"], packed("com.hashinbox"));
     let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
     assert_eq!(status, StatusCode::OK, "{read}");
-    assert_eq!(read["scopes"], packed("com.hashinbox.users:read"));
+    assert_eq!(read["scopes"], packed("com.hashinbox.users.keys"));
     assert_eq!(read["id"], json!(alice.id));
 
     // A session of one organization is none of another, for a user of both
@@ -557,14 +633,26 @@ async fn a_session_and_a_login_belong_to_one_organization() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "host={host:?}: {read}");
     }
 
-    // Logging out everywhere ends the sessions of that organization only.
+    // Logging out everywhere ends the user's and its keys' sessions in
+    // that organization only; the user's and its keys' sessions in another
+    // keep working.
+    let key_a = issue_key(&router, A_HOST, &in_a, "com.hashinbox").await;
+    let key_b = issue_key(&router, B_HOST, &in_b, "com.hashinbox.users.keys").await;
+    for (host, token) in [(A_HOST, &key_a), (B_HOST, &key_b)] {
+        let (status, read) = whoami(&router, Some(host), token).await;
+        assert_eq!(status, StatusCode::OK, "{host}: {read}");
+    }
     let everywhere = (Method::DELETE, "/v1/session?all=true");
     let (status, body) = call(&router, everywhere, Some(A_HOST), Some(&in_a), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, _) = whoami(&router, Some(A_HOST), &in_a).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
-    assert_eq!(status, StatusCode::OK, "{read}");
+    for token in [&in_a, &key_a] {
+        let (status, _) = whoami(&router, Some(A_HOST), token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for token in [&in_b, &key_b] {
+        let (status, read) = whoami(&router, Some(B_HOST), token).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -575,6 +663,12 @@ async fn a_new_password_ends_the_sessions_of_every_organization() {
     join(&state.db, &b, &carol, "com.hashinbox").await;
     let in_a = session(&router, Some(A_HOST), "carol@example.com").await;
     let in_b = session(&router, Some(B_HOST), "carol@example.com").await;
+    let key_a = issue_key(&router, A_HOST, &in_a, "com.hashinbox").await;
+    let key_b = issue_key(&router, B_HOST, &in_b, "com.hashinbox").await;
+    for (host, token) in [(A_HOST, &key_a), (B_HOST, &key_b)] {
+        let (status, read) = whoami(&router, Some(host), token).await;
+        assert_eq!(status, StatusCode::OK, "{host}: {read}");
+    }
 
     let password = Some(json!({"password": "another long password"}));
     let uri = (Method::PUT, "/v1/user");
@@ -582,7 +676,12 @@ async fn a_new_password_ends_the_sessions_of_every_organization() {
     assert_eq!(status, StatusCode::OK, "{fresh}");
     let fresh = fresh["token"].as_str().expect("a fresh session");
 
-    for (host, token) in [(A_HOST, in_a.as_str()), (B_HOST, in_b.as_str())] {
+    for (host, token) in [
+        (A_HOST, in_a.as_str()),
+        (B_HOST, in_b.as_str()),
+        (A_HOST, key_a.as_str()),
+        (B_HOST, key_b.as_str()),
+    ] {
         let (status, read) = whoami(&router, Some(host), token).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}: {read}");
     }
@@ -591,6 +690,53 @@ async fn a_new_password_ends_the_sessions_of_every_organization() {
     assert_eq!(status, StatusCode::OK, "{read}");
     let (status, read) = whoami(&router, Some(A_HOST), fresh).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_two_factor_off_ends_the_sessions_of_every_organization() {
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    let carol = member(&state.db, &a, "carol@example.com", "com.hashinbox").await;
+    join(&state.db, &b, &carol, "com.hashinbox").await;
+    let in_a = session(&router, Some(A_HOST), "carol@example.com").await;
+    let in_b = session(&router, Some(B_HOST), "carol@example.com").await;
+    let key_a = issue_key(&router, A_HOST, &in_a, "com.hashinbox").await;
+    let key_b = issue_key(&router, B_HOST, &in_b, "com.hashinbox").await;
+    let (secret, step) = confirm_two_factor(&router, &state.db, A_HOST, &in_a, &carol.id).await;
+
+    for (host, token) in [
+        (A_HOST, in_a.as_str()),
+        (B_HOST, in_b.as_str()),
+        (A_HOST, key_a.as_str()),
+        (B_HOST, key_b.as_str()),
+    ] {
+        let (status, read) = whoami(&router, Some(host), token).await;
+        assert_eq!(status, StatusCode::OK, "{host}: {read}");
+    }
+
+    let code = totp::code(&secret, step + 1);
+    let (status, body) = call_totp(
+        &router,
+        (Method::DELETE, "/v1/user/2fa"),
+        Some(A_HOST),
+        Some(&in_a),
+        Some(&code),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    for (host, token) in [
+        (A_HOST, in_a.as_str()),
+        (B_HOST, in_b.as_str()),
+        (A_HOST, key_a.as_str()),
+        (B_HOST, key_b.as_str()),
+    ] {
+        let (status, read) = whoami(&router, Some(host), token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}: {read}");
+    }
+    let kept = dsql::with_conn(&state.db, async |c| user_2fa::db::get(c, &carol.id).await).await;
+    assert!(kept.is_err(), "two-factor was not turned off");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -979,9 +1125,47 @@ async fn a_recovery_passphrase_changes_a_login_in_the_default_organization_only(
         let (status, body) = call(&router, uri, Some(A_HOST), Some(&recovered), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
     }
-    session(&router, Some(A_HOST), "alice@example.com").await;
+    let by_password = session(&router, Some(A_HOST), "alice@example.com").await;
     let started = dsql::with_conn(&state.db, async |c| user_2fa::db::get(c, &alice.id).await).await;
     assert!(started.is_err(), "a two-factor was started");
+
+    // Once two-factor is on, a passphrase session outside the default
+    // organization is still refused even with a valid code, leaving the
+    // two-factor kept and the code unused.
+    let (secret, step) =
+        confirm_two_factor(&router, &state.db, A_HOST, &by_password, &alice.id).await;
+    let fresh = totp::code(&secret, step + 1);
+    for uri in [
+        (Method::POST, "/v1/user/2fa/confirm"),
+        (Method::DELETE, "/v1/user/2fa"),
+    ] {
+        let (method, path) = uri.clone();
+        let (status, body) = call_totp(
+            &router,
+            uri,
+            Some(A_HOST),
+            Some(&recovered),
+            Some(&fresh),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    let kept = dsql::with_conn(&state.db, async |c| user_2fa::db::get(c, &alice.id).await)
+        .await
+        .expect("two-factor kept");
+    assert!(kept.confirmed_at.is_some());
+    assert_eq!(kept.last_step, Some(step), "the code was used");
+    let (status, body) = call_totp(
+        &router,
+        (Method::DELETE, "/v1/user/2fa"),
+        Some(A_HOST),
+        Some(&by_password),
+        Some(&fresh),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     // In the default organization (a self-hosted install) it recovers a
     // login, as before.
