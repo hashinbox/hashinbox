@@ -28,12 +28,15 @@ use super::support::{
 use crate::{
     api::{self, AppState, middleware::OrgMiddleware},
     models::{
-        Client, Json as DbJson, Organization, User,
+        Client, Json as DbJson, Organization, Session, User,
         organization::{self, CATCH_ALL, OrgId},
         session::{Claimed, SessionId},
         setting, user, user_2fa, user_key,
     },
-    usecase::users::{self, NewUser},
+    usecase::{
+        sessions::reason,
+        users::{self, NewUser},
+    },
 };
 
 /// The host of organization `a` ([`two_orgs`]).
@@ -1232,51 +1235,168 @@ async fn invalidation_never_moves_backwards() {
     .await
     .expect("invalidated");
 
-    let (in_a, in_b, kept_key) = dsql::with_conn(&db, async |c| {
-        Ok::<_, error::Error>((
-            user::db::get(c, &a, &alice.id).await?,
-            user::db::get(c, &b, &alice.id).await?,
-            user_key::db::get(c, &a, &key.id).await?,
-        ))
+    let read_back = async || {
+        dsql::with_conn(&db, async |c| {
+            Ok::<_, error::Error>((
+                user::db::get(c, &a, &alice.id).await?.invalidated_at,
+                user::db::get(c, &b, &alice.id).await?.invalidated_at,
+                user_key::db::get(c, &a, &key.id).await?.invalidated_at,
+            ))
+        })
+        .await
+        .expect("read back")
+    };
+    assert_eq!(read_back().await, (Some(2_000), Some(2_000), Some(2_000)));
+
+    // Later timestamps still advance `invalidated_at` (per-org, all-org,
+    // and key).
+    dsql::with_conn(&db, async |c| {
+        assert_eq!(user::db::invalidate(c, &a, &alice.id, 3_000).await?, 1);
+        assert_eq!(
+            user_key::db::invalidate(c, &a, &alice.id, &key.id, 3_000).await?,
+            1
+        );
+        Ok::<_, error::Error>(())
     })
     .await
-    .expect("read back");
-    assert_eq!(in_a.invalidated_at, Some(2_000));
-    assert_eq!(in_b.invalidated_at, Some(2_000));
-    assert_eq!(kept_key.invalidated_at, Some(2_000));
+    .expect("advanced per org");
+    assert_eq!(read_back().await, (Some(3_000), Some(2_000), Some(3_000)));
+
+    dsql::with_conn(&db, async |c| {
+        assert_eq!(user::db::invalidate_all(c, &alice.id, 4_000).await?, 2);
+        Ok::<_, error::Error>(())
+    })
+    .await
+    .expect("advanced all orgs");
+    assert_eq!(read_back().await, (Some(4_000), Some(4_000), Some(3_000)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_duplicate_email_rolls_back_the_whole_write() {
+async fn a_duplicate_email_or_second_root_rolls_back_the_whole_write() {
     let (db, _directory) = fresh().await;
     let (a, b) = two_orgs(&db).await;
     member(&db, &a, "taken@example.com", "com.hashinbox").await;
-    let duplicate = User::new(
-        b.clone(),
-        "taken@example.com".to_owned(),
-        "Dup".to_owned(),
-        None,
-        "com.hashinbox".parse().expect("scopes"),
-        1,
-    )
-    .expect("a user");
+    let new = |org: &OrgId, email: &str| {
+        User::new(
+            org.clone(),
+            email.to_owned(),
+            "Dup".to_owned(),
+            None,
+            "com.hashinbox".parse().expect("scopes"),
+            1,
+        )
+        .expect("a user")
+    };
+    let duplicate = new(&b, "taken@example.com");
+    let second_root = new(&a, "other@example.com");
     let written = setting::writable("instance", json!("ShouldRollBack")).expect("a setting");
 
     // Returning `Err` from `users::insert` makes `dsql::begin` roll back
-    // earlier writes in the same transaction on both SQLite and Postgres.
-    let err = dsql::with_conn(&db, async |c| {
-        dsql::begin(c, async |tx| {
-            setting::write(tx, &b, &written, 1).await?;
-            users::insert(tx, &duplicate, false).await
+    // earlier writes in the same transaction on both SQLite and Postgres:
+    // both on a duplicate email and on a second root in an organization
+    // that already has a user.
+    for (org, user, root) in [(&b, &duplicate, false), (&a, &second_root, true)] {
+        let err = dsql::with_conn(&db, async |c| {
+            dsql::begin(c, async |tx| {
+                setting::write(tx, org, &written, 1).await?;
+                users::insert(tx, user, root).await
+            })
+            .await
         })
         .await
+        .expect_err("conflicting insert must fail");
+        assert_eq!(err.kind, error::Kind::AlreadyExists);
+
+        let instance = dsql::with_conn(&db, async |c| setting::instance(c, org).await)
+            .await
+            .expect("read setting");
+        assert_eq!(instance, "hashinbox");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_password_rejects_a_session_ended_while_hashing() {
+    let (db, _directory) = fresh().await;
+    let (a, b) = two_orgs(&db).await;
+    let alice = member(&db, &a, "alice@example.com", "com.hashinbox").await;
+    join(&db, &b, &alice, "com.hashinbox").await;
+    let old_hash = alice.password_hash.clone();
+
+    let claims = Claimed::new(
+        Client::User(alice.id.clone()),
+        SessionId::new().expect("an id"),
+        Some(alice.id.clone()),
+        alice.scopes.clone(),
+        1_000,
+        600,
+    );
+    let stale_session = Session {
+        claims,
+        user: alice.clone(),
+        key: None,
+    };
+
+    let assert_rejected = async || {
+        let err = users::save_password(&db, &stale_session, "new-hash")
+            .await
+            .expect_err("stale session must be rejected");
+        assert_eq!(err.kind, error::Kind::Unauthenticated);
+        assert_eq!(err.reason.as_deref(), Some(reason::SESSION_EXPIRED));
+        let in_b = dsql::with_conn(&db, async |c| user::db::get(c, &b, &alice.id).await)
+            .await
+            .expect("alice in b");
+        assert_eq!(in_b.password_hash, old_hash);
+        assert_eq!(in_b.invalidated_at, None);
+    };
+
+    // 1. Disabled in org A before commit.
+    dsql::with_conn(&db, async |c| {
+        user::db::update_disabled_at(c, &a, &alice.id, Some(2_000)).await
     })
     .await
-    .expect_err("duplicate email must fail");
-    assert_eq!(err.kind, error::Kind::AlreadyExists);
+    .expect("disabled");
+    assert_rejected().await;
+    dsql::with_conn(&db, async |c| {
+        user::db::update_disabled_at(c, &a, &alice.id, None).await
+    })
+    .await
+    .expect("enabled");
 
-    let instance = dsql::with_conn(&db, async |c| setting::instance(c, &b).await)
+    // 2. Invalidated in org A before commit.
+    dsql::with_conn(&db, async |c| {
+        user::db::invalidate(c, &a, &alice.id, 1_000_000).await
+    })
+    .await
+    .expect("invalidated");
+    assert_rejected().await;
+
+    // 3. Membership removed in org A.
+    let mut conn = db.conn().await.expect("a connection");
+    conn.batch_execute(&format!(
+        "DELETE FROM organization_user WHERE org_id = 'a' AND user_id = '{}'",
+        alice.id
+    ))
+    .await
+    .expect("deleted membership");
+    drop(conn);
+    assert_rejected().await;
+
+    // 4. Membership recreated with a fresh secret (ABA).
+    let recreated = join(&db, &a, &alice, "com.hashinbox").await;
+    assert_rejected().await;
+
+    // 5. A session bound to the current membership still commits and
+    // invalidates every organization.
+    let live_session = Session {
+        user: recreated,
+        ..stale_session
+    };
+    let at = users::save_password(&db, &live_session, "new-hash")
         .await
-        .expect("read setting");
-    assert_eq!(instance, "hashinbox");
+        .expect("live session commits");
+    let in_b = dsql::with_conn(&db, async |c| user::db::get(c, &b, &alice.id).await)
+        .await
+        .expect("alice in b");
+    assert_eq!(in_b.password_hash.as_deref(), Some("new-hash"));
+    assert_eq!(in_b.invalidated_at, Some(at));
 }

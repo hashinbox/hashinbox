@@ -1,7 +1,7 @@
 //! Users (design 096), what `/v1/users`, `/v1/user` and the bootstrap
 //! share: a user asked for, built (its password hashed) and kept (the root
 //! only while no user exists), whether the root exists (cached once true),
-//! and a two-factor code used.
+//! a password saved and a two-factor code used.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,7 +17,8 @@ use super::{
 };
 use crate::{
     auth,
-    models::{User, User2fa, organization::OrgId, user, user_2fa},
+    db::Db,
+    models::{Session, User, User2fa, organization::OrgId, user, user_2fa},
 };
 
 /// A user asked for: `POST /v1/users`.
@@ -167,4 +168,39 @@ pub(crate) async fn use_code(conn: &mut Conn, user: &User, code: String) -> Resu
         "the code is wrong, or used already"
     );
     Ok(row)
+}
+
+/// Writes `hash` and invalidates every organization's sessions of `session`'s
+/// user in one transaction, returning the invalidation timestamp (Unix ms).
+/// Re-checks the user's membership and secret inside the transaction so a
+/// user disabled, removed, recreated or logged out while hashing cannot
+/// change the shared password or end another organization's sessions.
+///
+/// # Errors
+///
+/// Unauthenticated, `session_expired`, when the session is no longer
+/// accepted; the store.
+pub(crate) async fn save_password(db: &Db, session: &Session, hash: &str) -> Result<i64, Error> {
+    let user = &session.user;
+    dsql::with_conn(db, async |c| {
+        dsql::begin(c, async |tx| {
+            let current = user::db::get(tx, &user.org_id, &user.id).await.optional()?;
+            let still_ok = current.is_some_and(|current| {
+                current.session_secret == user.session_secret
+                    && current.accepts(&session.claims, None)
+            });
+            ensure!(
+                still_ok,
+                Unauthenticated,
+                reason = reason::SESSION_EXPIRED,
+                "the session expired or was ended: log in again"
+            );
+            let at = now();
+            user::db::update_password_hash(tx, &user.id, hash).await?;
+            user::db::invalidate_all(tx, &user.id, at).await?;
+            Ok::<_, Error>(at)
+        })
+        .await
+    })
+    .await
 }
