@@ -1,9 +1,10 @@
 //! Organizations: `organization` schema checks, domain lookup, `OrgMiddleware`
 //! host matching (RFC 9112 authority-first order), and infrastructure route
 //! exemption (`/health`, `/openapi.json`); settings and the recovery
-//! passphrase kept per organization.
+//! passphrase kept per organization; a user in several organizations, its
+//! scopes, its sessions and its logins each organization's own.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -13,6 +14,7 @@ use axum::{
 };
 use crypto::mnemonic::Mnemonic;
 use dsql::prelude::SimpleAsyncConnection as _;
+use error::ResultExt as _;
 use http_body_util::BodyExt as _;
 use httpio::middleware::Middleware as _;
 use serde_json::{Value, json};
@@ -26,11 +28,19 @@ use super::support::{
 use crate::{
     api::{self, AppState, middleware::OrgMiddleware},
     models::{
-        Json as DbJson, Organization,
+        Json as DbJson, Organization, User,
         organization::{self, CATCH_ALL, OrgId},
-        setting,
+        setting, user,
     },
+    usecase::users::{self, NewUser},
 };
+
+/// The host of organization `a` ([`two_orgs`]).
+const A_HOST: &str = "a.hashinbox.cloud";
+/// The host of organization `b`.
+const B_HOST: &str = "b.hashinbox.cloud";
+/// The password [`member`] gives a user.
+const PASSWORD: &str = "a long password";
 
 /// Builds `AppState` and `api::router` over a seeded database.
 async fn app() -> (Router, Arc<AppState>, tempfile::TempDir) {
@@ -102,6 +112,81 @@ async fn name_org(db: &crate::db::Db, org: &OrgId, name: &str) {
     dsql::with_conn(db, async |c| setting::write(c, org, &written, 1).await)
         .await
         .expect("written");
+}
+
+/// Organizations `a` (on [`A_HOST`]) and `b` (on [`B_HOST`]), kept beside the
+/// seeded default one: their ids.
+async fn two_orgs(db: &crate::db::Db) -> (OrgId, OrgId) {
+    insert_org(db, "a", A_HOST).await;
+    insert_org(db, "b", B_HOST).await;
+    let id = |id: &str| OrgId::parse(id).expect("valid org id");
+    (id("a"), id("b"))
+}
+
+/// A new user of organization `org` holding `scopes` there, its password
+/// [`PASSWORD`], kept as `POST /v1/users` keeps one.
+async fn member(db: &crate::db::Db, org: &OrgId, email: &str, scopes: &str) -> User {
+    let new = NewUser::new(email, email, Some(PASSWORD.to_owned()), None);
+    let scopes = scopes.parse().expect("scopes");
+    let user = users::user_of(new, scopes, org.clone())
+        .await
+        .expect("a user");
+    dsql::with_conn(db, async |c| {
+        dsql::begin(c, async |tx| users::insert(tx, &user, false).await).await
+    })
+    .await
+    .expect("a write")
+    .expect("a new user");
+    user
+}
+
+/// `user` put in organization `org` too, holding `scopes` there: no route
+/// does it yet.
+async fn join(db: &crate::db::Db, org: &OrgId, user: &User, scopes: &str) -> User {
+    let member = User {
+        org_id: org.clone(),
+        scopes: scopes.parse().expect("scopes"),
+        session_secret: crypto::random::<32>().expect("random").to_vec(),
+        invalidated_at: None,
+        disabled_at: None,
+        ..user.clone()
+    };
+    dsql::with_conn(db, async |c| user::db::insert_member(c, &member).await)
+        .await
+        .expect("a member");
+    member
+}
+
+/// `scopes` (space-separated) as JSON shows them: packed.
+fn packed(scopes: &str) -> Value {
+    let scopes: scope::Scopes = scopes.parse().expect("scopes");
+    json!(scopes.pack())
+}
+
+/// A login of `email` with [`PASSWORD`] on `host`: its status and body.
+async fn login(router: &Router, host: Option<&str>, email: &str) -> (StatusCode, Value) {
+    let body = json!({"email": email, "password": PASSWORD});
+    call(
+        router,
+        (Method::POST, "/v1/session"),
+        host,
+        None,
+        Some(body),
+    )
+    .await
+}
+
+/// The session `email` logs in with on `host`.
+async fn session(router: &Router, host: Option<&str>, email: &str) -> String {
+    let (status, body) = login(router, host, email).await;
+    assert_eq!(status, StatusCode::CREATED, "{email} on {host:?}: {body}");
+    body["token"].as_str().expect("a token").to_owned()
+}
+
+/// `GET /v1/user` on `host` with `token`: its status and the user.
+async fn whoami(router: &Router, host: Option<&str>, token: &str) -> (StatusCode, Value) {
+    let (status, body) = call(router, (Method::GET, "/v1/user"), host, Some(token), None).await;
+    (status, body["user"].clone())
 }
 
 /// Looks up `host` (or `*` when `None`) and picks exact over `*`.
@@ -419,4 +504,330 @@ async fn a_setting_needs_its_organization_and_keeps_it_from_deletion() {
     .await
     .expect("the setting dropped");
     assert_eq!(delete().await.expect("deleted"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_and_a_login_belong_to_one_organization() {
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    let alice = member(&state.db, &a, "alice@example.com", "com.hashinbox").await;
+    join(&state.db, &b, &alice, "com.hashinbox.users:read").await;
+    member(&state.db, &a, "bob@example.com", "com.hashinbox").await;
+
+    // A user of two organizations logs in on each host, and holds on each
+    // what that organization gave it.
+    let in_a = session(&router, Some(A_HOST), "alice@example.com").await;
+    let in_b = session(&router, Some(B_HOST), "alice@example.com").await;
+    let (status, read) = whoami(&router, Some(A_HOST), &in_a).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["scopes"], packed("com.hashinbox"));
+    let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["scopes"], packed("com.hashinbox.users:read"));
+    assert_eq!(read["id"], json!(alice.id));
+
+    // A session of one organization is none of another, for a user of both
+    // too.
+    for (host, token) in [(Some(B_HOST), &in_a), (Some(A_HOST), &in_b), (None, &in_a)] {
+        let (status, read) = whoami(&router, host, token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "host={host:?}: {read}");
+    }
+
+    // A user of one organization does not log in on another's host, and its
+    // session is refused there.
+    for host in [Some(B_HOST), None] {
+        let (status, body) = login(&router, host, "bob@example.com").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "host={host:?}: {body}");
+        assert_eq!(body["reason"], json!("wrong_credentials"));
+    }
+    let bob = session(&router, Some(A_HOST), "bob@example.com").await;
+    for host in [Some(B_HOST), None] {
+        let (status, read) = whoami(&router, host, &bob).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "host={host:?}: {read}");
+    }
+
+    // Logging out everywhere ends the sessions of that organization only.
+    let everywhere = (Method::DELETE, "/v1/session?all=true");
+    let (status, body) = call(&router, everywhere, Some(A_HOST), Some(&in_a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = whoami(&router, Some(A_HOST), &in_a).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_ends_the_sessions_of_every_organization() {
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    let carol = member(&state.db, &a, "carol@example.com", "com.hashinbox").await;
+    join(&state.db, &b, &carol, "com.hashinbox").await;
+    let in_a = session(&router, Some(A_HOST), "carol@example.com").await;
+    let in_b = session(&router, Some(B_HOST), "carol@example.com").await;
+
+    let password = Some(json!({"password": "another long password"}));
+    let uri = (Method::PUT, "/v1/user");
+    let (status, fresh) = call(&router, uri, Some(B_HOST), Some(&in_b), password).await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let fresh = fresh["token"].as_str().expect("a fresh session");
+
+    for (host, token) in [(A_HOST, in_a.as_str()), (B_HOST, in_b.as_str())] {
+        let (status, read) = whoami(&router, Some(host), token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}: {read}");
+    }
+    // The fresh session is the organization's it was asked in.
+    let (status, read) = whoami(&router, Some(B_HOST), fresh).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let (status, read) = whoami(&router, Some(A_HOST), fresh).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn users_are_listed_and_changed_in_their_own_organization() {
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    member(&state.db, &a, "root-a@example.com", "com.hashinbox").await;
+    let root_b = member(&state.db, &b, "root-b@example.com", "com.hashinbox").await;
+    let carol = member(
+        &state.db,
+        &a,
+        "carol@example.com",
+        "com.hashinbox.wallets:read",
+    )
+    .await;
+    join(&state.db, &b, &carol, "com.hashinbox.users:read").await;
+    let in_a = session(&router, Some(A_HOST), "root-a@example.com").await;
+    let in_b = session(&router, Some(B_HOST), "root-b@example.com").await;
+
+    // Each organization lists its own users, each with its scopes there.
+    let listed = async |host: &str, token: &str| {
+        let (status, body) = call(
+            &router,
+            (Method::GET, "/v1/users"),
+            Some(host),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{host}: {body}");
+        let users = body["users"].as_array().expect("users").clone();
+        let mut emails: Vec<String> = users
+            .iter()
+            .map(|user| user["email"].as_str().expect("an email").to_owned())
+            .collect();
+        emails.sort();
+        let carol = users
+            .iter()
+            .find(|user| user["email"] == json!("carol@example.com"));
+        (emails, carol.expect("carol")["scopes"].clone())
+    };
+    let (emails, scopes) = listed(A_HOST, &in_a).await;
+    assert_eq!(emails, ["carol@example.com", "root-a@example.com"]);
+    assert_eq!(scopes, packed("com.hashinbox.wallets:read"));
+    let (emails, scopes) = listed(B_HOST, &in_b).await;
+    assert_eq!(emails, ["carol@example.com", "root-b@example.com"]);
+    assert_eq!(scopes, packed("com.hashinbox.users:read"));
+
+    // A user of another organization is no user here: not changed, by an
+    // empty change either, and not added.
+    let other = format!("/v1/users/{}", root_b.id);
+    for change in [json!({"disabled": true}), json!({})] {
+        let uri = (Method::PATCH, other.as_str());
+        let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), Some(change)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    for password in [Some(PASSWORD), None] {
+        let mut new = json!({"email": "root-b@example.com", "name": "taken"});
+        if let Some(password) = password {
+            new["password"] = json!(password);
+        }
+        let uri = (Method::POST, "/v1/users");
+        let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), Some(new)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!body.to_string().contains(&root_b.id), "{body}");
+    }
+    let kept = dsql::with_conn(&state.db, async |c| user::db::get(c, &a, &root_b.id).await).await;
+    assert!(kept.is_err(), "a user of b was put in a");
+
+    // A change is the organization's: its scopes and its being disabled
+    // there, not in the user's other organization.
+    let change = json!({"scopes": packed("com.hashinbox.triggers:read"), "disabled": true});
+    let uri = format!("/v1/users/{}", carol.id);
+    let uri = (Method::PATCH, uri.as_str());
+    let (status, changed) = call(&router, uri, Some(A_HOST), Some(&in_a), Some(change)).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["scopes"], packed("com.hashinbox.triggers:read"));
+    let (status, body) = login(&router, Some(A_HOST), "carol@example.com").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let carol_in_b = session(&router, Some(B_HOST), "carol@example.com").await;
+    let (status, read) = whoami(&router, Some(B_HOST), &carol_in_b).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["scopes"], packed("com.hashinbox.users:read"));
+    assert_eq!(read["disabled_at"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_default_organization_is_set_up_by_its_first_visitor() {
+    let (router, state, _directory) = app().await;
+    two_orgs(&state.db).await;
+    let version = async |host: Option<&str>| {
+        let (status, version) = call(&router, (Method::GET, "/v1/version"), host, None, None).await;
+        assert_eq!(status, StatusCode::OK, "host={host:?}: {version}");
+        version
+    };
+    let root = json!({"email": ROOT_EMAIL, "name": "root", "password": ROOT_PASSWORD});
+    let users = (Method::POST, "/v1/users");
+
+    // An organization with no user, other than the default one, asks for no
+    // setup and takes no user from a caller without a session.
+    assert_eq!(version(Some(A_HOST)).await.get("missing_root"), None);
+    let (status, body) = call(
+        &router,
+        users.clone(),
+        Some(A_HOST),
+        None,
+        Some(root.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // The default one does, once: nothing of the refused call was kept, or
+    // its email would be taken.
+    assert_eq!(version(None).await["missing_root"], json!(true));
+    let (status, created) = call(&router, users.clone(), None, None, Some(root.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(version(None).await.get("missing_root"), None);
+    let (status, body) = call(&router, users, Some(A_HOST), None, Some(root)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_given_to_another_organization_ends_the_sessions_made_on_it() {
+    const MOVED: &str = "moved.hashinbox.cloud";
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    let alice = member(&state.db, &a, "alice@example.com", "com.hashinbox").await;
+    join(&state.db, &b, &alice, "com.hashinbox").await;
+    member(&state.db, &a, "bob@example.com", "com.hashinbox").await;
+    let alice = session(&router, Some(A_HOST), "alice@example.com").await;
+    let bob = session(&router, Some(A_HOST), "bob@example.com").await;
+
+    // `a` moves to another host and `b` takes the one the sessions were made
+    // on.
+    dsql::with_conn(&state.db, async |c| {
+        organization::db::update_domain(c, &a, MOVED).await?;
+        organization::db::update_domain(c, &b, "old-b.hashinbox.cloud").await?;
+        organization::db::update_domain(c, &b, A_HOST).await
+    })
+    .await
+    .expect("moved");
+
+    // On the old host they are sessions of another organization: refused,
+    // for a user of both too. On the new host of `a` they still are its.
+    for token in [&alice, &bob] {
+        let (status, read) = whoami(&router, Some(A_HOST), token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{read}");
+        let (status, read) = whoami(&router, Some(MOVED), token).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_of_an_organization_needs_both_and_keeps_both() {
+    let (db, _directory) = fresh().await;
+    insert_org(&db, "a", A_HOST).await;
+    let a = OrgId::parse("a").expect("valid org id");
+    let scopes: scope::Scopes = "com.hashinbox".parse().expect("scopes");
+    let new = |org: &OrgId, email: &str| {
+        User::new(
+            org.clone(),
+            email.to_owned(),
+            "A user".to_owned(),
+            None,
+            scopes.clone(),
+            1,
+        )
+        .expect("a user")
+    };
+    let alice = new(&a, "alice@example.com");
+    dsql::with_conn(&db, async |c| {
+        user::db::insert(c, &alice).await?;
+        user::db::insert_member(c, &alice).await
+    })
+    .await
+    .expect("alice in a");
+
+    // A user of an unknown organization, an unknown user of an organization,
+    // or a user twice in one is refused.
+    let unknown = OrgId::parse("nope").expect("valid org id");
+    let nowhere = User {
+        org_id: unknown,
+        ..alice.clone()
+    };
+    let nobody = new(&a, "nobody@example.com");
+    for member in [&nowhere, &nobody, &alice] {
+        let kept = dsql::with_conn(&db, async |c| user::db::insert_member(c, member).await).await;
+        assert!(kept.is_err(), "kept {} in {}", member.email, member.org_id);
+    }
+
+    // An organization that still has a user, and a user still in an
+    // organization, is not deleted.
+    let deleted = dsql::with_conn(&db, async |c| organization::db::delete(c, &a).await).await;
+    assert!(deleted.is_err(), "an organization with a user was deleted");
+    let mut conn = db.conn().await.expect("a connection");
+    let person = format!("DELETE FROM \"user\" WHERE id = '{}'", alice.id);
+    assert!(
+        conn.batch_execute(&person).await.is_err(),
+        "a user of an organization was deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_organizations_adding_one_new_email_at_once_one_does() {
+    const EMAIL: &str = "new@example.com";
+    let (router, state, _directory) = app().await;
+    let (a, b) = two_orgs(&state.db).await;
+    member(&state.db, &a, "root-a@example.com", "com.hashinbox").await;
+    member(&state.db, &b, "root-b@example.com", "com.hashinbox").await;
+    let in_a = session(&router, Some(A_HOST), "root-a@example.com").await;
+    let in_b = session(&router, Some(B_HOST), "root-b@example.com").await;
+
+    let add = |host: &'static str, token: String| {
+        let router = router.clone();
+        tokio::spawn(async move {
+            let new = json!({"email": EMAIL, "name": "new", "password": PASSWORD});
+            let uri = (Method::POST, "/v1/users");
+            call(&router, uri, Some(host), Some(&token), Some(new)).await
+        })
+    };
+    let both = async { tokio::join!(add(A_HOST, in_a), add(B_HOST, in_b)) };
+    // A hang (two writers waiting on each other) fails here, not the run.
+    let (first, second) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("both answered");
+    let (first, second) = (first.expect("a task"), second.expect("a task"));
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} / {}",
+        first.1,
+        second.1
+    );
+
+    // One user, in the one organization that added it: the loser kept
+    // nothing, no user in no organization.
+    let (in_a, in_b) = dsql::with_conn(&state.db, async |c| {
+        let in_a = user::db::get_by_email(c, &a, EMAIL).await.optional()?;
+        let in_b = user::db::get_by_email(c, &b, EMAIL).await.optional()?;
+        Ok::<_, error::Error>((in_a, in_b))
+    })
+    .await
+    .expect("a read");
+    assert!(in_a.is_some() != in_b.is_some(), "{in_a:?} / {in_b:?}");
+    let winner = if in_a.is_some() { A_HOST } else { B_HOST };
+    session(&router, Some(winner), EMAIL).await;
 }

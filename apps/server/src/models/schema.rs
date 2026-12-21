@@ -369,9 +369,16 @@ diesel::table! {
         email -> Text,
         name -> Text,
         password_hash -> Nullable<Text>,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    organization_user (org_id, user_id) {
+        org_id -> Text,
+        user_id -> Text,
         scopes -> Text,
         session_secret -> Binary,
-        created_at -> BigInt,
         invalidated_at -> Nullable<BigInt>,
         disabled_at -> Nullable<BigInt>,
     }
@@ -421,6 +428,7 @@ diesel::joinable!(wallet_index -> wallet (wallet_id));
 diesel::joinable!(network_endpoint_route -> network_endpoint (endpoint_id));
 diesel::joinable!(network_endpoint_failure -> network_endpoint (endpoint_id));
 diesel::joinable!(user_key -> users (user_id));
+diesel::joinable!(organization_user -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     organization,
@@ -445,5 +453,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     transaction_with_legs,
     trigger_run_with_jobs,
     user_key,
-    users
+    users,
+    organization_user
 );

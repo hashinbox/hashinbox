@@ -74,17 +74,18 @@ impl Config {
     }
 }
 
-/// Whether a user exists, once `config` (`--config`'s text) has seeded an
-/// empty database: its root created and its settings kept in one write,
-/// logged. With a user, `config` is not read; without
-/// `config`, nothing changes.
+/// Whether the default organization has a user, once `config`
+/// (`--config`'s text) has seeded an empty database: its root created and
+/// its settings kept in one write, logged. With a user, `config` is not
+/// read; without `config`, nothing changes.
 ///
 /// # Errors
 ///
 /// Any problem with `config`, naming the field; nothing is written then.
 /// A config with no `root` while no user exists. The store.
 pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bool> {
-    let exists = user::db::any(&mut *db.conn().await?).await?;
+    let org = OrgId::default_org();
+    let exists = user::db::any(&mut *db.conn().await?, &org).await?;
     let Some(config) = config else {
         return Ok(exists);
     };
@@ -100,7 +101,9 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
     };
     let new = NewUser::new(&root.email, &root.name, Some(root.password.0), None);
     new.validate().context("config root")?;
-    let root = users::root_of(new).await.context("config root")?;
+    let root = users::root_of(new, org.clone())
+        .await
+        .context("config root")?;
     let keys: Vec<String> = settings.keys().cloned().collect();
     let mut written = Vec::with_capacity(settings.len());
     for (key, value) in settings {
@@ -110,7 +113,6 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
         written.push(setting.stored().await.with_context(context)?);
     }
     let (email, at) = (root.email.clone(), now());
-    let org = OrgId::default_org();
     let mut conn = db.conn().await?;
     dsql::begin(&mut conn, async |tx| {
         users::insert(tx, &root, true)

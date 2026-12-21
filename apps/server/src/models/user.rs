@@ -1,6 +1,7 @@
-//! `user`: a person or team owner (design 096), the widest scopes anything
-//! they issue (keys, sessions) may have; read by id on every
-//! authenticated request.
+//! `user`: a person or team owner (design 096), and `organization_user`:
+//! that person in one organization, with the widest scopes anything they
+//! issue there (keys, sessions) may have. A [`User`] is both, for one
+//! organization; read by organization and id on every authenticated request.
 
 use diesel::prelude::*;
 use scope::Scopes;
@@ -11,7 +12,8 @@ use error::{Error, ensure};
 use super::{
     UserKey,
     json::{PackedScopes, serialize_is_some, serialize_packed},
-    schema::users,
+    organization::OrgId,
+    schema::{organization_user, users},
     session::Claimed,
 };
 use crate::auth;
@@ -53,6 +55,10 @@ pub(crate) fn check_name(name: &str) -> Result<(), Error> {
 /// A user's id: a uuid v7. Its client id is `user/{id}`.
 pub(crate) type UserId = String;
 
+// A user in one organization: its `user` row and its `organization_user`
+// row there (its scopes, its session secret, `invalidated_at` and
+// `disabled_at` are that organization's). The doc comments of the struct
+// and of its shown fields are the API's descriptions, kept as they were.
 /// One `user` row. Its JSON shows neither the password hash (only whether
 /// it has one, `login`) nor the session secret.
 #[derive(Clone, Debug, Queryable, Selectable, Serialize, utoipa::ToSchema)]
@@ -60,6 +66,10 @@ pub(crate) type UserId = String;
 pub(crate) struct User {
     /// A uuid v7.
     pub(crate) id: UserId,
+    /// The organization it is read in; not shown.
+    #[diesel(select_expression = organization_user::org_id)]
+    #[serde(skip)]
+    pub(crate) org_id: OrgId,
     /// Its login, unique.
     pub(crate) email: String,
     /// Its name, as shown.
@@ -71,29 +81,35 @@ pub(crate) struct User {
     pub(crate) password_hash: Option<String>,
     /// The widest scopes it may issue, packed in JSON
     /// (`{"com.hashinbox": ["wallets:read"]}`).
+    #[diesel(select_expression = organization_user::scopes)]
     #[diesel(deserialize_as = PackedScopes)]
     #[serde(serialize_with = "serialize_packed")]
     #[schema(value_type = std::collections::BTreeMap<String, scope::Group>)]
     pub(crate) scopes: Scopes,
-    /// 32 random bytes signing its sessions (HS256); never shown.
+    /// 32 random bytes signing its sessions in the organization (HS256);
+    /// never shown. A session of another organization does not verify.
+    #[diesel(select_expression = organization_user::session_secret)]
     #[serde(skip)]
     pub(crate) session_secret: Vec<u8>,
     /// Unix ms.
     pub(crate) created_at: i64,
     /// Unix ms; every session issued in its second or before is refused.
+    #[diesel(select_expression = organization_user::invalidated_at)]
     pub(crate) invalidated_at: Option<i64>,
     /// Unix ms it was disabled: it, its keys and every session refused.
+    #[diesel(select_expression = organization_user::disabled_at)]
     pub(crate) disabled_at: Option<i64>,
 }
 
 impl User {
-    /// A new user, created at `now` (Unix ms): a uuid v7 id and a new
-    /// session secret.
+    /// A new user of organization `org_id`, created at `now` (Unix ms): a
+    /// uuid v7 id and a new session secret.
     ///
     /// # Errors
     ///
     /// When the OS gives no random bytes.
     pub(crate) fn new(
+        org_id: OrgId,
         email: String,
         name: String,
         password_hash: Option<String>,
@@ -102,6 +118,7 @@ impl User {
     ) -> error::Result<Self> {
         Ok(Self {
             id: uuid::Uuid::now_v7().to_string(),
+            org_id,
             email,
             name,
             password_hash,
@@ -136,42 +153,54 @@ impl dsql::Keyed for User {
     }
 }
 
-/// The `user` table's statements.
+/// The `user` and `organization_user` tables' statements.
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    /// Whether any user is kept (`SELECT EXISTS(SELECT 1 FROM "user")`).
-    pub(crate) async fn any(conn: &mut Conn) -> QueryResult<bool> {
-        diesel::select(diesel::dsl::exists(users::table.select(users::id)))
+    /// Whether organization `org` has any user.
+    pub(crate) async fn any(conn: &mut Conn, org: &OrgId) -> QueryResult<bool> {
+        let members = organization_user::table
+            .filter(organization_user::org_id.eq(org))
+            .select(organization_user::user_id);
+        diesel::select(diesel::dsl::exists(members))
             .get_result(conn)
             .await
     }
 
-    /// User `id`; not found unless kept.
-    pub(crate) async fn get(conn: &mut Conn, id: &str) -> QueryResult<User> {
-        users::table
-            .find(id)
+    /// User `id` in organization `org`; not found unless it is in it.
+    pub(crate) async fn get(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<User> {
+        organization_user::table
+            .find((org, id))
+            .inner_join(users::table)
             .select(User::as_select())
             .first(conn)
             .await
     }
 
-    /// The user whose login is `email`; not found unless kept.
-    pub(crate) async fn get_by_email(conn: &mut Conn, email: &str) -> QueryResult<User> {
-        users::table
+    /// The user of organization `org` whose login is `email`; not found
+    /// unless it is in it.
+    pub(crate) async fn get_by_email(
+        conn: &mut Conn,
+        org: &OrgId,
+        email: &str,
+    ) -> QueryResult<User> {
+        organization_user::table
+            .inner_join(users::table)
+            .filter(organization_user::org_id.eq(org))
             .filter(users::email.eq(email))
             .select(User::as_select())
             .first(conn)
             .await
     }
 
-    /// Keeps the new `user`.
+    /// Keeps the new person `user` is, in no organization yet
+    /// ([`insert_member`]).
     ///
     /// # Errors
     ///
-    /// A unique violation when its email is taken.
+    /// A unique violation when its email is taken, in any organization.
     pub(crate) async fn insert(conn: &mut Conn, user: &User) -> QueryResult<()> {
         diesel::insert_into(users::table)
             .values((
@@ -179,8 +208,6 @@ pub(crate) mod db {
                 users::email.eq(&user.email),
                 users::name.eq(&user.name),
                 users::password_hash.eq(&user.password_hash),
-                users::scopes.eq(PackedScopes(user.scopes.clone())),
-                users::session_secret.eq(&user.session_secret),
                 users::created_at.eq(user.created_at),
             ))
             .execute(conn)
@@ -188,60 +215,104 @@ pub(crate) mod db {
             .map(drop)
     }
 
-    /// At most `page.limit` users with an id after `page.after`, by id.
-    pub(crate) async fn find_page(conn: &mut Conn, page: Page<String>) -> QueryResult<Vec<User>> {
-        users::table
-            .filter(users::id.gt(page.after.unwrap_or_default()))
-            .order(users::id)
+    /// Keeps `user` as a user of its organization: its scopes and its
+    /// session secret there.
+    ///
+    /// # Errors
+    ///
+    /// A unique violation when it is in the organization already.
+    pub(crate) async fn insert_member(conn: &mut Conn, user: &User) -> QueryResult<()> {
+        diesel::insert_into(organization_user::table)
+            .values((
+                organization_user::org_id.eq(&user.org_id),
+                organization_user::user_id.eq(&user.id),
+                organization_user::scopes.eq(PackedScopes(user.scopes.clone())),
+                organization_user::session_secret.eq(&user.session_secret),
+            ))
+            .execute(conn)
+            .await
+            .map(drop)
+    }
+
+    /// At most `page.limit` users of organization `org` with an id after
+    /// `page.after`, by id.
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
+        org: &OrgId,
+        page: Page<String>,
+    ) -> QueryResult<Vec<User>> {
+        organization_user::table
+            .inner_join(users::table)
+            .filter(organization_user::org_id.eq(org))
+            .filter(organization_user::user_id.gt(page.after.unwrap_or_default()))
+            .order(organization_user::user_id)
             .limit(page.limit)
             .select(User::as_select())
             .load(conn)
             .await
     }
 
-    /// Sets user `id`'s scopes; how many (0: no such user).
+    /// Sets user `id`'s scopes in organization `org`; how many (0: not in
+    /// it).
     pub(crate) async fn update_scopes(
         conn: &mut Conn,
+        org: &OrgId,
         id: &str,
         scopes: &Scopes,
     ) -> QueryResult<usize> {
-        diesel::update(users::table.find(id))
-            .set(users::scopes.eq(PackedScopes(scopes.clone())))
+        diesel::update(organization_user::table.find((org, id)))
+            .set(organization_user::scopes.eq(PackedScopes(scopes.clone())))
             .execute(conn)
             .await
     }
 
-    /// Sets user `id`'s `disabled_at` (`None`: enabled); how many.
+    /// Sets user `id`'s `disabled_at` in organization `org` (`None`:
+    /// enabled); how many.
     pub(crate) async fn update_disabled_at(
         conn: &mut Conn,
+        org: &OrgId,
         id: &str,
         at: Option<i64>,
     ) -> QueryResult<usize> {
-        diesel::update(users::table.find(id))
-            .set(users::disabled_at.eq(at))
+        diesel::update(organization_user::table.find((org, id)))
+            .set(organization_user::disabled_at.eq(at))
             .execute(conn)
             .await
     }
 
-    /// Sets user `id`'s password hash, invalidating its sessions at `at`;
-    /// how many.
+    /// Sets user `id`'s password hash; how many. Its sessions are ended
+    /// by [`invalidate_all`], in the same write.
     pub(crate) async fn update_password_hash(
         conn: &mut Conn,
         id: &str,
         hash: &str,
-        at: i64,
     ) -> QueryResult<usize> {
         diesel::update(users::table.find(id))
-            .set((users::password_hash.eq(hash), users::invalidated_at.eq(at)))
+            .set(users::password_hash.eq(hash))
+            .execute(conn)
+            .await
+    }
+
+    /// Invalidates every session user `id` and its keys issued in
+    /// organization `org` up to `at` (Unix ms); how many.
+    pub(crate) async fn invalidate(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: &str,
+        at: i64,
+    ) -> QueryResult<usize> {
+        diesel::update(organization_user::table.find((org, id)))
+            .set(organization_user::invalidated_at.eq(at))
             .execute(conn)
             .await
     }
 
     /// Invalidates every session user `id` and its keys issued up to `at`
-    /// (Unix ms); how many.
-    pub(crate) async fn invalidate(conn: &mut Conn, id: &str, at: i64) -> QueryResult<usize> {
-        diesel::update(users::table.find(id))
-            .set(users::invalidated_at.eq(at))
+    /// (Unix ms) in every organization it is in; how many organizations.
+    pub(crate) async fn invalidate_all(conn: &mut Conn, id: &str, at: i64) -> QueryResult<usize> {
+        diesel::update(organization_user::table)
+            .filter(organization_user::user_id.eq(id))
+            .set(organization_user::invalidated_at.eq(at))
             .execute(conn)
             .await
     }

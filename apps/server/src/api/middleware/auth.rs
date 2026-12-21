@@ -8,7 +8,7 @@ use httpio::middleware::{HasExtensions, Middleware, jwt};
 
 use error::{Error, bail, ensure};
 
-use super::SessionJwt;
+use super::{OrgMiddleware, SessionJwt};
 use crate::{
     api::AppState,
     auth,
@@ -27,8 +27,10 @@ use crate::{
 struct Found(Session);
 
 /// Claims to session: the parsed session JWT ([`SessionJwt`]) read as its
-/// [`Session`] (one read, its own connection), its signature checked with
-/// the session's secret, it accepted, its scopes expanded
+/// [`Session`] in the request's organization ([`OrgMiddleware`]; one read,
+/// its own connection), its signature checked with the session's secret
+/// there (so a session of another organization is refused), it accepted,
+/// its scopes expanded
 /// (`auth::DEPENDS`), its `session`, `user`, `key` and `sub` recorded on
 /// the request's span ([`super::SpanMiddleware`]). No JWT passes (a handler needing a session answers
 /// 401); refused is 401, `session_expired` when no longer accepted.
@@ -60,7 +62,13 @@ impl Middleware for AuthMiddleware {
         let Some(claims) = Claimed::parse(&parsed) else {
             bail!(Unauthenticated, "{BEARER_REQUIRED}");
         };
-        let found = dsql::with_conn(&self.state.db, async |c| session::db::get(c, claims).await);
+        // A caller is a user of one organization: without one, nobody.
+        let Some(org) = OrgMiddleware::get(&request).cloned() else {
+            bail!(Internal, "no organization was found for this route");
+        };
+        let found = dsql::with_conn(&self.state.db, async |c| {
+            session::db::get(c, &org.id, claims).await
+        });
         let Some(mut session) = found.await? else {
             bail!(Unauthenticated, "{BEARER_REQUIRED}");
         };

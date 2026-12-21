@@ -4150,8 +4150,9 @@ dsql::pg! {
 
 /// Paged lists an index serves, on every backend: for a page of blocks, of
 /// an index's legs, of a job's or a network's log, of a node's failures, of
-/// triggers or of users, the database neither scans a whole table nor
-/// sorts. Not here: the lists that sort on SQLite as well (transactions,
+/// triggers or of an organization's users, the database neither scans a
+/// whole table nor sorts; nor for a user's login and a user's
+/// organizations. Not here: the lists that sort on SQLite as well (transactions,
 /// jobs, a trigger's runs, a user's keys, the tags in use), and two an index
 /// does serve whose SQLite plan still says SCAN (wallets, the whole log).
 #[tokio::test]
@@ -4212,7 +4213,20 @@ async fn paged_lists_are_served_by_an_index() {
             .unwrap();
     });
     served!("users", async |c| {
-        user::db::find_page(c, after("a".to_owned())).await.unwrap();
+        user::db::find_page(
+            c,
+            &organization::OrgId::default_org(),
+            after("a".to_owned()),
+        )
+        .await
+        .unwrap();
+    });
+    served!("a user's login", async |c| {
+        let org = organization::OrgId::default_org();
+        drop(user::db::get_by_email(c, &org, "a@example.com").await);
+    });
+    served!("a user's organizations", async |c| {
+        user::db::invalidate_all(c, "a", 1).await.unwrap();
     });
     served!("organization lookup exact", async |c| {
         organization::db::find_by_domains(

@@ -868,20 +868,33 @@ LEFT JOIN LATERAL json_array_elements_text(
 ) WITH ORDINALITY AS queued (value, key) ON TRUE
 LEFT JOIN q job ON job.id = CASE WHEN queued.value ~ '^[0-9]{1,18}$' THEN queued.value::bigint END;
 
--- A person or team owner (design 096): the widest scopes anything they
--- issue may have. Times are Unix ms; a session's `iat` is seconds, and one
--- issued in the second of `invalidated_at` or before is refused.
+-- A person or team owner (design 096): its login. What it may do is kept
+-- for each organization it is in (`organization_user`). Times are Unix ms.
 CREATE TABLE "user" (
     id             TEXT COLLATE "C" PRIMARY KEY,          -- uuid v7; its client id is `user/{id}`.
     email          TEXT COLLATE "C" NOT NULL UNIQUE,
     name           TEXT COLLATE "C" NOT NULL,
     password_hash  TEXT COLLATE "C",                      -- argon2id (PHC text); NULL: no dashboard login.
-    scopes         TEXT COLLATE "C" NOT NULL CHECK (scopes IS JSON), -- JSON, `Scopes::pack` form.
-    session_secret BYTEA   NOT NULL,                      -- 32 random bytes: signs the user's sessions (HS256).
-    created_at     BIGINT  NOT NULL,
-    invalidated_at BIGINT,                                -- Every session issued at or before it: 401.
-    disabled_at    BIGINT                                 -- Disabled: every key and session refused.
+    created_at     BIGINT  NOT NULL
 );
+
+-- A user in one organization: the widest scopes anything it issues there
+-- may have, and the secret that signs its sessions there, so a session of
+-- one organization is none of another. A session's `iat` is seconds, and
+-- one issued in the second of `invalidated_at` or before is refused. A user
+-- still in an organization, and an organization that still has a user, is
+-- not deleted.
+CREATE TABLE organization_user (
+    org_id         TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
+    user_id        TEXT COLLATE "C" NOT NULL REFERENCES "user" (id),
+    scopes         TEXT COLLATE "C" NOT NULL CHECK (scopes IS JSON), -- JSON, `Scopes::pack` form.
+    session_secret BYTEA   NOT NULL,                      -- 32 random bytes: signs the user's sessions here (HS256).
+    invalidated_at BIGINT,                                -- Every session issued here at or before it: 401.
+    disabled_at    BIGINT,                                -- Disabled here: every key and session refused.
+    PRIMARY KEY (org_id, user_id)
+);
+-- A user's organizations: a new password ends its sessions in each.
+CREATE INDEX organization_user_user ON organization_user (user_id);
 
 -- A key a user issued: its public client id, its secret (`his/…`, kept
 -- readable: it checks the HS256 sessions the key signs) and the secret's

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     auth,
-    models::{User, User2fa, user, user_2fa},
+    models::{User, User2fa, organization::OrgId, user, user_2fa},
 };
 
 /// A user asked for: `POST /v1/users`.
@@ -80,21 +80,24 @@ pub(crate) async fn hashed(password: String) -> Result<String, Error> {
         .context("the password hash did not finish")?
 }
 
-/// The user `new` asks for, holding `scopes`, its password hashed.
+/// The user of organization `org` `new` asks for, holding `scopes` there,
+/// its password hashed.
 ///
 /// # Errors
 ///
 /// The hash.
-pub(crate) async fn user_of(new: NewUser, scopes: Scopes) -> Result<User, Error> {
+pub(crate) async fn user_of(new: NewUser, scopes: Scopes, org: OrgId) -> Result<User, Error> {
     let hash = match new.password {
         Some(password) => Some(hashed(password).await?),
         None => None,
     };
-    User::new(new.email, new.name, hash, scopes, now())
+    User::new(org, new.email, new.name, hash, scopes, now())
 }
 
-/// Keeps `user` on `conn` (in the caller's write); already exists when it
-/// is the `root` and a user exists first, or when the email is taken.
+/// Keeps `user` on `conn` (in the caller's write): the person, then it in
+/// its organization. Already exists when it is the `root` and its
+/// organization has a user first, or when the email is taken, in any
+/// organization: a person who exists is put in no organization here.
 ///
 /// # Errors
 ///
@@ -104,7 +107,7 @@ pub(crate) async fn insert(
     user: &User,
     root: bool,
 ) -> error::Result<Result<(), Error>> {
-    if root && user::db::any(conn).await? {
+    if root && user::db::any(conn, &user.org_id).await? {
         return Ok(Err(Error::already_exists("the root user exists already")));
     }
     match user::db::insert(conn, user).await {
@@ -114,21 +117,22 @@ pub(crate) async fn insert(
         )) => return Ok(Err(Error::already_exists("the email is taken"))),
         kept => kept?,
     }
+    user::db::insert_member(conn, user).await?;
     Ok(Ok(()))
 }
 
-/// The root user `new` asks for: every scope, its password hashed; kept
-/// by [`insert`].
+/// The root user of organization `org` `new` asks for: every scope, its
+/// password hashed; kept by [`insert`].
 ///
 /// # Errors
 ///
 /// The hash; no randomness.
-pub(crate) async fn root_of(new: NewUser) -> Result<User, Error> {
-    user_of(new, auth::everything()).await
+pub(crate) async fn root_of(new: NewUser, org: OrgId) -> Result<User, Error> {
+    user_of(new, auth::everything(), org).await
 }
 
-/// Whether a user exists: `root_exists` once true, else read (one
-/// `EXISTS`) and kept in it when true.
+/// Whether the default organization has a user: `root_exists` once true,
+/// else read (one `EXISTS`) and kept in it when true.
 ///
 /// # Errors
 ///
@@ -137,7 +141,7 @@ pub(crate) async fn root_exists(conn: &mut Conn, root_exists: &AtomicBool) -> Re
     if root_exists.load(Ordering::Relaxed) {
         return Ok(true);
     }
-    let exists = user::db::any(conn).await?;
+    let exists = user::db::any(conn, &OrgId::default_org()).await?;
     if exists {
         root_exists.store(true, Ordering::Relaxed);
     }

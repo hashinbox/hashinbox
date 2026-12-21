@@ -153,12 +153,17 @@ async fn update(
     let Json(request) = request?;
     request.validate()?;
     let hash = users::hashed(request.password).await?;
-    // Every other session ends: `invalidated_at` is now. The fresh session
-    // is issued the next second, so the invalidation (second precision)
-    // spares it alone.
+    // Every other session ends, in every organization the user is in:
+    // `invalidated_at` is now, in the write that sets the password. The
+    // fresh session is issued the next second, so the invalidation (second
+    // precision) spares it alone.
     let at = now();
     dsql::with_conn(&state.db, async |c| {
-        user::db::update_password_hash(c, &user.id, &hash, at).await
+        dsql::begin(c, async |tx| {
+            user::db::update_password_hash(tx, &user.id, &hash).await?;
+            user::db::invalidate_all(tx, &user.id, at).await
+        })
+        .await
     })
     .await?;
     let (scopes, amr) = (session.claims.scopes.clone(), session.claims.amr.clone());
@@ -299,7 +304,7 @@ async fn stop_two_factor(
         dsql::begin(c, async |tx| {
             users::use_code(tx, user, code).await?;
             user_2fa::db::delete(tx, id).await?;
-            user::db::invalidate(tx, id, at).await?;
+            user::db::invalidate_all(tx, id, at).await?;
             Ok::<_, Error>(())
         })
         .await

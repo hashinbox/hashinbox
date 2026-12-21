@@ -816,20 +816,33 @@ FROM trigger_run run
 LEFT JOIN json_each(run.jobs) queued
 LEFT JOIN q job ON job.id = CAST(queued.value AS INTEGER);
 
--- A person or team owner (design 096): the widest scopes anything they
--- issue may have. Times are Unix ms; a session's `iat` is seconds, and one
--- issued in the second of `invalidated_at` or before is refused.
+-- A person or team owner (design 096): its login. What it may do is kept
+-- for each organization it is in (`organization_user`). Times are Unix ms.
 CREATE TABLE "user" (
     id             TEXT    PRIMARY KEY,         -- uuid v7; its client id is `user/{id}`.
     email          TEXT    NOT NULL UNIQUE,
     name           TEXT    NOT NULL,
     password_hash  TEXT,                        -- argon2id (PHC text); NULL: no dashboard login.
-    scopes         TEXT    NOT NULL CHECK (json_valid(scopes)), -- JSON, `Scopes::pack` form.
-    session_secret BLOB    NOT NULL,            -- 32 random bytes: signs the user's sessions (HS256).
-    created_at     INTEGER NOT NULL,
-    invalidated_at INTEGER,                     -- Every session issued at or before it: 401.
-    disabled_at    INTEGER                      -- Disabled: every key and session refused.
+    created_at     INTEGER NOT NULL
 );
+
+-- A user in one organization: the widest scopes anything it issues there
+-- may have, and the secret that signs its sessions there, so a session of
+-- one organization is none of another. A session's `iat` is seconds, and
+-- one issued in the second of `invalidated_at` or before is refused. A user
+-- still in an organization, and an organization that still has a user, is
+-- not deleted.
+CREATE TABLE organization_user (
+    org_id         TEXT    NOT NULL REFERENCES organization (id),
+    user_id        TEXT    NOT NULL REFERENCES "user" (id),
+    scopes         TEXT    NOT NULL CHECK (json_valid(scopes)), -- JSON, `Scopes::pack` form.
+    session_secret BLOB    NOT NULL,            -- 32 random bytes: signs the user's sessions here (HS256).
+    invalidated_at INTEGER,                     -- Every session issued here at or before it: 401.
+    disabled_at    INTEGER,                     -- Disabled here: every key and session refused.
+    PRIMARY KEY (org_id, user_id)
+);
+-- A user's organizations: a new password ends its sessions in each.
+CREATE INDEX organization_user_user ON organization_user (user_id);
 
 -- A key a user issued: its public client id, its secret (`his/…`, kept
 -- readable: it checks the HS256 sessions the key signs) and the secret's

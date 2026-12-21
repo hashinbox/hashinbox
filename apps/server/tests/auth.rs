@@ -1163,9 +1163,10 @@ async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id");
-    let user = crate::models::user::db::get(&mut db.conn().await.unwrap(), id)
-        .await
-        .expect("the user");
+    let user =
+        crate::models::user::db::get(&mut db.conn().await.unwrap(), &OrgId::default_org(), id)
+            .await
+            .expect("the user");
     let issued = |age: i64, amr: Vec<Amr>| {
         let scopes = user.scopes.clone();
         sessions::issue(&user, session_id(), scopes, 100, amr, now() - age).0

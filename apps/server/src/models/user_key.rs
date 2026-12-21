@@ -12,7 +12,8 @@ use serde::Serialize;
 use super::{
     User,
     json::{PackedScopes, serialize_packed},
-    schema::{user_key, users},
+    organization::OrgId,
+    schema::{organization_user, user_key, users},
     session::Claimed,
 };
 use crate::auth;
@@ -173,11 +174,20 @@ pub(crate) mod db {
             .await
     }
 
-    /// Key `id` and its user; not found unless both are kept.
-    pub(crate) async fn get_with_user(conn: &mut Conn, id: &str) -> QueryResult<(UserKey, User)> {
+    /// Key `id` and its user in organization `org`; not found unless both
+    /// are kept and the user is in the organization.
+    pub(crate) async fn get_with_user(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: &str,
+    ) -> QueryResult<(UserKey, User)> {
+        let member = organization_user::user_id
+            .eq(user_key::user_id)
+            .and(organization_user::org_id.eq(org));
         user_key::table
             .find(id)
             .inner_join(users::table)
+            .inner_join(organization_user::table.on(member))
             .select((UserKey::as_select(), User::as_select()))
             .first(conn)
             .await

@@ -129,7 +129,7 @@ pub(crate) async fn login(
     let (email, method) = (email.trim(), credential.amr());
     let asked_at = now().div_euclid(1000);
     let read = async |tx: &mut Conn| {
-        let user = user::db::get_by_email(tx, email).await.optional()?;
+        let user = user::db::get_by_email(tx, org, email).await.optional()?;
         let recovery = if method == Amr::Passphrase {
             setting::recovery_passphrase(tx, org).await?
         } else {

@@ -51,7 +51,7 @@ async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::read(&mut conn, async |tx| {
         Ok::<_, error::Error>((
-            user::db::get_by_email(tx, EMAIL).await.optional()?,
+            user::db::get_by_email(tx, &org, EMAIL).await.optional()?,
             setting::instance(tx, &org).await?,
             setting::recovery_passphrase(tx, &org).await?.is_some(),
         ))
@@ -110,7 +110,9 @@ async fn a_second_start_changes_nothing_and_no_config_nothing() {
         limit: 10,
     };
     let mut conn = db.conn().await.expect("a connection");
-    let users = user::db::find_page(&mut conn, page).await.expect("a read");
+    let users = user::db::find_page(&mut conn, &OrgId::default_org(), page)
+        .await
+        .expect("a read");
     assert_eq!(users.len(), 1);
 }
 

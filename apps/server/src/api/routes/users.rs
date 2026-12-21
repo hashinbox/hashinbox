@@ -1,6 +1,6 @@
-//! `/v1/users`: list, create (the root user on a fresh install, needing no
-//! `Authorization`; else scopes covered by the creator's), change scopes,
-//! disable.
+//! `/v1/users`: the organization's users. List, create (the root user on a
+//! fresh install, needing no `Authorization`, in the default organization
+//! only; else scopes covered by the creator's), change scopes, disable.
 
 use dsql::Paged as _;
 use std::sync::{Arc, atomic::Ordering};
@@ -24,6 +24,7 @@ use crate::{
     auth, events,
     models::{
         Session, User,
+        organization::OrgId,
         session::{Amr, SessionId},
         user,
     },
@@ -69,6 +70,7 @@ struct ListResponse {
     tag = "auth"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
@@ -77,7 +79,10 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("user list")?;
     let limit = page.limit;
-    let users = dsql::with_conn(&state.db, async |c| user::db::find_page(c, page).await).await?;
+    let users = dsql::with_conn(&state.db, async |c| {
+        user::db::find_page(c, &org, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: users.cursor(limit),
         users,
@@ -153,11 +158,15 @@ struct CreateResponse {
     tag = "auth"
 )]
 async fn create(
+    org: OrgId,
     session: Option<Session>,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     let Some(session) = session else {
+        // Only the default organization is set up through this open call:
+        // another one gets its first user from whoever creates it.
+        ensure!(org.is_default(), Unauthenticated, "{BEARER_REQUIRED}");
         if dsql::with_conn(&state.db, async |c| {
             users::root_exists(c, &state.root_exists).await
         })
@@ -175,7 +184,7 @@ async fn create(
             "the root user needs a password"
         );
         // Hashed before the connection is taken.
-        let user = users::root_of(new).await?;
+        let user = users::root_of(new, org).await?;
         // The check that no user exists and the insert are one write, so of
         // two racing only one is root; `root_exists` is set once it commits.
         dsql::with_conn(&state.db, async |c| {
@@ -205,7 +214,7 @@ async fn create(
         Some(packed) => auth::narrowed(packed, &session.claims.scopes)?,
         None => scope::Scopes::new(),
     };
-    let user = users::user_of(new, scopes).await?;
+    let user = users::user_of(new, scopes, org).await?;
     dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| users::insert(tx, &user, false).await).await
     })
@@ -273,6 +282,7 @@ impl UpdateRequest {
     tag = "auth"
 )]
 async fn update(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<UserPath>,
@@ -292,12 +302,12 @@ async fn update(
     let changed = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             if let Some(scopes) = &scopes {
-                user::db::update_scopes(tx, id, scopes).await?;
+                user::db::update_scopes(tx, &org, id, scopes).await?;
             }
             if let Some(at) = disabled_at {
-                user::db::update_disabled_at(tx, id, at).await?;
+                user::db::update_disabled_at(tx, &org, id, at).await?;
             }
-            user::db::get(tx, id).await.optional()
+            user::db::get(tx, &org, id).await.optional()
         })
         .await
     })
