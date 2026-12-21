@@ -133,17 +133,23 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
     // from its host, the bearer token read, a session JWT parsed, the caller
     // found, its session renewed. Infrastructure routes (`/health`,
     // `/openapi.json`) bypass organization matching so IP health probes work
-    // without a catch-all organization.
+    // without a catch-all organization; with no organization there is no
+    // caller to find, so a token is read and parsed there (a malformed or
+    // expired one still answers 401) and nothing more.
     let jwt = middleware::SessionJwt::new(jwt_rejected).with_leeway(SKEW);
-    let auth = ServiceBuilder::new()
+    let token = ServiceBuilder::new()
         .layer(BearerMiddleware::new(bearer_rejected).layer())
-        .layer(jwt.layer())
+        .layer(jwt.layer());
+    let auth = token
+        .clone()
         .layer(middleware::AuthMiddleware::new(state.clone()).layer())
         .layer(middleware::RenewalMiddleware.layer());
     let api_routes = api_routes
-        .layer(auth.clone())
+        .layer(auth)
         .layer(middleware::OrgMiddleware::new(state.clone()).layer());
-    let routes = api_routes.merge(infra_routes.layer(auth)).with_state(state);
+    let routes = api_routes
+        .merge(infra_routes.layer(token))
+        .with_state(state);
     // A larger body is answered 413.
     let routes = routes.layer(DefaultBodyLimit::max(1024 * 1024));
     let routes = routes.layer(Extension(Arc::new(contract)));
