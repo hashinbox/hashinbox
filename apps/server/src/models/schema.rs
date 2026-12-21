@@ -387,6 +387,7 @@ diesel::table! {
 diesel::table! {
     user_key (id) {
         id -> Text,
+        org_id -> Text,
         user_id -> Text,
         name -> Text,
         secret_hash -> Binary,

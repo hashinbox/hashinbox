@@ -296,7 +296,7 @@ async fn delete(
         let (org, user, at) = (&session.user.org_id, &session.user.id, now());
         dsql::with_conn(&state.db, async |c| match &session.claims.client {
             Client::User(_) => user::db::invalidate(c, org, user, at).await,
-            Client::Key(id) => user_key::db::invalidate(c, user, id, at).await,
+            Client::Key(id) => user_key::db::invalidate(c, org, user, id, at).await,
         })
         .await?;
     }

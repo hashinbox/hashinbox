@@ -844,12 +844,13 @@ CREATE TABLE organization_user (
 -- A user's organizations: a new password ends its sessions in each.
 CREATE INDEX organization_user_user ON organization_user (user_id);
 
--- A key a user issued: its public client id, its secret (`his/…`, kept
--- readable: it checks the HS256 sessions the key signs) and the secret's
--- hash.
+-- A key a user issued in one organization: its public client id, its
+-- secret (`his/…`, kept readable: it checks the HS256 sessions the key
+-- signs) and the secret's hash. It goes with its user in that organization.
 CREATE TABLE user_key (
     id             TEXT    PRIMARY KEY,         -- `hip/…`: the key's public client id.
-    user_id        TEXT    NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    org_id         TEXT    NOT NULL,
+    user_id        TEXT    NOT NULL,
     name           TEXT    NOT NULL,            -- "shop backend".
     secret_hash    BLOB    NOT NULL UNIQUE,     -- SHA-256 of `his/…`.
     secret         TEXT    NOT NULL,            -- `his/…`: the HS256 key of the key's sessions.
@@ -858,9 +859,10 @@ CREATE TABLE user_key (
     expires_at     INTEGER,
     invalidated_at INTEGER,                     -- Every session it issued at or before it: 401.
     revoked_at     INTEGER,                     -- The key itself refused, its sessions too.
-    last_used_at   INTEGER
+    last_used_at   INTEGER,
+    FOREIGN KEY (org_id, user_id) REFERENCES organization_user (org_id, user_id) ON DELETE CASCADE
 );
-CREATE INDEX user_key_user ON user_key (user_id);
+CREATE INDEX user_key_user ON user_key (org_id, user_id);
 
 -- A user's TOTP (RFC 6238), on once confirmed.
 CREATE TABLE user_2fa (

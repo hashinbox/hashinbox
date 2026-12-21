@@ -78,6 +78,9 @@ pub(crate) type UserKeyId = String;
 pub(crate) struct UserKey {
     /// `hip/…`: its public client id, a session's `kid` and `iss`.
     pub(crate) id: UserKeyId,
+    /// The organization it was issued in, and works in; not shown.
+    #[serde(skip)]
+    pub(crate) org_id: OrgId,
     /// The user that issued it.
     pub(crate) user_id: String,
     /// What it is for: `shop backend`.
@@ -107,13 +110,14 @@ pub(crate) struct UserKey {
 }
 
 impl UserKey {
-    /// A new key of user `user_id`, created at `now` (Unix ms), checked by
-    /// `secret` and its hash.
+    /// A new key of user `user_id` in organization `org_id`, created at
+    /// `now` (Unix ms), checked by `secret` and its hash.
     ///
     /// # Errors
     ///
     /// When the OS gives no random bytes.
     pub(crate) fn new(
+        org_id: OrgId,
         user_id: String,
         name: String,
         scopes: Scopes,
@@ -123,6 +127,7 @@ impl UserKey {
     ) -> error::Result<Self> {
         Ok(Self {
             id: new_id()?,
+            org_id,
             user_id,
             name,
             secret_hash: secret.hash().to_vec(),
@@ -165,29 +170,31 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    /// Key `id`; not found unless kept.
-    pub(crate) async fn get(conn: &mut Conn, id: &str) -> QueryResult<UserKey> {
+    /// Key `id` of organization `org`; not found unless kept there.
+    pub(crate) async fn get(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<UserKey> {
         user_key::table
             .find(id)
+            .filter(user_key::org_id.eq(org))
             .select(UserKey::as_select())
             .first(conn)
             .await
     }
 
-    /// Key `id` and its user in organization `org`; not found unless both
-    /// are kept and the user is in the organization.
+    /// Key `id` of organization `org` and its user there; not found unless
+    /// the key is kept in that organization.
     pub(crate) async fn get_with_user(
         conn: &mut Conn,
         org: &OrgId,
         id: &str,
     ) -> QueryResult<(UserKey, User)> {
-        let member = organization_user::user_id
-            .eq(user_key::user_id)
-            .and(organization_user::org_id.eq(org));
+        let member = organization_user::org_id
+            .eq(user_key::org_id)
+            .and(organization_user::user_id.eq(user_key::user_id));
         user_key::table
             .find(id)
             .inner_join(users::table)
             .inner_join(organization_user::table.on(member))
+            .filter(user_key::org_id.eq(org))
             .select((UserKey::as_select(), User::as_select()))
             .first(conn)
             .await
@@ -198,6 +205,7 @@ pub(crate) mod db {
         diesel::insert_into(user_key::table)
             .values((
                 user_key::id.eq(&key.id),
+                user_key::org_id.eq(&key.org_id),
                 user_key::user_id.eq(&key.user_id),
                 user_key::name.eq(&key.name),
                 user_key::secret_hash.eq(&key.secret_hash),
@@ -211,14 +219,16 @@ pub(crate) mod db {
             .map(drop)
     }
 
-    /// At most `page.limit` of user `user_id`'s keys with an id after
-    /// `page.after`, by id.
+    /// At most `page.limit` of user `user_id`'s keys in organization `org`
+    /// with an id after `page.after`, by id.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         page: Page<String>,
     ) -> QueryResult<Vec<UserKey>> {
         user_key::table
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::id.gt(page.after.unwrap_or_default()))
             .order(user_key::id)
@@ -228,15 +238,17 @@ pub(crate) mod db {
             .await
     }
 
-    /// Revokes user `user_id`'s key `id` at `at` (Unix ms), if not revoked
-    /// yet; how many.
+    /// Revokes user `user_id`'s key `id` of organization `org` at `at`
+    /// (Unix ms), if not revoked yet; how many.
     pub(crate) async fn revoke(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
         diesel::update(user_key::table.find(id))
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::revoked_at.is_null())
             .set(user_key::revoked_at.eq(at))
@@ -244,15 +256,17 @@ pub(crate) mod db {
             .await
     }
 
-    /// Invalidates every session user `user_id`'s key `id` issued up to `at`
-    /// (Unix ms); how many.
+    /// Invalidates every session user `user_id`'s key `id` of organization
+    /// `org` issued up to `at` (Unix ms); how many.
     pub(crate) async fn invalidate(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
         diesel::update(user_key::table.find(id))
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
             .set(user_key::invalidated_at.eq(at))
             .execute(conn)
