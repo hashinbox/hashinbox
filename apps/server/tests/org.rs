@@ -31,7 +31,7 @@ use crate::{
         Client, Json as DbJson, Organization, User,
         organization::{self, CATCH_ALL, OrgId},
         session::{Claimed, SessionId},
-        setting, user, user_key,
+        setting, user, user_2fa, user_key,
     },
     usecase::users::{self, NewUser},
 };
@@ -919,4 +919,92 @@ async fn a_key_works_in_the_organization_it_was_issued_in() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{read}");
     let (status, read) = whoami(&router, Some(B_HOST), &in_b).await;
     assert_eq!(status, StatusCode::OK, "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_passphrase_changes_a_login_in_the_default_organization_only() {
+    let (router, state, _directory) = app().await;
+    let (a, _b) = two_orgs(&state.db).await;
+    let alice = member(&state.db, &a, "alice@example.com", "com.hashinbox").await;
+    // Organization `a`'s recovery passphrase, kept as `PUT /v1/settings`
+    // keeps one.
+    let words = Mnemonic::generate().expect("words").to_string();
+    let written = setting::writable("recovery_passphrase", json!(words)).expect("a setting");
+    let written = written.stored().await.expect("hashed");
+    dsql::with_conn(&state.db, async |c| {
+        setting::write(c, &a, &written, 1).await
+    })
+    .await
+    .expect("written");
+
+    // It signs in as a user of its organization, on its host, and the
+    // session is that organization's.
+    let by_words = json!({"email": "alice@example.com", "passphrase": words});
+    let login = (Method::POST, "/v1/session");
+    let (status, body) = call(
+        &router,
+        login.clone(),
+        Some(A_HOST),
+        None,
+        Some(by_words.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let recovered = body["token"].as_str().expect("a token").to_owned();
+    let (status, body) = call(&router, login.clone(), Some(B_HOST), None, Some(by_words)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, read) = whoami(&router, Some(B_HOST), &recovered).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{read}");
+    let (status, body) = call(
+        &router,
+        (Method::GET, "/v1/users"),
+        Some(A_HOST),
+        Some(&recovered),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Outside the default organization it changes neither the password nor
+    // the two-factor of the user: refused before a code is asked for, and
+    // nothing is kept.
+    let password = Some(json!({"password": "another long password"}));
+    for (uri, body) in [
+        ((Method::PUT, "/v1/user"), password.clone()),
+        ((Method::POST, "/v1/user/2fa"), None),
+        ((Method::POST, "/v1/user/2fa/confirm"), None),
+        ((Method::DELETE, "/v1/user/2fa"), None),
+    ] {
+        let (method, path) = uri.clone();
+        let (status, body) = call(&router, uri, Some(A_HOST), Some(&recovered), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    session(&router, Some(A_HOST), "alice@example.com").await;
+    let started = dsql::with_conn(&state.db, async |c| user_2fa::db::get(c, &alice.id).await).await;
+    assert!(started.is_err(), "a two-factor was started");
+
+    // In the default organization (a self-hosted install) it recovers a
+    // login, as before.
+    let root = json!({"email": ROOT_EMAIL, "name": "root", "password": ROOT_PASSWORD});
+    let (status, created) =
+        call(&router, (Method::POST, "/v1/users"), None, None, Some(root)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str();
+    let words = Mnemonic::generate().expect("words").to_string();
+    let uri = (Method::PUT, "/v1/settings/recovery_passphrase");
+    let (status, body) = call(&router, uri, None, token, Some(json!({ "value": words }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let by_words = json!({"email": ROOT_EMAIL, "passphrase": words});
+    let (status, body) = call(&router, login, None, None, Some(by_words)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let recovered = body["token"].as_str();
+    let (status, body) = call(
+        &router,
+        (Method::PUT, "/v1/user"),
+        None,
+        recovered,
+        password,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

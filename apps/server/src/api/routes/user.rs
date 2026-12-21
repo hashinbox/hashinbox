@@ -19,7 +19,7 @@ use super::session::{CreateResponse as IssuedSession, totp_of};
 use crate::{
     api::AppState,
     events,
-    models::{Session, User, User2fa, UserKey, user, user_2fa},
+    models::{Session, User, User2fa, UserKey, session::Amr, user, user_2fa},
     usecase::{
         now,
         sessions::{self, TOTP_REQUIRED, reason},
@@ -37,13 +37,24 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(confirm_two_factor))
 }
 
-/// The caller's own user, or 403 for a key: a password or a two-factor is
-/// the user's alone.
+/// The caller's own user, to change its password or its two-factor: 403
+/// for a key (they are the user's alone), and for a session of the recovery
+/// passphrase outside the default organization. A user's login is the same
+/// in every organization it is in, so one organization's passphrase does
+/// not change it; the default organization's (a self-hosted install's) does,
+/// as before. Checked on the session alone, before anything is read, hashed
+/// or used.
 fn own_user(session: &Session) -> Result<&User, Error> {
     ensure!(
         session.key.is_none(),
         PermissionDenied,
         "a key may not change its user"
+    );
+    let recovered = session.claims.amr.contains(&Amr::Passphrase);
+    ensure!(
+        !recovered || session.user.org_id.is_default(),
+        PermissionDenied,
+        "a recovery passphrase session may not change its user's login"
     );
     Ok(&session.user)
 }
