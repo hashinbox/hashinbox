@@ -3,18 +3,31 @@
 //! in). A settle and a restart write on the `leg`, `transaction` and
 //! `transaction_index` models too.
 
-use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
+use base::{Address, Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
 
 use super::Stores;
 use crate::models::{
     Leg, int,
     leg::{self, Legs},
+    organization::OrgId,
     transaction,
     transaction_index::Why,
-    uint, wallet_index,
+    uint, wallet,
+    wallet::WalletId,
+    wallet_index,
     wallet_index::WalletIndexId,
 };
 use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
+
+/// The organization keeping the wallet of `address`, for a settle's event
+/// to name, so it is that organization's to read. Read on `conn` once the
+/// settle is written, outside its write: the settle's own connection, so
+/// none is waited for while one is held. A failed read names none: the
+/// settle stands, and its entry is the server's own.
+async fn owner(conn: &mut dsql::Conn, address: &Address) -> Option<OrgId> {
+    let id = WalletId::of(address).ok()?;
+    wallet::db::get_org(conn, &id).await.ok()
+}
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Stores {
@@ -91,8 +104,9 @@ impl WalletIndexStore for Stores {
     /// `false`; none when it would be zero), the index continuing from
     /// `S + 1`. Its pending sends stay: each one's transaction index settles
     /// itself. Once written, logged (`wallet asset position stored_total
-    /// chain_balance adjustment`) as `index.settle.unchanged` (debug) or,
-    /// when the balance was adjusted, `index.settle.adjusted` (warn).
+    /// chain_balance adjustment`, and `org`, the wallet's organization:
+    /// [`owner`]) as `index.settle.unchanged` (debug) or, when the balance
+    /// was adjusted, `index.settle.adjusted` (warn).
     async fn settle(&self, index: &WalletIndex, holding: &Holding) -> ::error::Result<bool> {
         let mut conn = self.db.conn().await?;
         let settled = dsql::begin(&mut conn, async |tx| {
@@ -113,18 +127,20 @@ impl WalletIndexStore for Stores {
         let Some((stored_total, adjustment)) = settled.await? else {
             return Ok(false);
         };
+        let owner = owner(&mut conn, &index.address).await;
+        let org = owner.as_ref().map(OrgId::as_str);
         let (wallet, asset) = (index.address.value.as_str(), index.asset.id.as_str());
         let (position, chain_balance) = (holding.position, &holding.amount);
         if adjustment == base::Decimal::zero() {
             tracing::debug!(
                 target: crate::events::INDEX_SETTLE_UNCHANGED,
-                wallet, asset, position,
+                org, wallet, asset, position,
                 stored_total = %stored_total, chain_balance = %chain_balance, adjustment = %adjustment
             );
         } else {
             tracing::warn!(
                 target: crate::events::INDEX_SETTLE_ADJUSTED,
-                wallet, asset, position,
+                org, wallet, asset, position,
                 stored_total = %stored_total, chain_balance = %chain_balance, adjustment = %adjustment
             );
         }

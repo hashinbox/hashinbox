@@ -1310,7 +1310,7 @@ pub(super) async fn run_once<W: tasks::Worker + 'static>(
 
 /// Stores `urls` as the scripted network's nodes, loaded into its
 /// transport; their ids, in order.
-async fn stored(
+pub(super) async fn stored(
     container: &Arc<base::Container<crate::usecase::Transport>>,
     db: &crate::db::Db,
     urls: Vec<String>,

@@ -2665,3 +2665,226 @@ async fn an_organizations_log_lists_and_streams_its_own_events_only() {
     assert_eq!(of_b.await.expect("a window"), ["b's"]);
     assert_eq!(of_ours.await.expect("a window"), ["the server's"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
+    use base::{
+        BlockStore, Decimal, Holding, WalletIndexStore,
+        testing::fixtures::{block, payment, run},
+    };
+    use tasks::{Task, testing::claim};
+    use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+    use crate::usecase::workers::broadcast::{self, Broadcast};
+
+    let (stores, db, _directory) = seeded().await;
+    let script = Arc::new(Script::default());
+    // In each organization a payer with its key and a watched payee, each
+    // indexed from block 0. Kept as the store's tests keep one (in the
+    // default organization), then given to its own.
+    let regtest = network();
+    for name in ["pa", "pb"] {
+        super::storage::keep(&db, &script.keys.keyed(name)).await;
+    }
+    for name in ["pa", "qa", "pb", "qb"] {
+        super::storage::watch(&stores, &super::storage::address(&regtest, name), 0).await;
+    }
+    let feed = crate::usecase::logs::feed();
+    let state = Arc::new(AppState {
+        container: container(&db, script),
+        db: db.clone(),
+        queue: crate::usecase::tasks::queue(db.clone()),
+        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
+        logs: feed.clone(),
+        candles: Default::default(),
+        chains: Default::default(),
+        root_exists: Default::default(),
+        stream: Default::default(),
+    });
+    let router = api::router(state.clone());
+    let (in_a, in_b) = two_roots(&router, &db).await;
+    member(
+        &db,
+        &OrgId::default_org(),
+        "ops@example.com",
+        "com.hashinbox",
+    )
+    .await;
+    let ours = session(&router, None, "ops@example.com").await;
+    let mut conn = db.conn().await.expect("a connection");
+    conn.batch_execute(
+        "UPDATE wallet SET org_id = 'a' WHERE address IN ('pa', 'qa');
+         UPDATE wallet SET org_id = 'b' WHERE address IN ('pb', 'qb');",
+    )
+    .await
+    .expect("given");
+    drop(conn);
+    // A node, so a payment's run has one to call (the script's own
+    // broadcaster takes the payment; the node is never asked).
+    super::routes::stored(&state.container, &db, vec!["http://a.invalid/".to_owned()]).await;
+    // Both name a trigger `sweep`, paying from its payer to its payee. a has
+    // one more that picks b's payer, so nothing of a's: skipped. b has one
+    // more that pays from its two wallets to its two wallets: refused.
+    let index = |name: &str| format!("bitcoin.regtest.{name}.native");
+    let both = json!({"ids": [index("pb"), index("qb")]});
+    let of_a = [
+        pays("sweep", &index("pa"), &index("qa")),
+        pays("idle", &index("pb"), &index("qa")),
+    ];
+    let of_b = [
+        pays("sweep", &index("pb"), &index("qb")),
+        pays_by("tangled", &both, &both),
+    ];
+    for (host, token, triggers) in [(A_HOST, &in_a, of_a), (B_HOST, &in_b, of_b)] {
+        let batch = Some(json!({"triggers": triggers}));
+        let create = (Method::POST, "/v1/triggers");
+        let (status, body) = call(&router, create, Some(host), Some(token), batch).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let dispatch = super::routes::subscriber(&db, feed);
+    let worked = async {
+        // The indexer, in its network's span as its job runs it, keeps a
+        // block paying each payer, then settles each payer's index: the
+        // chain holds 5 more than a's legs say, and what b's say.
+        let indexed = async {
+            let paid = vec![
+                payment(&regtest, "ta", "pa", 50, None),
+                payment(&regtest, "tb", "pb", 70, None),
+            ];
+            let blocks = vec![block(&regtest, 0, 0, vec![]), block(&regtest, 1, 0, paid)];
+            let kept = BlockStore::insert(&stores, &run(&regtest, blocks)).await;
+            kept.expect("kept");
+            super::storage::confirm(&db, 1).await;
+            let indexes = WalletIndexStore::find_all(&stores, &regtest).await;
+            let indexes = indexes.expect("the indexes");
+            for (payer, amount) in [("pa", 55_u64), ("pb", 70)] {
+                let index = indexes.iter().find(|index| index.address.value == payer);
+                let held = Holding {
+                    position: 1,
+                    amount: Decimal::from(amount),
+                };
+                let settled = WalletIndexStore::settle(&stores, index.expect("its index"), &held);
+                assert!(settled.await.expect("settled"), "{payer}");
+            }
+        };
+        indexed
+            .instrument(crate::usecase::network_span(&regtest))
+            .await;
+        // One round fires both triggers, each queuing its payment; then each
+        // payment runs once.
+        let round = round(&state).await;
+        assert_eq!(round.status, tasks::Status::Done, "{:?}", round.reason);
+        let worker = Arc::new(Broadcast::new(state.container.clone(), db.clone()));
+        let sends = claim(&state.queue, broadcast::KIND, 2, tasks::now()).await;
+        assert_eq!(sends.len(), 2, "both payments are due");
+        for send in sends {
+            let mut task = Task::new(worker.clone(), send, Arc::new(state.queue.clone()));
+            task.run().await;
+            task.update().await.expect("its run stored");
+        }
+    };
+    worked.with_subscriber(dispatch).await;
+
+    // The entries a reader lists at `uri`, newest first.
+    let listed = async |uri: &str, host: Option<&str>, token: &str| {
+        let (status, body) = call(&router, (Method::GET, uri), host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["logs"].as_array().cloned().unwrap_or_default()
+    };
+    let events = |logs: &[Value]| -> std::collections::BTreeSet<String> {
+        let event = |log: &Value| log["target"].as_str().unwrap_or_default().to_owned();
+        logs.iter().map(event).collect()
+    };
+    // Stored once b's payment, the last one run, has an entry.
+    let of_b = super::support::until("the entries stored", || async {
+        let logs = listed("/v1/logs?limit=100", Some(B_HOST), &in_b).await;
+        let sent = events(&logs).iter().any(|event| event.starts_with("send."));
+        sent.then_some(logs.clone()).ok_or(format!("{logs:?}"))
+    })
+    .await;
+    let of_a = listed("/v1/logs?limit=100", Some(A_HOST), &in_a).await;
+    let servers = listed("/v1/logs?limit=100", None, &ours).await;
+
+    // Each organization reads what was done for its wallets and its trigger:
+    // every entry names it, none another's wallet.
+    for (org, logs, other) in [
+        ("a", &of_a, "bitcoin.regtest.pb"),
+        ("b", &of_b, "bitcoin.regtest.pa"),
+    ] {
+        let kinds = events(logs);
+        for event in ["index.leg", "trigger.fired", "send.sign.signed"] {
+            assert!(kinds.contains(event), "{org} reads its {event}: {kinds:?}");
+        }
+        assert!(
+            kinds
+                .iter()
+                .all(|event| log::TENANT.contains(&event.as_str())),
+            "{kinds:?}"
+        );
+        for log in logs {
+            assert_eq!(log["fields"]["org"], org, "{log}");
+            assert_ne!(log["wallet_id"], other, "{log}");
+        }
+    }
+    let adjusted = |logs: &[Value]| events(logs).contains("index.settle.adjusted");
+    assert!(
+        adjusted(&of_a) && !adjusted(&of_b),
+        "the settle that adjusted a's index is a's"
+    );
+    let unchanged = |logs: &[Value]| events(logs).contains("index.settle.unchanged");
+    assert!(
+        unchanged(&of_b) && !unchanged(&of_a),
+        "the settle that left b's index as it was is b's"
+    );
+    let skipped = |logs: &[Value]| events(logs).contains("trigger.skipped");
+    assert!(
+        skipped(&of_a) && !skipped(&of_b),
+        "a's trigger that picked nothing is a's"
+    );
+    let refused = |logs: &[Value]| events(logs).contains("trigger.refused");
+    assert!(
+        refused(&of_b) && !refused(&of_a),
+        "b's trigger that was refused is b's"
+    );
+    // The default organization reads the server's own: the block, the round;
+    // none of what was done for a or b.
+    let kinds = events(&servers);
+    for event in ["index.block.matched", "trigger.round.acted"] {
+        assert!(kinds.contains(event), "the server's {event}: {kinds:?}");
+    }
+    let theirs: Vec<&String> = kinds
+        .iter()
+        .filter(|event| log::TENANT.contains(&event.as_str()))
+        .collect();
+    assert!(
+        theirs.is_empty(),
+        "the default organization reads {theirs:?}"
+    );
+
+    // One slug, two triggers: each reads its own trigger's entry, which
+    // names its own payment's job; that job's entries are its own too.
+    let fired = async |host: &str, token: &str| {
+        let logs = listed("/v1/logs?trigger_id=sweep", Some(host), token).await;
+        assert_eq!(
+            events(&logs).into_iter().collect::<Vec<_>>(),
+            ["trigger.fired"]
+        );
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        logs[0]["job_id"].as_i64().expect("its payment's job")
+    };
+    let (job_a, job_b) = (fired(A_HOST, &in_a).await, fired(B_HOST, &in_b).await);
+    assert_ne!(job_a, job_b);
+    let none = listed("/v1/logs?trigger_id=sweep", None, &ours).await;
+    assert!(none.is_empty(), "{none:?}");
+    let of_job = format!("/v1/logs?job_id={job_a}");
+    let own = listed(&of_job, Some(A_HOST), &in_a).await;
+    assert!(events(&own).contains("send.sign.signed"), "{own:?}");
+    let foreign = listed(&of_job, Some(B_HOST), &in_b).await;
+    assert!(foreign.is_empty(), "b reads a's payment: {foreign:?}");
+    let of_wallet = "/v1/logs?wallet_id=bitcoin.regtest.pa";
+    let own = listed(of_wallet, Some(A_HOST), &in_a).await;
+    assert!(events(&own).contains("index.leg"), "{own:?}");
+    let foreign = listed(of_wallet, Some(B_HOST), &in_b).await;
+    assert!(foreign.is_empty(), "b reads a's wallet: {foreign:?}");
+}

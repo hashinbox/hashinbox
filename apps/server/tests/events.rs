@@ -34,9 +34,12 @@ const HTTP: &[&str] = &[
     "error",
 ];
 /// A payment's fields (`send.*`).
-const PAYMENT: &[&str] = &["txid", "outcome", "versions", "reason", "network", "wallet"];
+const PAYMENT: &[&str] = &[
+    "txid", "outcome", "versions", "reason", "network", "wallet", "org",
+];
 const BLOCK: &[&str] = &["position", "transactions", "matched", "legs"];
 const SETTLE: &[&str] = &[
+    "org",
     "wallet",
     "asset",
     "position",
@@ -83,17 +86,17 @@ const FIELDS: &[(&str, &[&[&str]])] = &[
     (
         "index.leg",
         &[&[
-            "wallet", "asset", "kind", "amount", "txid", "position", "total",
+            "org", "wallet", "asset", "kind", "amount", "txid", "position", "total",
         ]],
     ),
     ("index.found", &[&["txid", "position", "reverted"]]),
     ("index.settle.unchanged", &[SETTLE]),
     ("index.settle.adjusted", &[SETTLE]),
-    ("trigger.refused", &[&["trigger_id", "reason"]]),
-    ("trigger.skipped", &[&["trigger_id", "reason"]]),
+    ("trigger.refused", &[&["org", "trigger_id", "reason"]]),
+    ("trigger.skipped", &[&["org", "trigger_id", "reason"]]),
     (
         "trigger.fired",
-        &[&["trigger_id", "wallet", "asset", "amount", "job_id"]],
+        &[&["org", "trigger_id", "wallet", "asset", "amount", "job_id"]],
     ),
     ("trigger.round.acted", &[ROUND]),
     ("trigger.round.idle", &[ROUND]),

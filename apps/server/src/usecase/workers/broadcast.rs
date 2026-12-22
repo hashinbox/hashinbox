@@ -756,7 +756,9 @@ impl Worker for Broadcast {
     }
 
     /// One run, in its network's span (inside the executor's job span) and
-    /// its payment's (`wallet`: its sender): see the module.
+    /// its payment's (`wallet`: its sender; `org`: the sender's
+    /// organization, named once the run has read it, [`Self::name_org`]):
+    /// see the module.
     /// A run of a payment already recorded never runs out of attempts: its
     /// transient failure waits for the next check instead (`Again`, attempts
     /// cleared), so a signed payment always reaches its end. Before it is
@@ -766,8 +768,10 @@ impl Worker for Broadcast {
     async fn run(&self, mut task: Context<'_, SendIntent, Progress>) -> Ack {
         let network = task.input().sender().network;
         let span = crate::usecase::network_span(&network);
-        let payment =
-            span.in_scope(|| tracing::info_span!("payment", wallet = %task.input().address));
+        let payment = span.in_scope(|| {
+            let org = tracing::field::Empty;
+            tracing::info_span!("payment", wallet = %task.input().address, org)
+        });
         let run = self.payment(&mut task).instrument(payment).instrument(span);
         let ack = match tokio::time::timeout(RUN, run).await {
             Ok(ack) => ack,
@@ -807,9 +811,28 @@ impl Broadcast {
         timeout
     }
 
+    /// Names the organization keeping the sender's wallet on the payment's
+    /// span (`org`), so the payment's events are that organization's to
+    /// read. Its first step, inside the run [`RUN`] times and never before
+    /// it: a wait for a connection here must not use up the time
+    /// [`Self::cut`] has left before the executor's timeout. A failed read
+    /// names none: the payment runs all the same, and its entries are the
+    /// server's own.
+    async fn name_org(&self, sender: &Address) {
+        let Ok(id) = WalletId::of(sender) else {
+            return;
+        };
+        let found = dsql::with_conn(&self.db, async |c| wallet::db::get_org(c, &id).await);
+        if let Ok(org) = found.await {
+            tracing::Span::current().record("org", org.as_str());
+        }
+    }
+
     /// [`Worker::run`]'s work.
     async fn payment(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
-        let network = task.input().sender().network;
+        let sender = task.input().sender();
+        self.name_org(&sender).await;
+        let network = sender.network;
         let tracking = self.tracking(&network);
         let again = |why: Option<String>| Ack::Again(next_check(tracking.check), why);
 
