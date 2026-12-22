@@ -181,7 +181,9 @@ pub(crate) async fn create_index(
         .insert(&target.with_birthday(start))
         .await?;
     let created = dsql::with_conn(db, async |c| {
-        wallet_index::db::get_at_tip(c, &index).await.optional()
+        wallet_index::db::get_at_tip(c, org, &index)
+            .await
+            .optional()
     });
     let created = created
         .await?
@@ -189,7 +191,7 @@ pub(crate) async fn create_index(
     Ok((true, created))
 }
 
-/// Reads wallet `id`'s index of `asset` again from the chain's balance
+/// Reads the index of `asset` of wallet `id` of `org` again from the chain's balance
 /// (design 083 §9.1): in one write, its mined legs above the chain's final
 /// block `F` (the indexer's last read) are deleted and its progress unset,
 /// its birthday below the line, so the indexer settles it at a final block `S` and reads on from `S + 1`;
@@ -204,6 +206,7 @@ pub(crate) async fn create_index(
 pub(crate) async fn reconcile(
     container: &Container<Transport>,
     conn: &mut Conn,
+    org: &OrgId,
     id: &WalletId,
     asset: &str,
 ) -> Result<WalletIndex, Error> {
@@ -223,13 +226,15 @@ pub(crate) async fn reconcile(
     };
     let (confirmed, below) = (int(confirmed)?, int(line.saturating_sub(1))?);
     let (changed, found) = dsql::begin(conn, async |tx| {
-        let changed = wallet_index::db::reconcile(tx, &index, below).await?;
+        let changed = wallet_index::db::reconcile(tx, org, &index, below).await?;
         if changed > 0 {
             leg::db::delete_above(tx, &index, confirmed).await?;
         }
         Ok::<_, error::Error>((
             changed,
-            wallet_index::db::get_at_tip(tx, &index).await.optional()?,
+            wallet_index::db::get_at_tip(tx, org, &index)
+                .await
+                .optional()?,
         ))
     })
     .await?;

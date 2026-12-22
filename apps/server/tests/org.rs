@@ -3,7 +3,7 @@
 //! exemption (`/health`, `/openapi.json`); settings and the recovery
 //! passphrase kept per organization; a user in several organizations, its
 //! scopes, its sessions, its logins and its keys each organization's own; a
-//! wallet, with its tags and sends, its organization's alone.
+//! wallet, with its tags, sends, indexes and legs, its organization's alone.
 
 use std::{sync::Arc, time::Duration};
 
@@ -32,7 +32,7 @@ use crate::{
         Client, Json as DbJson, Organization, Session, User,
         organization::{self, CATCH_ALL, OrgId},
         session::{Claimed, SessionId},
-        setting, user, user_2fa, user_key,
+        setting, user, user_2fa, user_key, wallet_index,
     },
     usecase::{
         sessions::reason,
@@ -1625,4 +1625,163 @@ async fn of_two_organizations_adding_one_new_address_at_once_one_does() {
         in_b
     };
     assert_eq!(winner, StatusCode::OK, "the one that created it reads it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_indexes_and_legs_of_a_wallet_are_its_organizations() {
+    const INDEX: &str = "bitcoin.regtest.alice.native";
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+    let (in_a, in_b) = (Some(in_a.as_str()), Some(in_b.as_str()));
+    let alice = "/v1/wallets/bitcoin.regtest.alice";
+    let nobody = "/v1/wallets/bitcoin.regtest.nobody";
+
+    // Organization a watches alice and indexes it; the index holds one leg.
+    let (status, kept) =
+        add_wallet(&router, A_HOST, in_a.unwrap(), json!({"address": "alice"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{kept}");
+    let indexes = |wallet: &str| format!("{wallet}/indexes");
+    let native = |wallet: &str| format!("{wallet}/indexes/native");
+    let new = Some(json!({"asset": "native", "start": 0}));
+    let (status, index) = call(
+        &router,
+        (Method::POST, &indexes(alice)),
+        a,
+        in_a,
+        new.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{index}");
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(
+        "INSERT INTO leg (id, leg_index, kind, address, asset, amount, wallet_index_id,
+           position, seq, total, total_received, total_sent)
+         VALUES ('bitcoin.regtest.alice.native.adjustment.3.0', 0, 6, 'alice', 'native', '5',
+           'bitcoin.regtest.alice.native', 3, 1, '5', '0', '0')",
+    )
+    .await
+    .expect("a leg");
+    drop(conn);
+    let own = async || {
+        let (status, wallet) = call(&router, (Method::GET, alice), a, in_a, None).await;
+        assert_eq!(status, StatusCode::OK, "{wallet}");
+        wallet["indexes"]["native"].clone()
+    };
+    let before = own().await;
+    assert_eq!(before["state"], "indexing", "{before}");
+
+    // In organization b each route under a's wallet answers exactly what it
+    // answers for a wallet nobody keeps, and changes nothing.
+    let unknown = call(
+        &router,
+        (Method::POST, &indexes(nobody)),
+        b,
+        in_b,
+        new.clone(),
+    )
+    .await;
+    let theirs = call(&router, (Method::POST, &indexes(alice)), b, in_b, new).await;
+    assert_eq!(theirs.0, StatusCode::NOT_FOUND, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    let set = |state: &str| Some(json!({"index_state": state}));
+    let unknown = call(
+        &router,
+        (Method::PATCH, &native(nobody)),
+        b,
+        in_b,
+        set("paused"),
+    )
+    .await;
+    let theirs = call(
+        &router,
+        (Method::PATCH, &native(alice)),
+        b,
+        in_b,
+        set("paused"),
+    )
+    .await;
+    assert_eq!(theirs.0, StatusCode::NOT_FOUND, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    assert_eq!(own().await, before, "b paused it");
+    let (status, paused) = call(
+        &router,
+        (Method::PATCH, &native(alice)),
+        a,
+        in_a,
+        set("paused"),
+    )
+    .await;
+    assert_eq!(
+        (status, &paused["state"]),
+        (StatusCode::OK, &json!("paused"))
+    );
+    let theirs = call(
+        &router,
+        (Method::PATCH, &native(alice)),
+        b,
+        in_b,
+        set("indexing"),
+    )
+    .await;
+    assert_eq!(theirs, unknown);
+    assert_eq!(own().await["state"], "paused", "b resumed it");
+    let (status, resumed) = call(
+        &router,
+        (Method::PATCH, &native(alice)),
+        a,
+        in_a,
+        set("indexing"),
+    )
+    .await;
+    assert_eq!(
+        (status, &resumed["state"]),
+        (StatusCode::OK, &json!("indexing"))
+    );
+
+    let legs = |wallet: &str| format!("{wallet}/indexes/native/legs");
+    let (status, page) = call(&router, (Method::GET, &legs(alice)), a, in_a, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["legs"].as_array().map(Vec::len), Some(1), "{page}");
+    let unknown = call(&router, (Method::GET, &legs(nobody)), b, in_b, None).await;
+    let theirs = call(&router, (Method::GET, &legs(alice)), b, in_b, None).await;
+    assert_eq!(theirs.0, StatusCode::OK, "{}", theirs.1);
+    assert_eq!(theirs.1, json!({"legs": [], "next_cursor": null}));
+    assert_eq!(theirs, unknown);
+
+    // The scripted chain reads no balance, so a reconcile is refused before
+    // any wallet is looked at: the statements under it are asked directly.
+    let reconcile = |wallet: &str| format!("{wallet}/indexes/native/reconcile");
+    let unknown = call(&router, (Method::POST, &reconcile(nobody)), b, in_b, None).await;
+    let theirs = call(&router, (Method::POST, &reconcile(alice)), b, in_b, None).await;
+    assert_eq!(theirs, unknown);
+    let (org_a, org_b) = (OrgId::parse("a").unwrap(), OrgId::parse("b").unwrap());
+    let (seen, changed) = dsql::with_conn(&state.db, async |c| {
+        let seen = wallet_index::db::get_at_tip(c, &org_b, INDEX)
+            .await
+            .optional()?;
+        let changed = wallet_index::db::reconcile(c, &org_b, INDEX, 0).await?;
+        Ok::<_, error::Error>((seen.is_some(), changed))
+    })
+    .await
+    .expect("a read");
+    assert_eq!((seen, changed), (false, 0));
+    assert_eq!(own().await, before, "b reconciled it");
+    let changed = dsql::with_conn(&state.db, async |c| {
+        wallet_index::db::reconcile(c, &org_a, INDEX, 0).await
+    })
+    .await
+    .expect("a write");
+    assert_eq!(changed, 1);
+
+    // b cannot delete it; a can, and its leg goes with it.
+    let unknown = call(&router, (Method::DELETE, &native(nobody)), b, in_b, None).await;
+    let theirs = call(&router, (Method::DELETE, &native(alice)), b, in_b, None).await;
+    assert_eq!(theirs.0, StatusCode::NOT_FOUND, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    let (_, page) = call(&router, (Method::GET, &legs(alice)), a, in_a, None).await;
+    assert_eq!(page["legs"].as_array().map(Vec::len), Some(1), "{page}");
+    let (status, body) = call(&router, (Method::DELETE, &native(alice)), a, in_a, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(own().await, Value::Null);
 }

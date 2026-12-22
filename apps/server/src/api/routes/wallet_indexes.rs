@@ -171,6 +171,7 @@ impl UpdateRequest {
     tag = "wallets"
 )]
 async fn update(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
@@ -179,18 +180,19 @@ async fn update(
     scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let Json(request) = request?;
     let index_state = request.index_state()?;
-    let (address, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
     // On a chain that reads balances a resumed index left behind the final
     // block settles there (the indexer's).
     let found = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             if index_state == base::IndexState::Indexing {
-                wallet_index::db::resume(tx, &index).await?;
+                wallet_index::db::resume(tx, &org, &index).await?;
             } else {
-                let asset = Some(path.asset.as_str());
-                wallet_index::db::update_state(tx, &address, asset, index_state, None).await?;
+                wallet_index::db::pause(tx, &org, &index).await?;
             }
-            wallet_index::db::get_at_tip(tx, &index).await.optional()
+            wallet_index::db::get_at_tip(tx, &org, &index)
+                .await
+                .optional()
         })
         .await
     });
@@ -220,6 +222,7 @@ async fn update(
     tag = "wallets"
 )]
 async fn remove(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
@@ -228,7 +231,7 @@ async fn remove(
     // The index and its progress.
     let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
     let removed = dsql::with_conn(&state.db, async |c| {
-        wallet_index::db::delete(c, &index).await
+        wallet_index::db::delete(c, &org, &index).await
     });
     ensure!(removed.await? != 0, NotFound, "no such index");
     Ok(StatusCode::NO_CONTENT)
@@ -260,6 +263,7 @@ async fn remove(
     tag = "wallets"
 )]
 async fn reconcile(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
@@ -267,7 +271,7 @@ async fn reconcile(
     scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let id = path.wallet()?;
     let index = dsql::with_conn(&state.db, async |c| {
-        wallets::reconcile(&state.container, c, &id, &path.asset).await
+        wallets::reconcile(&state.container, c, &org, &id, &path.asset).await
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(index)))

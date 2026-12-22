@@ -18,6 +18,7 @@ use super::{
     Block, Id, IdError,
     id::typed_id,
     int,
+    organization::OrgId,
     schema::{wallet, wallet_index, wallet_index_with_balance},
     uint,
     wallet::WalletId,
@@ -225,6 +226,19 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
+    /// Whether the wallet of the `wallet_index` row in hand is `$org`'s: one
+    /// probe of the wallet's primary key. An index has no organization of
+    /// its own; a route's statement on one carries this.
+    macro_rules! of_org {
+        ($org:expr) => {
+            diesel::dsl::exists(
+                wallet::table
+                    .filter(wallet::id.eq(wallet_index::wallet_id))
+                    .filter(wallet::org_id.eq($org)),
+            )
+        };
+    }
+
     /// One `wallet_index` row.
     #[derive(Queryable, Selectable, Insertable)]
     #[diesel(table_name = wallet_index, check_for_backend(dsql::Backend))]
@@ -330,18 +344,21 @@ pub(crate) mod db {
         }
     }
 
-    /// Index `id` (`{wallet_id}.{asset}`) as the wallet reads measure it
-    /// (against its network's `network` row).
+    /// Index `id` (`{wallet_id}.{asset}`) of a wallet of `org`, as the
+    /// wallet reads measure it (against its network's `network` row).
     ///
     /// # Errors
     ///
-    /// Not found unless kept; when the read fails or a stored value does not decode.
+    /// Not found unless kept in `org`; when the read fails or a stored value
+    /// does not decode.
     pub(crate) async fn get_at_tip(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
     ) -> error::Result<WalletIndex> {
         wallet_index_with_balance::table
             .find(id.as_ref())
+            .filter(wallet_index_with_balance::org_id.eq(org))
             .select(IndexRow::as_select())
             .get_result(conn)
             .await?
@@ -641,9 +658,14 @@ pub(crate) mod db {
         })
     }
 
-    /// Resumes index `id`, indexing, clearing its reason; how many (0 or 1).
-    pub(crate) async fn resume(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
-        diesel::update(wallet_index::table.find(id.as_ref()))
+    /// Resumes index `id` of a wallet of `org`, indexing, clearing its
+    /// reason; how many (0 or 1).
+    pub(crate) async fn resume(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::update(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
             .set((
                 wallet_index::state.eq(code(base::IndexState::Indexing)),
                 wallet_index::reason.eq(None::<String>),
@@ -652,17 +674,36 @@ pub(crate) mod db {
             .await
     }
 
-    /// Unsets the progress of index `id` when it is indexing, its birthday
-    /// at most `below`, the block under the chain's line: its next block is
-    /// below the line, so the indexer settles it again. How many (0 or 1).
+    /// Pauses index `id` of a wallet of `org`, clearing its reason; how many
+    /// (0 or 1).
+    pub(crate) async fn pause(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::update(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
+            .set((
+                wallet_index::state.eq(code(base::IndexState::Paused)),
+                wallet_index::reason.eq(None::<String>),
+            ))
+            .execute(conn)
+            .await
+    }
+
+    /// Unsets the progress of index `id` of a wallet of `org` when it is
+    /// indexing, its birthday at most `below`, the block under the chain's
+    /// line: its next block is below the line, so the indexer settles it
+    /// again. How many (0 or 1).
     pub(crate) async fn reconcile(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         below: i64,
     ) -> QueryResult<usize> {
         diesel::update(
             wallet_index::table
                 .find(id.as_ref())
+                .filter(of_org!(org))
                 .filter(wallet_index::state.eq(code(base::IndexState::Indexing))),
         )
         .set((
@@ -716,9 +757,13 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// Forgets index `id`; how many went (0 or 1).
-    pub(crate) async fn delete(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
-        diesel::delete(wallet_index::table.find(id.as_ref()))
+    /// Forgets index `id` of a wallet of `org`; how many went (0 or 1).
+    pub(crate) async fn delete(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::delete(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
             .execute(conn)
             .await
     }
