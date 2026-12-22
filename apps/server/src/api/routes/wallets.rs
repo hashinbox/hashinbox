@@ -27,6 +27,7 @@ use crate::{
     api::{AppState, IndexParams, create_status},
     models::{
         Wallet,
+        organization::OrgId,
         wallet::{self, WalletId},
     },
     usecase::wallets::{self, NewWallet},
@@ -125,6 +126,7 @@ impl CreateRequest {
     tag = "wallets"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
@@ -134,7 +136,7 @@ async fn create(
     request.validate()?;
     let new = request.wallet();
     let (created, wallet) = dsql::with_conn(&state.db, async |c| {
-        wallets::create(&state.container, c, new).await
+        wallets::create(&state.container, c, &org, new).await
     })
     .await?;
     Ok((create_status(created), Json(wallet)))
@@ -171,6 +173,7 @@ struct ListResponse {
     tag = "wallets"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
@@ -179,8 +182,10 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("wallet list")?;
     let limit = page.limit;
-    let wallets =
-        dsql::with_conn(&state.db, async |c| wallet::db::find_page(c, page).await).await?;
+    let wallets = dsql::with_conn(&state.db, async |c| {
+        wallet::db::find_page(c, &org, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: wallets.cursor(limit),
         wallets,
@@ -214,6 +219,7 @@ pub(super) struct WalletPath {
     tag = "wallets"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
@@ -222,7 +228,7 @@ async fn read(
     // In its chain's canonical form; never its key.
     let id = WalletId::of(&state.container.parse(&WalletId::parse(&path.id)?)?)?;
     let found = dsql::with_conn(&state.db, async |c| {
-        wallet::db::get(c, &id).await.optional()
+        wallet::db::get(c, &org, &id).await.optional()
     })
     .await?;
     Ok(Json(

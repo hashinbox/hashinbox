@@ -168,6 +168,10 @@ impl dsql::Keyed for UserKey {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::{
+        dsl::case_when,
+        sql_types::{BigInt, Nullable},
+    };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Key `id` of organization `org`; not found unless kept there.
@@ -266,11 +270,6 @@ pub(crate) mod db {
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
-        use diesel::{
-            dsl::case_when,
-            sql_types::{BigInt, Nullable},
-        };
-
         let later = case_when(
             user_key::invalidated_at
                 .is_null()

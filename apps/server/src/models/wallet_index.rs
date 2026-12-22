@@ -18,6 +18,7 @@ use super::{
     Block, Id, IdError,
     id::typed_id,
     int,
+    organization::OrgId,
     schema::{wallet, wallet_index, wallet_index_with_balance},
     uint,
     wallet::WalletId,
@@ -225,6 +226,19 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
+    /// Whether the wallet of the `wallet_index` row in hand is `$org`'s: one
+    /// probe of the wallet's primary key. An index has no organization of
+    /// its own; a route's statement on one carries this.
+    macro_rules! of_org {
+        ($org:expr) => {
+            diesel::dsl::exists(
+                wallet::table
+                    .filter(wallet::id.eq(wallet_index::wallet_id))
+                    .filter(wallet::org_id.eq($org)),
+            )
+        };
+    }
+
     /// One `wallet_index` row.
     #[derive(Queryable, Selectable, Insertable)]
     #[diesel(table_name = wallet_index, check_for_backend(dsql::Backend))]
@@ -330,18 +344,21 @@ pub(crate) mod db {
         }
     }
 
-    /// Index `id` (`{wallet_id}.{asset}`) as the wallet reads measure it
-    /// (against its network's `network` row).
+    /// Index `id` (`{wallet_id}.{asset}`) of a wallet of `org`, as the
+    /// wallet reads measure it (against its network's `network` row).
     ///
     /// # Errors
     ///
-    /// Not found unless kept; when the read fails or a stored value does not decode.
+    /// Not found unless kept in `org`; when the read fails or a stored value
+    /// does not decode.
     pub(crate) async fn get_at_tip(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
     ) -> error::Result<WalletIndex> {
         wallet_index_with_balance::table
             .find(id.as_ref())
+            .filter(wallet_index_with_balance::org_id.eq(org))
             .select(IndexRow::as_select())
             .get_result(conn)
             .await?
@@ -641,9 +658,14 @@ pub(crate) mod db {
         })
     }
 
-    /// Resumes index `id`, indexing, clearing its reason; how many (0 or 1).
-    pub(crate) async fn resume(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
-        diesel::update(wallet_index::table.find(id.as_ref()))
+    /// Resumes index `id` of a wallet of `org`, indexing, clearing its
+    /// reason; how many (0 or 1).
+    pub(crate) async fn resume(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::update(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
             .set((
                 wallet_index::state.eq(code(base::IndexState::Indexing)),
                 wallet_index::reason.eq(None::<String>),
@@ -652,17 +674,36 @@ pub(crate) mod db {
             .await
     }
 
-    /// Unsets the progress of index `id` when it is indexing, its birthday
-    /// at most `below`, the block under the chain's line: its next block is
-    /// below the line, so the indexer settles it again. How many (0 or 1).
+    /// Pauses index `id` of a wallet of `org`, clearing its reason; how many
+    /// (0 or 1).
+    pub(crate) async fn pause(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::update(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
+            .set((
+                wallet_index::state.eq(code(base::IndexState::Paused)),
+                wallet_index::reason.eq(None::<String>),
+            ))
+            .execute(conn)
+            .await
+    }
+
+    /// Unsets the progress of index `id` of a wallet of `org` when it is
+    /// indexing, its birthday at most `below`, the block under the chain's
+    /// line: its next block is below the line, so the indexer settles it
+    /// again. How many (0 or 1).
     pub(crate) async fn reconcile(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         below: i64,
     ) -> QueryResult<usize> {
         diesel::update(
             wallet_index::table
                 .find(id.as_ref())
+                .filter(of_org!(org))
                 .filter(wallet_index::state.eq(code(base::IndexState::Indexing))),
         )
         .set((
@@ -716,9 +757,13 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// Forgets index `id`; how many went (0 or 1).
-    pub(crate) async fn delete(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
-        diesel::delete(wallet_index::table.find(id.as_ref()))
+    /// Forgets index `id` of a wallet of `org`; how many went (0 or 1).
+    pub(crate) async fn delete(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::delete(wallet_index::table.find(id.as_ref()).filter(of_org!(org)))
             .execute(conn)
             .await
     }
@@ -750,9 +795,9 @@ pub(crate) mod db {
         .await
     }
 
-    /// The fully indexed indexes of `network` that `selector` picks:
-    /// indexing (not paused or without data) and indexed
-    /// through a position at or above `confirmed`, the network's
+    /// The fully indexed indexes of `network` that `selector` picks among
+    /// the wallets of `org`: indexing (not paused or without data) and
+    /// indexed through a position at or above `confirmed`, the network's
     /// confirmed position (the universe, so `Not` is relative to it), with
     /// the view's balances there (what [`WalletIndex::index`] reads), in
     /// one query.
@@ -763,25 +808,28 @@ pub(crate) mod db {
     /// balance is negative.
     pub(crate) async fn find_selected(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
     ) -> error::Result<Vec<Index>> {
-        read(conn, network, selector, confirmed, true)
+        read(conn, org, network, selector, confirmed, true)
             .await?
             .into_iter()
             .map(WalletIndex::index)
             .collect()
     }
 
-    /// Of `wanted` (address, asset) on `network`, the fully indexed indexes,
-    /// as [`find_selected`] reads them; the rest are left out.
+    /// Of `wanted` (address, asset) on `network`, the fully indexed indexes
+    /// of wallets of `org`, as [`find_selected`] reads them; the rest are
+    /// left out.
     ///
     /// # Errors
     ///
     /// As [`find_selected`], or when a part of a pair holds a dot.
     pub(crate) async fn find(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         wanted: &[(Address, Asset)],
         confirmed: i64,
@@ -790,7 +838,7 @@ pub(crate) mod db {
             .iter()
             .map(|(address, asset)| Ok(String::from(WalletIndexId::of(address, asset)?)))
             .collect::<error::Result<_>>()?;
-        find_selected(conn, network, &Selector::Ids(ids), confirmed).await
+        find_selected(conn, org, network, &Selector::Ids(ids), confirmed).await
     }
 
     /// The indexes `ids` of `network` (kept ones; fully indexed or not), as
@@ -819,6 +867,22 @@ pub(crate) mod db {
                 .unwrap_or_else(Decimal::zero);
             spendable + takes >= Decimal::zero()
         }
+    }
+
+    /// Of indexes `ids`, those of a wallet of `org`.
+    pub(crate) async fn find_kept(
+        conn: &mut Conn,
+        org: &OrgId,
+        ids: &BTreeSet<String>,
+    ) -> QueryResult<BTreeSet<String>> {
+        let kept: Vec<String> = wallet_index::table
+            .inner_join(wallet::table)
+            .filter(wallet_index::id.eq_any(ids))
+            .filter(wallet::org_id.eq(org))
+            .select(wallet_index::id)
+            .load(conn)
+            .await?;
+        Ok(kept.into_iter().collect())
     }
 
     /// The ids of `ids` not kept, in their order.
@@ -853,24 +917,28 @@ pub(crate) mod db {
     #[cfg(test)]
     pub(crate) async fn find_by_ids(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         ids: &[impl AsRef<str>],
         confirmed: i64,
     ) -> error::Result<std::collections::BTreeMap<String, WalletIndex>> {
         let picked = Selector::Ids(ids.iter().map(|id| id.as_ref().to_owned()).collect());
-        let found = read(conn, network, &picked, confirmed, false).await?;
+        let found = read(conn, org, network, &picked, confirmed, false).await?;
         Ok(found
             .into_iter()
             .map(|one| (one.id.clone().into(), one))
             .collect())
     }
 
-    /// The indexes of `network` that `selector` picks, only those indexing
-    /// and indexed through a position at or above `confirmed` when
-    /// `fully_indexed`,
+    /// The indexes of `network` that `selector` picks among the wallets of
+    /// `org`, only those indexing and indexed through a position at or above
+    /// `confirmed` when `fully_indexed`,
     /// with the view's balances at the confirmed position, in one query.
+    /// The organization is a condition of its own beside the selector's,
+    /// which stays in its parentheses: no `Not` reaches it.
     async fn read(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
@@ -910,13 +978,15 @@ pub(crate) mod db {
             FROM wallet_index_with_balance wi
             WHERE wi.chain = ?
               AND wi.network = ?
+              AND wi.org_id = ?
               AND ({indexed})
               AND ({picked})
             ORDER BY wi.wallet_id, wi.asset"
         ))
         .into_boxed()
         .bind::<Text, _>(network.chain.as_str().to_owned())
-        .bind::<Text, _>(network.name.clone());
+        .bind::<Text, _>(network.name.clone())
+        .bind::<Text, _>(org.as_str().to_owned());
         if fully_indexed {
             query = query.bind::<BigInt, _>(confirmed);
         }

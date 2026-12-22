@@ -21,7 +21,10 @@ use crate::models::Session;
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::wallet::{self, WalletId},
+    models::{
+        organization::OrgId,
+        wallet::{self, WalletId},
+    },
     usecase::wallets,
 };
 
@@ -60,6 +63,7 @@ struct ListResponse {
     tag = "triggers"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
@@ -69,7 +73,7 @@ async fn list(
     let page = index.page("tags")?;
     let limit = page.limit;
     let tags = dsql::with_conn(&state.db, async |c| {
-        wallet::db::find_tags_page(c, page).await
+        wallet::db::find_tags_page(c, &org, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -121,6 +125,7 @@ impl TagPath {
     tag = "triggers"
 )]
 async fn add(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
@@ -129,7 +134,7 @@ async fn add(
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {
-        wallets::set_tag(&state.container, c, &id, path.tag, true).await
+        wallets::set_tag(&state.container, c, &org, &id, path.tag, true).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -154,6 +159,7 @@ async fn add(
     tag = "triggers"
 )]
 async fn remove(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
@@ -162,7 +168,7 @@ async fn remove(
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {
-        wallets::set_tag(&state.container, c, &id, path.tag, false).await
+        wallets::set_tag(&state.container, c, &org, &id, path.tag, false).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

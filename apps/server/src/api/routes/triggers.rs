@@ -36,6 +36,7 @@ use crate::{
     api::AppState,
     models::{
         self, Trigger,
+        organization::OrgId,
         trigger::{self, Check, Filter},
         trigger_run::{self, Run, RunOutcome},
     },
@@ -77,6 +78,7 @@ struct ListResponse {
     tag = "triggers"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
@@ -85,8 +87,10 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("triggers")?;
     let limit = page.limit;
-    let triggers =
-        dsql::with_conn(&state.db, async |c| trigger::db::find_page(c, page).await).await?;
+    let triggers = dsql::with_conn(&state.db, async |c| {
+        trigger::db::find_page(c, &org, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: triggers.cursor(limit),
         triggers,
@@ -134,10 +138,18 @@ impl Definition {
 }
 
 impl Definition {
-    /// The trigger it describes as trigger `id` of group `group_id`;
-    /// enabled when it does not say.
-    fn trigger(self, id: String, group_id: String, created_at: i64, updated_at: i64) -> Trigger {
+    /// The trigger it describes as trigger `id` of group `group_id` in
+    /// `org`; enabled when it does not say.
+    fn trigger(
+        self,
+        org: &OrgId,
+        id: String,
+        group_id: String,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Trigger {
         Trigger {
+            org_id: org.clone(),
             id,
             chain: self.chain,
             network: self.network,
@@ -247,6 +259,7 @@ struct CreateResponse {
     tag = "triggers"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<BatchRequest>, JsonRejection>,
@@ -262,7 +275,7 @@ async fn create(
         // A missing id is the request's to refuse; an empty one fails the
         // trigger's own check.
         let id = definition.id.clone().unwrap_or_default();
-        let row = definition.trigger(id, group.clone(), now, now);
+        let row = definition.trigger(&org, id, group.clone(), now, now);
         check(&state.container, &state.actions, &row)?;
         rows.push(row);
     }
@@ -299,13 +312,14 @@ struct TriggerPath {
     tag = "triggers"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
 ) -> Result<Json<Trigger>, Error> {
     scope::require!(session, "com.hashinbox.triggers:read");
     let found = dsql::with_conn(&state.db, async |c| {
-        trigger::db::get_by_id(c, &path.id).await.optional()
+        trigger::db::get_by_id(c, &org, &path.id).await.optional()
     });
     Ok(Json(
         found
@@ -336,6 +350,7 @@ async fn read(
     tag = "triggers"
 )]
 async fn replace(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
@@ -348,10 +363,10 @@ async fn replace(
     // too when not given: not written, so a pause meanwhile stays.
     let row = dsql::with_conn(&state.db, async |c| {
         let missing = || Error::not_found("no such trigger");
-        let kept = trigger::db::get_by_id(c, &path.id).await.optional()?;
+        let kept = trigger::db::get_by_id(c, &org, &path.id).await.optional()?;
         let kept = kept.ok_or_else(missing)?;
         let enabled = definition.enabled;
-        let row = definition.trigger(path.id, kept.group_id, kept.created_at, now());
+        let row = definition.trigger(&org, path.id, kept.group_id, kept.created_at, now());
         check(&state.container, &state.actions, &row)?;
         let updated = trigger::db::update(c, &row, enabled).await.optional()?;
         Ok::<_, Error>(Trigger {
@@ -378,12 +393,15 @@ async fn replace(
     tag = "triggers"
 )]
 async fn delete(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
 ) -> Result<StatusCode, Error> {
     scope::require!(session, "com.hashinbox.triggers");
-    let deleted = dsql::with_conn(&state.db, async |c| trigger::db::delete(c, &path.id).await);
+    let deleted = dsql::with_conn(&state.db, async |c| {
+        trigger::db::delete(c, &org, &path.id).await
+    });
     ensure!(deleted.await? != 0, NotFound, "no such trigger");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -444,6 +462,7 @@ struct RunsResponse {
     tag = "triggers"
 )]
 async fn runs(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
@@ -454,7 +473,7 @@ async fn runs(
     let page = index.page("runs")?;
     let limit = page.limit;
     let runs = dsql::with_conn(&state.db, async |c| {
-        trigger_run::db::find_page(c, &path.id, page).await
+        trigger_run::db::find_page(c, &org, &path.id, page).await
     })
     .await?;
     Ok(Json(RunsResponse {

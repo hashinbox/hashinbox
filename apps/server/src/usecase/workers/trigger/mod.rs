@@ -1,7 +1,10 @@
 //! Triggers (docs/design/065-pipes.md, 077): the [`Round`] job, one round
 //! of a network's triggers, queued by the index job at the tip. The round
 //! itself is the `trigger` package's; this worker reads it over SQLite,
-//! writes what it decided, and its actions are [`actions`].
+//! writes what it decided, and its actions are [`actions`]. The job is every
+//! organization's: each organization's triggers decide in a round of their
+//! own over that organization's wallets, and all of it is kept in the job's
+//! one write.
 //!
 //! A round's topic is the whole network (`chain:network`), so it never runs
 //! beside a broadcast of that network, and the jobs it starts run after it:
@@ -31,7 +34,10 @@ use tracing::Instrument as _;
 use super::{TIMEOUT, broadcast::SendIntent, index::Target};
 use crate::{
     db::Db,
-    models::{Json, Task as Row, TriggerRun, int, network_index, task, trigger, trigger_run, uint},
+    models::{
+        Json, Task as Row, TriggerRun, int, network_index, organization::OrgId, task, trigger,
+        trigger_run, uint,
+    },
     usecase::{tasks::Queue, trigger::SqlStore},
 };
 
@@ -112,20 +118,35 @@ impl Worker for Round {
             let Some((confirmed, triggers)) = read.await? else {
                 return Ok::<_, error::Error>(Ack::Idle);
             };
-            let round = ::trigger::Round::new(
-                &self.actions,
-                fees,
-                &service.assets,
-                network.clone(),
-                uint(confirmed)?,
-                now,
-            );
-            // Its wallet reads are pinned to `confirmed`, and the round's
-            // topic keeps the network's broadcasts out: no snapshot needed.
-            let mut store = SqlStore::new(self.db.clone(), network.clone(), confirmed);
-            let decided = round.run(&mut store, triggers).await;
+            let at = uint(confirmed)?;
+            // One round and one store for each organization, in turn (the
+            // triggers come by organization): a trigger sees only its
+            // organization's wallets, and no read answered for one
+            // organization answers another's. A store's wallet reads are
+            // pinned to `confirmed`, and the job's topic keeps the network's
+            // broadcasts out: no snapshot needed.
+            let mut decided = Vec::with_capacity(triggers.len());
+            let mut rest = triggers.into_iter().peekable();
+            while let Some(org) = rest.peek().map(|(org, _)| org.clone()) {
+                let mut own = Vec::new();
+                while let Some((_, enabled)) = rest.next_if(|(of, _)| *of == org) {
+                    own.push(enabled);
+                }
+                let round = ::trigger::Round::new(
+                    &self.actions,
+                    fees.clone(),
+                    &service.assets,
+                    network.clone(),
+                    at,
+                    now,
+                );
+                let (db, of) = (self.db.clone(), org.clone());
+                let mut store = SqlStore::new(db, of, network.clone(), confirmed);
+                let own = round.run(&mut store, own).await;
+                decided.extend(own.into_iter().map(|one| (org.clone(), one)));
+            }
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
-            for one in &decided {
+            for (_, one) in &decided {
                 let (trigger_id, stats) = (one.trigger.as_str(), one.last.stats);
                 wallets += stats.selected;
                 if let Some(reason) = &one.last.refused {
@@ -159,7 +180,7 @@ impl Worker for Round {
                 };
                 dsql::with_conn(&self.db, save).await?
             };
-            let queued = decided.iter().zip(&jobs).flat_map(|(one, ids)| {
+            let queued = decided.iter().zip(&jobs).flat_map(|((_, one), ids)| {
                 let effects = one.effects.iter().zip(ids);
                 effects.map(|(effect, id)| (one.trigger.as_str(), effect, *id))
             });
@@ -201,7 +222,8 @@ impl Worker for Round {
 }
 
 /// Every trigger's last round, and each acting one's jobs and run, at
-/// `now`; each decision's job ids, in effect order. A trigger disabled or
+/// `now`, each in its organization; each decision's job ids, in effect
+/// order. A trigger disabled or
 /// deleted since the round read it keeps nothing and queues nothing (no
 /// ids). The one write to
 /// the queue outside its store, allowed because the jobs are not unique:
@@ -212,12 +234,12 @@ async fn save(
     conn: &mut Conn,
     round: &Job,
     now: u64,
-    decided: &[Decision<Job>],
+    decided: &[(OrgId, Decision<Job>)],
 ) -> error::Result<Vec<Vec<i64>>> {
     let now = int(now)?;
     let mut queued = Vec::with_capacity(decided.len());
-    for one in decided {
-        let kept = trigger::db::update_last_round(conn, &one.trigger, &one.last).await?;
+    for (org, one) in decided {
+        let kept = trigger::db::update_last_round(conn, org, &one.trigger, &one.last).await?;
         if kept == 0 || one.effects.is_empty() {
             queued.push(Vec::new());
             continue;
@@ -229,7 +251,7 @@ async fn save(
         let run = TriggerRun {
             jobs: Json(jobs.iter().map(ToString::to_string).collect()),
             stats: Json(one.last.stats),
-            ..TriggerRun::new(&one.trigger, now)
+            ..TriggerRun::new(org, &one.trigger, now)
         };
         trigger_run::db::insert(conn, &run).await?;
         queued.push(jobs);

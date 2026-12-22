@@ -18,7 +18,7 @@ use error::Context as _;
 
 use super::{
     Id, IdError, Json, NetworkAsset, block::BlockId, int,
-    market_candle_1h::MarketCandles1hExchangeAssetMapCached, schema::leg,
+    market_candle_1h::MarketCandles1hExchangeAssetMapCached, organization::OrgId, schema::leg,
     transaction::TransactionId, uint, wallet_index::WalletIndexId,
 };
 
@@ -498,6 +498,7 @@ impl dsql::Keyed for Movement {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use crate::models::schema::{block, transactions, wallet, wallet_index};
     use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
     /// The legs of `network`'s wallet indexes at or above `from`. An index
@@ -514,11 +515,13 @@ pub(crate) mod db {
         }};
     }
 
-    /// At most `page.limit` mined legs of wallet index `index` below
-    /// (position, seq) `page.after` when given, latest first, each with its
-    /// transaction's txid and state.
+    /// At most `page.limit` mined legs of wallet index `index` of a wallet
+    /// of `org`, below (position, seq) `page.after` when given, latest
+    /// first, each with its transaction's txid and state. None when `org`
+    /// keeps no such index.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Movement>> {
@@ -527,13 +530,18 @@ pub(crate) mod db {
         // (position, seq), the legs' order, as an adjustment takes the next
         // seq at a lower position; a reward or an adjustment has no
         // transaction, an adjustment no block.
-        use crate::models::schema::{block, transactions};
-
+        // Whether the index is `org`'s: its id is bound, so this is decided
+        // once, apart from the legs.
+        let kept = wallet_index::table
+            .inner_join(wallet::table)
+            .filter(wallet_index::id.eq(index.as_ref()))
+            .filter(wallet::org_id.eq(org));
         let mut query = leg::table
             .left_join(block::table.on(block::id.nullable().eq(leg::block)))
             .left_join(transactions::table.on(transactions::id.nullable().eq(leg::transaction)))
             .filter(leg::wallet_index_id.eq(index.as_ref()))
             .filter(leg::position.is_not_null())
+            .filter(diesel::dsl::exists(kept))
             .order((leg::position.desc(), leg::seq.desc()))
             .limit(page.limit)
             .select((
@@ -873,8 +881,6 @@ pub(crate) mod db {
         // The `Received` legs of an address with a coin, in blocks, not
         // archived, that no `Spent` leg of the same network consumes, in a
         // block or in a pending transaction (spent from broadcast on).
-        use crate::models::schema::{block, transactions};
-
         let (s, sb, st) = diesel::alias!(leg as s, block as sb, transactions as st);
         // A spend of the coin in a block of the network.
         let mined = s

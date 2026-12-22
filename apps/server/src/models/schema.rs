@@ -71,6 +71,7 @@ diesel::table! {
 diesel::table! {
     wallet (id) {
         id -> Text,
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         address -> Text,
@@ -173,6 +174,7 @@ diesel::table! {
         network -> Text,
         address -> Text,
         tags -> Text,
+        org_id -> Text,
         keyed -> Bool,
         indexed_through -> Nullable<BigInt>,
         behind_tip -> Nullable<BigInt>,
@@ -282,7 +284,8 @@ diesel::table! {
 
 diesel::table! {
     #[sql_name = "trigger"]
-    triggers (id) {
+    triggers (org_id, id) {
+        org_id -> Text,
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -315,7 +318,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    trigger_run (id) {
+    trigger_run (org_id, id) {
+        org_id -> Text,
         id -> Text,
         trigger -> Text,
         started_at -> BigInt,
@@ -329,7 +333,8 @@ diesel::table! {
     /// queued (`position` in the order queued), the job as it is now; NULL
     /// job parts when no longer kept, one row of NULLs for a run that queued
     /// none.
-    trigger_run_with_jobs (run, position) {
+    trigger_run_with_jobs (org_id, run, position) {
+        org_id -> Text,
         run -> Text,
         trigger -> Text,
         started_at -> BigInt,
@@ -422,7 +427,6 @@ diesel::table! {
 }
 
 diesel::joinable!(transactions -> block (block));
-diesel::joinable!(trigger_run -> triggers (trigger));
 diesel::joinable!(leg -> transactions (transaction));
 diesel::joinable!(leg -> block (block));
 diesel::joinable!(wallet_index -> wallet (wallet_id));

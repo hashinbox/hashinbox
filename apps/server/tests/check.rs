@@ -263,9 +263,15 @@ impl Fixture {
         let unspent = self.storage.find_unspent(&[alice()]).await.unwrap().len();
         let mut conn = self.db.conn().await.unwrap();
         let id = "bitcoin.regtest.alice.native";
-        let indexes = crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 1)
-            .await
-            .unwrap();
+        let indexes = crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network(),
+            &[id],
+            1,
+        )
+        .await
+        .unwrap();
         let spendable = indexes[id].spendable().unwrap();
         (unspent, spendable)
     }
@@ -459,10 +465,15 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
     let balances = async || {
         let mut conn = fixture.db.conn().await.unwrap();
         let id = "bitcoin.regtest.alice.native";
-        let mut indexes =
-            crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 5)
-                .await
-                .unwrap();
+        let mut indexes = crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network(),
+            &[id],
+            5,
+        )
+        .await
+        .unwrap();
         let index = indexes.remove(id).unwrap();
         let parse = |total: Option<String>| total.unwrap().parse::<Decimal>().unwrap();
         [

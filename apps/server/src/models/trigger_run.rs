@@ -4,12 +4,14 @@ use diesel::prelude::*;
 
 use ::trigger::Stats;
 
-use super::{Json, schema::trigger_run};
+use super::{Json, organization::OrgId, schema::trigger_run};
 
 /// One run of a trigger.
 #[derive(Clone, Debug, Queryable, Selectable, Insertable)]
 #[diesel(table_name = trigger_run, check_for_backend(dsql::Backend))]
 pub(crate) struct TriggerRun {
+    /// Its trigger's organization.
+    pub(crate) org_id: OrgId,
     pub(crate) id: String,
     pub(crate) trigger: String,
     /// Unix ms.
@@ -21,9 +23,10 @@ pub(crate) struct TriggerRun {
 }
 
 impl TriggerRun {
-    /// A run of `trigger` starting `now`.
-    pub(crate) fn new(trigger: &str, now: i64) -> Self {
+    /// A run of `trigger` of `org` starting `now`.
+    pub(crate) fn new(org: &OrgId, trigger: &str, now: i64) -> Self {
         Self {
+            org_id: org.clone(),
             id: format!("{trigger}.{now}"),
             trigger: trigger.to_owned(),
             started_at: now,
@@ -108,7 +111,10 @@ pub(crate) mod db {
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     use super::{Run, RunJob, TriggerRun};
-    use crate::models::schema::{trigger_run, triggers};
+    use crate::models::{
+        organization::OrgId,
+        schema::{trigger_run, triggers},
+    };
 
     /// How many runs started in each hour from `since` (Unix seconds) on, as
     /// (hour, count); hour 0 starts at `since`.
@@ -138,17 +144,19 @@ pub(crate) mod db {
             .values(run)
             .execute(conn)
             .await?;
-        diesel::update(triggers::table.find(&run.trigger))
+        diesel::update(triggers::table.find((&run.org_id, &run.trigger)))
             .set(triggers::last_run.eq(&run.id))
             .execute(conn)
             .await
     }
 
-    /// At most `page.limit` runs of `trigger`, latest first, started before
-    /// `page.after` when given, each with its send jobs still kept
-    /// (`trigger_run_with_jobs`), in one query.
+    /// At most `page.limit` runs of `trigger` of `org`, latest first,
+    /// started before `page.after` when given, each with its send jobs still
+    /// kept (`trigger_run_with_jobs`), in one query. A run's id is only its
+    /// organization's own, so both of the query's reads name `org`.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         trigger: &str,
         page: Page<i64>,
     ) -> QueryResult<Vec<Run>> {
@@ -165,12 +173,14 @@ pub(crate) mod db {
         }
 
         let runs = trigger_run::table
+            .filter(trigger_run::org_id.eq(org))
             .filter(trigger_run::trigger.eq(trigger))
             .filter(trigger_run::started_at.lt(page.after.unwrap_or(i64::MAX)))
             .order(trigger_run::started_at.desc())
             .limit(page.limit)
             .select(trigger_run::id);
         let rows: Vec<Row> = row::table
+            .filter(row::org_id.eq(org))
             .filter(row::run.eq_any(runs))
             .order((row::started_at.desc(), row::position))
             .select((

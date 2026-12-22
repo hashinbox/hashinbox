@@ -16,7 +16,7 @@ use crate::models::Session;
 
 use crate::{
     api::AppState,
-    models::wallet::WalletId,
+    models::{organization::OrgId, wallet::WalletId},
     usecase::wallets::{self, Transfer},
 };
 use error::Error;
@@ -119,6 +119,7 @@ struct SendResponse {
     tag = "transactions"
 )]
 async fn send(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
@@ -138,7 +139,7 @@ async fn send(
     };
     let (container, queue) = (&state.container, &state.queue);
     let job = dsql::with_conn(&state.db, async |c| {
-        wallets::send(container, c, queue, &id, &request.asset, transfer).await
+        wallets::send(container, c, queue, &org, &id, &request.asset, transfer).await
     })
     .await?;
     let job = job.to_string();

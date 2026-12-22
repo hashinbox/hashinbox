@@ -23,6 +23,7 @@ use crate::{
     api::AppState,
     models::{
         block,
+        organization::OrgId,
         transaction::{self, Transaction},
     },
 };
@@ -61,6 +62,7 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<BlockPath>,
@@ -80,7 +82,7 @@ async fn list(
             else {
                 return diesel::QueryResult::Ok(None);
             };
-            let page = transaction::db::find_by_block_page(tx, &block.id, page).await?;
+            let page = transaction::db::find_by_block_page(tx, &org, &block.id, page).await?;
             Ok(Some(page))
         })
         .await

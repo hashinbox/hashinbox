@@ -270,9 +270,12 @@ FROM "transaction" t;
 -- Every address the server knows on a network, keyed or watch-only: its
 -- key's curve and bytes (both NULL: watch-only, no key kept), and its tags
 -- (pipes' labels), a JSON list kept sorted, each once, each [a-z0-9-]{1,64}.
+-- org_id: the organization it belongs to. An address has one wallet here,
+-- so one organization: its indexes and legs are that organization's too.
 -- id: "{chain}.{network}.{address}".
 CREATE TABLE wallet (
     id      TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    org_id  TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
     chain   TEXT COLLATE "C" NOT NULL,
     network TEXT COLLATE "C" NOT NULL,
     address TEXT COLLATE "C" NOT NULL,
@@ -285,7 +288,11 @@ CREATE TABLE wallet (
     CHECK ((curve IS NULL) = (secret IS NULL)),
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
-CREATE INDEX wallet_network ON wallet (chain, network);
+-- A network's wallets (a reorg's), and an organization's of them (its round
+-- of triggers reads those alone).
+CREATE INDEX wallet_network ON wallet (chain, network, org_id);
+-- An organization's wallets, by id.
+CREATE INDEX wallet_org ON wallet (org_id, id);
 -- No index on `tags` (SQLite has one for its tag reads): a btree row holds
 -- at most 2704 bytes, so a wallet with many tags would be refused.
 
@@ -449,7 +456,7 @@ CREATE TABLE network_index (
     FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
 
--- A wallet index with its wallet's network, address and tags, whether its
+-- A wallet index with its wallet's network, address, tags and organization, whether its
 -- key is kept, the position it is indexed through and how far that is
 -- behind its network's indexer tip, and the indexer's confirmed position
 -- (`finality_at`). Its balances are NULL before its first block (NULL
@@ -476,6 +483,7 @@ SELECT
     w.network,
     w.address,
     w.tags,
+    w.org_id,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
     CASE WHEN i.tip - wi.indexed_at < 0 THEN 0 ELSE i.tip - wi.indexed_at END AS behind_tip,
@@ -653,10 +661,12 @@ CREATE INDEX log_market ON log (market, id);
 -- Entries by time: a jump to a moment, and the prune.
 CREATE INDEX log_at ON log (at);
 
--- One trigger (pipes): its selector, filter, check and action as JSON, the
--- types of `apps/server/src/models/trigger.rs`. id: its slug, chosen at creation.
+-- One trigger (pipes) of one organization: its selector, filter, check and
+-- action as JSON, the types of `apps/server/src/models/trigger.rs`. id: its
+-- slug, chosen at creation, its organization's own: another may use it too.
 CREATE TABLE "trigger" (
-    id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    org_id     TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
+    id         TEXT COLLATE "C" NOT NULL,
     chain      TEXT COLLATE "C" NOT NULL,
     network    TEXT COLLATE "C" NOT NULL,
     group_id   TEXT COLLATE "C" NOT NULL, -- The batch it was created in: one UUIDv7 per create.
@@ -668,11 +678,13 @@ CREATE TABLE "trigger" (
     created_at BIGINT  NOT NULL, -- Unix ms.
     updated_at BIGINT  NOT NULL, -- Unix ms.
     -- Its latest run, set in the write that records it; NULL: never run.
-    -- References trigger_run (id) ON DELETE SET NULL: added below it.
+    -- References trigger_run (org_id, id): added below it. A run goes only
+    -- with its trigger, never alone while it is the latest.
     last_run   TEXT COLLATE "C",
     -- JSON: what its last round saw (`trigger::LastRound`), acted or not;
     -- NULL: no round yet.
     last_round TEXT COLLATE "C"          CHECK (last_round IS JSON),
+    PRIMARY KEY (org_id, id),
     CHECK (length(id) BETWEEN 1 AND 64 AND id !~ '[^a-z0-9-]')
 );
 CREATE INDEX trigger_network ON "trigger" (chain, network);
@@ -680,17 +692,21 @@ CREATE INDEX trigger_group ON "trigger" (group_id);
 
 -- One run of a trigger: started when its action is decided, with the jobs
 -- it queued.
--- id: "{trigger}.{started_at}".
+-- id: "{trigger}.{started_at}": the same in every organization whose trigger
+-- of that slug acted in the same round, so its organization is in its key.
 CREATE TABLE trigger_run (
-    id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
-    "trigger"  TEXT COLLATE "C" NOT NULL REFERENCES "trigger" (id) ON DELETE CASCADE,
+    org_id     TEXT COLLATE "C" NOT NULL,
+    id         TEXT COLLATE "C" NOT NULL,
+    "trigger"  TEXT COLLATE "C" NOT NULL,
     started_at BIGINT  NOT NULL, -- Unix ms.
     jobs       TEXT COLLATE "C" NOT NULL CHECK (jobs IS JSON), -- The send jobs' ids, a JSON list.
     stats      TEXT COLLATE "C" NOT NULL CHECK (stats IS JSON), -- JSON: what its round saw (`trigger::Stats`).
+    PRIMARY KEY (org_id, id),
+    FOREIGN KEY (org_id, "trigger") REFERENCES "trigger" (org_id, id) ON DELETE CASCADE,
     CHECK (id = "trigger" || '.' || started_at)
 );
-CREATE INDEX trigger_run_latest ON trigger_run ("trigger", started_at);
-ALTER TABLE "trigger" ADD FOREIGN KEY (last_run) REFERENCES trigger_run (id) ON DELETE SET NULL;
+CREATE INDEX trigger_run_latest ON trigger_run (org_id, "trigger", started_at);
+ALTER TABLE "trigger" ADD FOREIGN KEY (org_id, last_run) REFERENCES trigger_run (org_id, id);
 
 -- Durable job queue (packages/tasks `Store`, the server's usecase/tasks.rs).
 
@@ -854,6 +870,7 @@ LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 -- longer kept; a run that queued none has one row of NULLs.
 CREATE VIEW trigger_run_with_jobs AS
 SELECT
+    run.org_id,
     run.id AS run,
     run."trigger",
     run.started_at,

@@ -694,7 +694,12 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     hank.external_id = Some("cus-4".to_owned());
     let mut conn = db.conn().await.unwrap();
     let late = dsql::begin(&mut conn, async |tx| {
-        wallet::db::insert(tx, &hank).await?;
+        wallet::db::insert(
+            tx,
+            &crate::models::organization::OrgId::default_org(),
+            &hank,
+        )
+        .await?;
         let late = json!({ "address": "hank", "external_id": "cus-5" });
         let late = tokio::spawn(create(late));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -917,12 +922,12 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
                created_at, updated_at) VALUES
              (7,'n.a','broadcast',2,0,1,NULL,'{}',0,0),
              (8,'n.b','broadcast',3,0,1,'insufficient-funds','{}',0,0);
-             INSERT INTO "trigger" (id, chain, network, group_id, selector, "check", action,
-               enabled, created_at, updated_at) VALUES
-             ('t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
+             INSERT INTO "trigger" (org_id, id, chain, network, group_id, selector, "check",
+               action, enabled, created_at, updated_at) VALUES
+             ('default','t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
               '{"name":"send","input":{}}',TRUE,0,0);
-             INSERT INTO trigger_run (id, "trigger", started_at, jobs, stats)
-               VALUES ('t.5','t',5,'["7","8"]',
+             INSERT INTO trigger_run (org_id, id, "trigger", started_at, jobs, stats)
+               VALUES ('default','t.5','t',5,'["7","8"]',
                 '{"selected":3,"kept":2,"checked":true,"jobs":2}');"#,
         )
         .await
@@ -1135,7 +1140,14 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
         let alice = base::Address::new(network.clone(), "alice");
         let wanted = [(alice, base::Asset::native(network.clone()))];
         dsql::with_conn(&db, async |c| {
-            crate::models::wallet_index::db::find(c, &network, &wanted, 0).await
+            crate::models::wallet_index::db::find(
+                c,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                &wanted,
+                0,
+            )
+            .await
         })
         .await
     };
@@ -1275,7 +1287,7 @@ async fn app(
 
 /// `worker`'s job of `input` enqueued, claimed, run once and settled: the
 /// job as stored after.
-async fn run_once<W: tasks::Worker + 'static>(
+pub(super) async fn run_once<W: tasks::Worker + 'static>(
     queue: &crate::usecase::tasks::Queue,
     worker: W,
     input: &W::Input,
@@ -2058,9 +2070,9 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
         .await
         .unwrap()
         .batch_execute(&super::support::db::blobs(
-            "INSERT INTO wallet (id, chain, network, address, curve, secret) VALUES
-              ('bitcoin.regtest.payer','bitcoin','regtest','payer','secp256k1',x'01'),
-              ('bitcoin.regtest.payee','bitcoin','regtest','payee',NULL,NULL);
+            "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret) VALUES
+              ('bitcoin.regtest.payer','default','bitcoin','regtest','payer','secp256k1',x'01'),
+              ('bitcoin.regtest.payee','default','bitcoin','regtest','payee',NULL,NULL);
              INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday,
                indexed_at, state) VALUES
               ('bitcoin.regtest.payer.native','bitcoin.regtest.payer','native',0,0,0,0),
