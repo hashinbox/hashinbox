@@ -7,7 +7,7 @@ use error::Context as _;
 use error::Wrap as _;
 use tasks::{Id, Job, Status, Topic};
 
-use super::{int, schema::q, uint};
+use super::{int, organization::Visibility, schema::q, uint};
 
 /// One queued job as written; its id is the row's.
 #[derive(Debug, Queryable, Selectable, Insertable, AsChangeset)]
@@ -24,8 +24,24 @@ pub(crate) struct Task {
     pub(crate) state: Option<String>,
 }
 
-/// Which jobs a page reads: each part narrows it when given.
+/// Who reads the queue, and which of its jobs are an organization's. `q`
+/// names no organization: a payment's job (kind `payments`) is the
+/// organization's that keeps the wallet it pays from, which its topic names
+/// (`{chain}:{network}.{address}`: the wallet's id but for one separator);
+/// every other job is the server's own.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a> {
+    /// Who reads.
+    pub(crate) visibility: &'a Visibility,
+    /// The kind of a payment's job.
+    pub(crate) payments: &'a str,
+}
+
+/// Which jobs a page reads: its reader's, each other part narrowing them
+/// when given.
 pub(crate) struct Filter<'a> {
+    /// Who reads.
+    pub(crate) reader: Reader<'a>,
     /// The network its input names.
     pub(crate) network: Option<&'a base::Network>,
     /// Its kind.
@@ -111,13 +127,44 @@ impl Task {
 /// The `q` table's statements.
 pub(crate) mod db {
     use diesel::{
+        dsl::{exists, not, sql},
+        expression::BoxableExpression,
         prelude::*,
-        sql_types::{BigInt, Bool, Text},
+        sql_types::{BigInt, Bool, Integer, Text},
     };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    use super::{Filter, Task};
-    use crate::models::schema::q;
+    use super::{Filter, Reader, Task, Visibility};
+    use crate::models::schema::{organization, q, wallet};
+
+    /// Whether the job in hand, of a statement on `q`, is one `reader`
+    /// reads. An organization alone: the payments from its wallets. With
+    /// the server's own: those, and every job that is no payment; and where
+    /// it is the only organization, every job, since none can be another's.
+    /// That is asked first, once a statement, so a server of one
+    /// organization reads the queue as it did before organizations. A
+    /// payment's wallet is looked up among the organization's wallet ids
+    /// (`IN`): SQLite runs an `EXISTS` once for each job. Nothing ties a
+    /// job to its wallet's row: what comes to delete an organization or a
+    /// wallet must delete its payments' jobs in the same write, or the
+    /// organization left alone, or the next to keep that address, would
+    /// read them.
+    fn read_by<'a>(
+        reader: Reader<'a>,
+    ) -> Box<dyn BoxableExpression<q::table, dsql::Backend, SqlType = Bool> + 'a> {
+        let org = reader.visibility.org();
+        let wallets = wallet::table
+            .filter(wallet::org_id.eq(org))
+            .select(wallet::id);
+        let own = sql::<Text>("replace(q.topic, ':', '.')").eq_any(wallets);
+        match reader.visibility {
+            Visibility::Org(_) => Box::new(q::kind.eq(reader.payments).and(own)),
+            Visibility::OrgAndSystem(_) => {
+                let others = organization::table.filter(organization::id.ne(org));
+                Box::new(not(exists(others)).or(q::kind.ne(reader.payments)).or(own))
+            }
+        }
+    }
 
     /// Inserts `task` stamped `now`; its id, the next place in line.
     pub(crate) async fn insert(conn: &mut Conn, task: &Task, now: i64) -> QueryResult<i64> {
@@ -272,10 +319,25 @@ pub(crate) mod db {
     }
 
     /// The job `id` with its id, `created_at` and `updated_at`; not found
-    /// unless kept.
+    /// unless kept. Whoever's: for the queue itself and a job's own worker.
     pub(crate) async fn get_by_id(conn: &mut Conn, id: i64) -> QueryResult<(i64, Task, i64, i64)> {
         q::table
             .find(id)
+            .select((q::id, Task::as_select(), q::created_at, q::updated_at))
+            .first(conn)
+            .await
+    }
+
+    /// As [`get_by_id`], for `reader`: not found unless the job is one it
+    /// reads, so another organization's is no job to it.
+    pub(crate) async fn get_by_id_for(
+        conn: &mut Conn,
+        reader: Reader<'_>,
+        id: i64,
+    ) -> QueryResult<(i64, Task, i64, i64)> {
+        q::table
+            .find(id)
+            .filter(read_by(reader))
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
             .first(conn)
             .await
@@ -298,24 +360,30 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many jobs are in each status, as (status, count).
-    pub(crate) async fn count_by_status(conn: &mut Conn) -> QueryResult<Vec<(i32, i64)>> {
+    /// How many of the jobs `reader` reads are in each status, as (status,
+    /// count).
+    pub(crate) async fn count_by_status(
+        conn: &mut Conn,
+        reader: Reader<'_>,
+    ) -> QueryResult<Vec<(i32, i64)>> {
         q::table
+            .filter(read_by(reader))
             .group_by(q::status)
             .select((q::status, diesel::dsl::count_star()))
             .load(conn)
             .await
     }
 
-    /// How many jobs finished (succeeded or failed) in each hour from `since`
-    /// (Unix seconds) on, by their last write, as (hour, status, count); hour
-    /// 0 starts at `since`.
+    /// How many of the jobs `reader` reads finished (succeeded or failed) in
+    /// each hour from `since` (Unix seconds) on, by their last write, as
+    /// (hour, status, count); hour 0 starts at `since`.
     pub(crate) async fn count_finished_by_hour(
         conn: &mut Conn,
+        reader: Reader<'_>,
         since: i64,
     ) -> QueryResult<Vec<(i64, i32, i64)>> {
-        use diesel::{dsl::sql, sql_types::Integer};
         q::table
+            .filter(read_by(reader))
             .filter(q::status.eq_any([2, 3]))
             .filter(q::updated_at.ge(since * 1_000))
             .group_by(sql::<(BigInt, Integer)>("hour, status"))
@@ -338,8 +406,7 @@ pub(crate) mod db {
         filter: &Filter<'_>,
         page: Page<(i64, i64)>,
     ) -> QueryResult<Vec<(i64, Task, i64, i64)>> {
-        use diesel::dsl::sql;
-        let mut query = q::table.into_boxed();
+        let mut query = q::table.into_boxed().filter(read_by(filter.reader));
         if let Some(network) = filter.network {
             query = query
                 .filter(

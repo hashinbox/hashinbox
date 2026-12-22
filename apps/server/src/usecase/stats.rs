@@ -3,7 +3,8 @@
 //! whatever the configuration names: counts and hourly series over ten
 //! models, in one snapshot. Blocks and transactions are shared: an
 //! organization's are those holding a movement of its wallets, and the
-//! default one's, which runs the server, every one kept.
+//! default one's, which runs the server, every one kept. Its jobs are its
+//! payments, and for the default one the server's own too.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use dsql::Conn;
 use crate::models::{
     Visibility, block, leg, task, transaction, trigger, trigger_run, wallet, wallet_index,
 };
+use crate::usecase::workers::broadcast;
 use error::{Error, Kind, Wrap as _};
 
 /// How many hours a series covers, the current one last.
@@ -137,7 +139,8 @@ pub(crate) async fn read(conn: &mut Conn, visibility: &Visibility) -> Result<Sta
         let blocks = block::db::count(tx, visibility).await?;
         let (transactions, reverted, pending) = transaction::db::count(tx, visibility).await?;
         let (triggers, enabled) = trigger::db::count(tx, org).await?;
-        let jobs = Jobs::of(task::db::count_by_status(tx).await?);
+        let queue = broadcast::reader(visibility);
+        let jobs = Jobs::of(task::db::count_by_status(tx, queue).await?);
 
         // Chain time ends at the newest kept block, whoever's (the same
         // last day for every organization): a skewed clock or a lagging
@@ -164,7 +167,7 @@ pub(crate) async fn read(conn: &mut Conn, visibility: &Visibility) -> Result<Sta
             start,
             ..ServerHour::default()
         });
-        for (hour, status, n) in task::db::count_finished_by_hour(tx, first).await? {
+        for (hour, status, n) in task::db::count_finished_by_hour(tx, queue, first).await? {
             if let Some(one) = at(&mut server, hour) {
                 match status {
                     2 => one.succeeded = count(n),

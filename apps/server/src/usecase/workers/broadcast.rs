@@ -85,7 +85,7 @@ const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
-        Task as Row, block, int, network_index, task,
+        Task as Row, Visibility, block, int, network_index, task,
         task_job::{Outcome, Progress},
         transaction,
         transaction::{Transaction, TransactionId},
@@ -99,6 +99,15 @@ use crate::{
 
 /// The job kind.
 pub(crate) const KIND: &str = "broadcast";
+
+/// `visibility` as a reader of the queue: a payment's job is this kind's,
+/// and its organization is found by the topic [`Broadcast::topic`] writes.
+pub(crate) const fn reader(visibility: &Visibility) -> task::Reader<'_> {
+    task::Reader {
+        visibility,
+        payments: KIND,
+    }
+}
 
 /// What a caller enqueues: one payment of one asset from one kept wallet,
 /// and nothing else.
@@ -747,7 +756,9 @@ impl Worker for Broadcast {
     type Input = SendIntent;
     type State = Progress;
 
-    /// `chain:network.address`: its sender on its network.
+    /// `chain:network.address`: its sender on its network. The sender's
+    /// wallet id but for its first separator: a read of the queue finds a
+    /// payment's organization by it ([`task::Reader`]).
     fn topic(intent: &SendIntent) -> Option<Topic> {
         Topic::new([
             format!("{}:{}", intent.chain, intent.network),
@@ -1022,8 +1033,27 @@ fn refused(error: &TransactionError) -> String {
 #[cfg(test)]
 mod tests {
     use base::{Reason, TransactionError, TransactionErrorKind};
+    use tasks::Worker as _;
 
-    use super::refused;
+    use super::{Broadcast, SendIntent, WalletId, refused};
+
+    /// What a read of the queue leans on to find a payment's organization
+    /// (`task::Reader`).
+    #[test]
+    fn a_payments_topic_is_its_senders_wallet_id_but_for_one_separator() {
+        let intent = SendIntent {
+            chain: "bitcoin".to_owned(),
+            network: "regtest".to_owned(),
+            address: "sender".to_owned(),
+            asset: "native".to_owned(),
+            to: "recipient".to_owned(),
+            amount: "1".to_owned(),
+            fee: base::FeeLevel::Normal,
+        };
+        let topic = Broadcast::topic(&intent).expect("a topic").to_string();
+        let wallet = WalletId::of(&intent.sender()).expect("a wallet id");
+        assert_eq!(topic.replace(':', "."), AsRef::<str>::as_ref(&wallet));
+    }
 
     #[test]
     fn a_refusal_names_its_reason_and_the_nodes_text() {

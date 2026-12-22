@@ -7,7 +7,8 @@
 //! and of a shared transaction each organization its own legs; a trigger and
 //! its runs, named by a slug that is each organization's own; a log entry
 //! its organization's to read, the server's own the default one's; the
-//! stats what each organization keeps.
+//! stats what each organization keeps; a payment's job its sender's
+//! organization's, the server's jobs the default one's.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -2193,9 +2194,9 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
         }
         senders
     };
-    let sends = async || -> Vec<String> {
+    let sends = async |host: &str, token: &str| -> Vec<String> {
         let uri = (Method::GET, "/v1/jobs?kind=broadcast");
-        let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
+        let (_, jobs) = call(&router, uri, Some(host), Some(token), None).await;
         let jobs = jobs["jobs"].as_array().expect("jobs");
         let sender = |job: &Value| {
             job["input"]["address"]
@@ -2212,7 +2213,8 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
     // Each queued its own send, once, and shows only its own.
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    assert_eq!(sends().await, ["pa", "pb"]);
+    assert_eq!(sends(A_HOST, &in_a).await, ["pa"]);
+    assert_eq!(sends(B_HOST, &in_b).await, ["pb"]);
     assert_eq!(runs(A_HOST, &in_a).await, [["pa"]]);
     assert_eq!(runs(B_HOST, &in_b).await, [["pb"]]);
 
@@ -2239,7 +2241,8 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
     tokio::time::sleep(Duration::from_millis(5)).await;
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    assert_eq!(sends().await, ["pa", "pa", "pb"]);
+    assert_eq!(sends(A_HOST, &in_a).await, ["pa", "pa"]);
+    assert_eq!(sends(B_HOST, &in_b).await, ["pb"]);
     assert_eq!(runs(A_HOST, &in_a).await, [["pa"], ["pa"]]);
     assert_eq!(runs(B_HOST, &in_b).await, [["pb"]]);
 }
@@ -2285,21 +2288,24 @@ async fn a_trigger_selects_and_pays_among_its_organizations_wallets_only() {
 
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    // Each organization's payers paid its own payee, and nobody else's.
-    let uri = (Method::GET, "/v1/jobs?kind=broadcast");
-    let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
-    let text = |job: &Value, field: &str| job["input"][field].as_str().expect(field).to_owned();
-    let jobs = jobs["jobs"].as_array().expect("jobs");
-    let mut sent: Vec<_> = jobs
-        .iter()
-        .map(|job| (text(job, "address"), text(job, "to")))
-        .collect();
-    sent.sort();
+    // Each organization's payers paid its own payee, and nobody else's;
+    // each reads its own payments.
+    let sent = async |host: &str, token: &str| {
+        let uri = (Method::GET, "/v1/jobs?kind=broadcast");
+        let (_, jobs) = call(&router, uri, Some(host), Some(token), None).await;
+        let text = |job: &Value, field: &str| job["input"][field].as_str().expect(field).to_owned();
+        let jobs = jobs["jobs"].as_array().expect("jobs");
+        let pairs = jobs
+            .iter()
+            .map(|job| (text(job, "address"), text(job, "to")));
+        let mut sent: Vec<_> = pairs.collect();
+        sent.sort();
+        sent
+    };
     let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
-    assert_eq!(
-        sent,
-        [pair("pa", "qa"), pair("pa2", "qa"), pair("pb", "qb")]
-    );
+    let of_a = sent(A_HOST, &in_a).await;
+    assert_eq!(of_a, [pair("pa", "qa"), pair("pa2", "qa")]);
+    assert_eq!(sent(B_HOST, &in_b).await, [pair("pb", "qb")]);
     // What each organization's round saw is kept on its own trigger: its own
     // wallets, not the three that carry the tag.
     for (host, token, selected) in [(A_HOST, &in_a, 2), (B_HOST, &in_b, 1)] {
@@ -3096,4 +3102,267 @@ async fn the_stats_count_what_an_organization_keeps_and_the_default_one_every_bl
     let blocks: u64 = read.chain.iter().map(|hour| hour.blocks).sum();
     let transactions: u64 = read.chain.iter().map(|hour| hour.transactions).sum();
     assert_eq!((blocks, transactions), (1, 1), "each in its hour");
+}
+
+#[tokio::test]
+async fn a_job_is_read_by_its_payments_organization_and_the_servers_by_the_default_one() {
+    let (router, state, _directory) = app().await;
+    let default = OrgId::default_org();
+    member(&state.db, &default, "ops@example.com", "com.hashinbox").await;
+    let ours = session(&router, None, "ops@example.com").await;
+    let now = tasks::now();
+    // A job row: its id, topic, kind and status; every one written now.
+    let job = |id: u64, topic: &str, kind: &str, status: u8| {
+        let address = topic.rsplit('.').next().unwrap_or_default();
+        format!(
+            "({id},'{topic}','{kind}',{status},0,1,\
+             '{{\"chain\":\"bitcoin\",\"network\":\"regtest\",\"address\":\"{address}\"}}',\
+             {now},{now})"
+        )
+    };
+    let queued = async |jobs: &[String]| {
+        let mut conn = state.db.conn().await.expect("a connection");
+        let rows = jobs.join(",");
+        conn.batch_execute(&format!(
+            "INSERT INTO q (id, topic, kind, status, run_at, attempts, input, created_at,
+               updated_at) VALUES {rows}"
+        ))
+        .await
+        .expect("queued");
+    };
+    // The ids a reader lists with `query`, page by page.
+    let listed = async |host: Option<&str>, token: &str, query: &str| -> Vec<u64> {
+        let (mut ids, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let uri = format!("/v1/jobs?{query}{cursor}");
+            let (status, page) = call(&router, (Method::GET, &uri), host, Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            for job in page["jobs"].as_array().expect("jobs") {
+                let id = job["id"].as_str().expect("an id");
+                ids.push(id.parse().expect("a number"));
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return ids,
+            }
+        }
+    };
+    // Its job counts: pending, running, succeeded, failed; and those that
+    // succeeded and failed in its last day, hour by hour, summed.
+    let counted = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/stats");
+        let (status, stats) = call(&router, uri, host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{stats}");
+        let jobs = ["pending", "running", "succeeded", "failed"];
+        let jobs = jobs.map(|state| stats["jobs"][state].as_u64().expect("a count"));
+        let hours = stats["server"].as_array().expect("hours");
+        let lately = ["succeeded", "failed"].map(|state| -> u64 {
+            let counts = hours.iter().filter_map(|hour| hour[state].as_u64());
+            counts.sum()
+        });
+        (jobs, lately)
+    };
+
+    // The default organization alone on its server: a payment from its
+    // wallet pd, the server's index job, and a payment from a wallet no one
+    // keeps. It reads every job, as before organizations.
+    state
+        .db
+        .conn()
+        .await
+        .expect("a connection")
+        .batch_execute(
+            "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+              ('bitcoin.regtest.pd','default','bitcoin','regtest','pd')",
+        )
+        .await
+        .expect("a wallet");
+    queued(&[
+        job(904, "bitcoin:regtest.pd", "broadcast", 2),
+        job(905, "bitcoin:regtest", "index", 2),
+        job(907, "bitcoin:regtest.gone", "broadcast", 2),
+    ])
+    .await;
+    assert_eq!(listed(None, &ours, "").await, [907, 905, 904]);
+    assert_eq!(counted(None, &ours).await, ([0, 0, 3, 0], [3, 0]));
+
+    // Two more organizations. a pays from pa (done) and pa2 (failed), b from
+    // pb (pending). One more job of the server's, whose topic names a's
+    // wallet all the same.
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    state
+        .db
+        .conn()
+        .await
+        .expect("a connection")
+        .batch_execute(
+            "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+              ('bitcoin.regtest.pa','a','bitcoin','regtest','pa'),
+              ('bitcoin.regtest.pa2','a','bitcoin','regtest','pa2'),
+              ('bitcoin.regtest.pb','b','bitcoin','regtest','pb')",
+        )
+        .await
+        .expect("wallets");
+    queued(&[
+        job(901, "bitcoin:regtest.pa", "broadcast", 2),
+        job(902, "bitcoin:regtest.pa2", "broadcast", 3),
+        job(903, "bitcoin:regtest.pb", "broadcast", 0),
+        job(906, "bitcoin:regtest.pa", "index", 2),
+    ])
+    .await;
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+
+    // Each lists its own payments, whatever it filters by; never the
+    // server's jobs.
+    for (query, of_a, of_b) in [
+        ("", &[902, 901][..], &[903][..]),
+        ("limit=1", &[902, 901], &[903]),
+        ("kind=broadcast", &[902, 901], &[903]),
+        ("kind=index", &[], &[]),
+        ("state=failed", &[902], &[]),
+        ("state=pending", &[], &[903]),
+        ("chain=bitcoin&network=regtest", &[902, 901], &[903]),
+    ] {
+        assert_eq!(listed(a, &in_a, query).await, of_a, "a: {query}");
+        assert_eq!(listed(b, &in_b, query).await, of_b, "b: {query}");
+    }
+    // The default organization: the server's jobs and its own payment. No
+    // longer the payment of no one's wallet: it could be another's.
+    assert_eq!(listed(None, &ours, "").await, [906, 905, 904]);
+    assert_eq!(listed(None, &ours, "kind=broadcast").await, [904]);
+
+    // One job: another organization's, the server's, no one's and one that
+    // never was are the same answer.
+    let read = async |host: Option<&str>, token: &str, id: u64| {
+        let uri = format!("/v1/jobs/{id}");
+        call(&router, (Method::GET, &uri), host, Some(token), None).await
+    };
+    let (status, own) = read(a, &in_a, 901).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["input"]["address"], "pa", "{own}");
+    let unknown = read(a, &in_a, 999).await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+    for id in [903, 904, 905, 906, 907] {
+        assert_eq!(read(a, &in_a, id).await, unknown, "job {id} for a");
+    }
+    for id in [901, 902, 904, 905] {
+        assert_eq!(read(b, &in_b, id).await, unknown, "job {id} for b");
+    }
+    for (id, status) in [
+        (904, StatusCode::OK),
+        (905, StatusCode::OK),
+        (906, StatusCode::OK),
+        (901, StatusCode::NOT_FOUND),
+        (903, StatusCode::NOT_FOUND),
+        (907, StatusCode::NOT_FOUND),
+    ] {
+        let (answered, body) = read(None, &ours, id).await;
+        assert_eq!(
+            answered, status,
+            "job {id} for the default organization: {body}"
+        );
+    }
+
+    // The stats count the same jobs.
+    assert_eq!(counted(a, &in_a).await, ([0, 0, 1, 1], [1, 1]));
+    assert_eq!(counted(b, &in_b).await, ([1, 0, 0, 0], [0, 0]));
+    assert_eq!(counted(None, &ours).await, ([0, 0, 3, 0], [3, 0]));
+}
+
+/// The routes no organization is resolved for: they stand outside its
+/// middleware.
+const OUTSIDE: [&str; 2] = ["GET /health", "GET /openapi.json"];
+
+/// The routes that read and write what every organization shares: the
+/// server's networks, nodes, routes, blocks, markets and assets, and the
+/// log's message templates.
+const SHARED: [&str; 19] = [
+    "GET /v1/assets",
+    "GET /v1/logs/messages",
+    "GET /v1/markets",
+    "PATCH /v1/markets/{name}",
+    "GET /v1/markets/{name}/candles",
+    "GET /v1/networks",
+    "POST /v1/networks",
+    "POST /v1/networks/endpoints",
+    "GET /v1/networks/{chain}/{network}/blocks",
+    "GET /v1/networks/{chain}/{network}/blocks/{position}",
+    "GET /v1/networks/{chain}/{network}/endpoints",
+    "POST /v1/networks/{chain}/{network}/endpoints",
+    "PUT /v1/networks/{chain}/{network}/endpoints",
+    "POST /v1/networks/{chain}/{network}/endpoints/test",
+    "DELETE /v1/networks/{chain}/{network}/endpoints/{id}",
+    "GET /v1/networks/{chain}/{network}/endpoints/{id}/failures",
+    "PUT /v1/networks/{chain}/{network}/endpoints/{id}/state",
+    "GET /v1/networks/{chain}/{network}/routes",
+    "PUT /v1/networks/{chain}/{network}/routes",
+];
+
+/// The routes that answer with the request's organization's own: by its id,
+/// or by its session, which is one organization's.
+const OWN: [&str; 44] = [
+    "GET /v1/jobs",
+    "GET /v1/jobs/{id}",
+    "GET /v1/logs",
+    "GET /v1/logs/stream",
+    "GET /v1/logs/targets",
+    "GET /v1/networks/{chain}/{network}/blocks/{position}/transactions",
+    "GET /v1/networks/{chain}/{network}/transactions",
+    "DELETE /v1/session",
+    "GET /v1/session",
+    "POST /v1/session",
+    "GET /v1/settings",
+    "PUT /v1/settings/{key}",
+    "GET /v1/stats",
+    "GET /v1/triggers",
+    "POST /v1/triggers",
+    "DELETE /v1/triggers/{id}",
+    "GET /v1/triggers/{id}",
+    "PUT /v1/triggers/{id}",
+    "GET /v1/triggers/{id}/runs",
+    "GET /v1/user",
+    "PUT /v1/user",
+    "DELETE /v1/user/2fa",
+    "POST /v1/user/2fa",
+    "POST /v1/user/2fa/confirm",
+    "GET /v1/user/keys",
+    "POST /v1/user/keys",
+    "DELETE /v1/user/keys/{id}",
+    "POST /v1/user/keys/{id}/rotate",
+    "GET /v1/users",
+    "POST /v1/users",
+    "PATCH /v1/users/{id}",
+    "GET /v1/version",
+    "GET /v1/wallets",
+    "POST /v1/wallets",
+    "GET /v1/wallets/tags",
+    "GET /v1/wallets/{id}",
+    "POST /v1/wallets/{id}/indexes",
+    "DELETE /v1/wallets/{id}/indexes/{asset}",
+    "PATCH /v1/wallets/{id}/indexes/{asset}",
+    "GET /v1/wallets/{id}/indexes/{asset}/legs",
+    "POST /v1/wallets/{id}/indexes/{asset}/reconcile",
+    "DELETE /v1/wallets/{id}/tags/{tag}",
+    "PUT /v1/wallets/{id}/tags/{tag}",
+    "POST /v1/wallets/{id}/transactions",
+];
+
+/// A new route is put in one of the three lists on purpose, by its method
+/// and path. The lists say where a route belongs; that it reads no more is
+/// each route's own test, above.
+#[test]
+fn every_route_is_outside_shared_or_an_organizations_own() {
+    let document = serde_json::to_value(api::openapi()).expect("the document");
+    let paths = document["paths"].as_object().expect("paths");
+    let mut routes = std::collections::BTreeSet::new();
+    for (path, item) in paths {
+        for method in item.as_object().expect("a path item").keys() {
+            routes.insert(format!("{} {path}", method.to_uppercase()));
+        }
+    }
+    let listed = [&OUTSIDE[..], &SHARED[..], &OWN[..]].concat();
+    let once: std::collections::BTreeSet<String> =
+        listed.iter().map(|route| (*route).to_owned()).collect();
+    assert_eq!(once.len(), listed.len(), "each in one list, once");
+    assert_eq!(once, routes);
 }
