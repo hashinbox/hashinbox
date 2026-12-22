@@ -795,9 +795,9 @@ pub(crate) mod db {
         .await
     }
 
-    /// The fully indexed indexes of `network` that `selector` picks:
-    /// indexing (not paused or without data) and indexed
-    /// through a position at or above `confirmed`, the network's
+    /// The fully indexed indexes of `network` that `selector` picks among
+    /// the wallets of `org`: indexing (not paused or without data) and
+    /// indexed through a position at or above `confirmed`, the network's
     /// confirmed position (the universe, so `Not` is relative to it), with
     /// the view's balances there (what [`WalletIndex::index`] reads), in
     /// one query.
@@ -808,25 +808,28 @@ pub(crate) mod db {
     /// balance is negative.
     pub(crate) async fn find_selected(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
     ) -> error::Result<Vec<Index>> {
-        read(conn, network, selector, confirmed, true)
+        read(conn, org, network, selector, confirmed, true)
             .await?
             .into_iter()
             .map(WalletIndex::index)
             .collect()
     }
 
-    /// Of `wanted` (address, asset) on `network`, the fully indexed indexes,
-    /// as [`find_selected`] reads them; the rest are left out.
+    /// Of `wanted` (address, asset) on `network`, the fully indexed indexes
+    /// of wallets of `org`, as [`find_selected`] reads them; the rest are
+    /// left out.
     ///
     /// # Errors
     ///
     /// As [`find_selected`], or when a part of a pair holds a dot.
     pub(crate) async fn find(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         wanted: &[(Address, Asset)],
         confirmed: i64,
@@ -835,7 +838,7 @@ pub(crate) mod db {
             .iter()
             .map(|(address, asset)| Ok(String::from(WalletIndexId::of(address, asset)?)))
             .collect::<error::Result<_>>()?;
-        find_selected(conn, network, &Selector::Ids(ids), confirmed).await
+        find_selected(conn, org, network, &Selector::Ids(ids), confirmed).await
     }
 
     /// The indexes `ids` of `network` (kept ones; fully indexed or not), as
@@ -914,24 +917,28 @@ pub(crate) mod db {
     #[cfg(test)]
     pub(crate) async fn find_by_ids(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         ids: &[impl AsRef<str>],
         confirmed: i64,
     ) -> error::Result<std::collections::BTreeMap<String, WalletIndex>> {
         let picked = Selector::Ids(ids.iter().map(|id| id.as_ref().to_owned()).collect());
-        let found = read(conn, network, &picked, confirmed, false).await?;
+        let found = read(conn, org, network, &picked, confirmed, false).await?;
         Ok(found
             .into_iter()
             .map(|one| (one.id.clone().into(), one))
             .collect())
     }
 
-    /// The indexes of `network` that `selector` picks, only those indexing
-    /// and indexed through a position at or above `confirmed` when
-    /// `fully_indexed`,
+    /// The indexes of `network` that `selector` picks among the wallets of
+    /// `org`, only those indexing and indexed through a position at or above
+    /// `confirmed` when `fully_indexed`,
     /// with the view's balances at the confirmed position, in one query.
+    /// The organization is a condition of its own beside the selector's,
+    /// which stays in its parentheses: no `Not` reaches it.
     async fn read(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
@@ -971,13 +978,15 @@ pub(crate) mod db {
             FROM wallet_index_with_balance wi
             WHERE wi.chain = ?
               AND wi.network = ?
+              AND wi.org_id = ?
               AND ({indexed})
               AND ({picked})
             ORDER BY wi.wallet_id, wi.asset"
         ))
         .into_boxed()
         .bind::<Text, _>(network.chain.as_str().to_owned())
-        .bind::<Text, _>(network.name.clone());
+        .bind::<Text, _>(network.name.clone())
+        .bind::<Text, _>(org.as_str().to_owned());
         if fully_indexed {
             query = query.bind::<BigInt, _>(confirmed);
         }

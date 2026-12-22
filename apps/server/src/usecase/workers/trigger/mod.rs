@@ -1,7 +1,10 @@
 //! Triggers (docs/design/065-pipes.md, 077): the [`Round`] job, one round
 //! of a network's triggers, queued by the index job at the tip. The round
 //! itself is the `trigger` package's; this worker reads it over SQLite,
-//! writes what it decided, and its actions are [`actions`].
+//! writes what it decided, and its actions are [`actions`]. The job is every
+//! organization's: each organization's triggers decide in a round of their
+//! own over that organization's wallets, and all of it is kept in the job's
+//! one write.
 //!
 //! A round's topic is the whole network (`chain:network`), so it never runs
 //! beside a broadcast of that network, and the jobs it starts run after it:
@@ -115,22 +118,33 @@ impl Worker for Round {
             let Some((confirmed, triggers)) = read.await? else {
                 return Ok::<_, error::Error>(Ack::Idle);
             };
-            let round = ::trigger::Round::new(
-                &self.actions,
-                fees,
-                &service.assets,
-                network.clone(),
-                uint(confirmed)?,
-                now,
-            );
-            // Its wallet reads are pinned to `confirmed`, and the round's
-            // topic keeps the network's broadcasts out: no snapshot needed.
-            let mut store = SqlStore::new(self.db.clone(), network.clone(), confirmed);
-            // Each decision with its trigger's organization: a round answers
-            // in the order given.
-            let (orgs, triggers): (Vec<_>, Vec<_>) = triggers.into_iter().unzip();
-            let decided = round.run(&mut store, triggers).await;
-            let decided: Vec<_> = orgs.into_iter().zip(decided).collect();
+            let at = uint(confirmed)?;
+            // One round and one store for each organization, in turn (the
+            // triggers come by organization): a trigger sees only its
+            // organization's wallets, and no read answered for one
+            // organization answers another's. A store's wallet reads are
+            // pinned to `confirmed`, and the job's topic keeps the network's
+            // broadcasts out: no snapshot needed.
+            let mut decided = Vec::with_capacity(triggers.len());
+            let mut rest = triggers.into_iter().peekable();
+            while let Some(org) = rest.peek().map(|(org, _)| org.clone()) {
+                let mut own = Vec::new();
+                while let Some((_, enabled)) = rest.next_if(|(of, _)| *of == org) {
+                    own.push(enabled);
+                }
+                let round = ::trigger::Round::new(
+                    &self.actions,
+                    fees.clone(),
+                    &service.assets,
+                    network.clone(),
+                    at,
+                    now,
+                );
+                let (db, of) = (self.db.clone(), org.clone());
+                let mut store = SqlStore::new(db, of, network.clone(), confirmed);
+                let own = round.run(&mut store, own).await;
+                decided.extend(own.into_iter().map(|one| (org.clone(), one)));
+            }
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
             for (_, one) in &decided {
                 let (trigger_id, stats) = (one.trigger.as_str(), one.last.stats);

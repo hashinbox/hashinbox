@@ -1386,9 +1386,15 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
     // the pending sends.
     let mut conn = db.conn().await.unwrap();
     let network = super::support::scripted::network();
-    let balances = crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &ids, tip)
-        .await
-        .unwrap();
+    let balances = crate::models::wallet_index::db::find_by_ids(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &network,
+        &ids,
+        tip,
+    )
+    .await
+    .unwrap();
     for name in names {
         let id = format!("bitcoin.regtest.{name}.native");
         let last = balances[&id]
@@ -1486,9 +1492,15 @@ async fn running_totals_match_the_amounts_through_reorgs_and_sends() {
         let mut conn = db.conn().await.unwrap();
         let alice = ["bitcoin.regtest.alice.native".to_owned()];
         let network = super::support::scripted::network();
-        crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &alice, 1)
-            .await
-            .unwrap()["bitcoin.regtest.alice.native"]
+        crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network,
+            &alice,
+            1,
+        )
+        .await
+        .unwrap()["bitcoin.regtest.alice.native"]
             .spendable()
             .unwrap()
     };
@@ -1635,6 +1647,7 @@ async fn two_pending_sends_of_one_index_land_in_the_totals() {
             let network = super::support::scripted::network();
             crate::models::wallet_index::db::find_by_ids(
                 &mut conn,
+                &crate::models::organization::OrgId::default_org(),
                 &network,
                 &[alice.to_owned()],
                 9,
@@ -3756,12 +3769,17 @@ async fn our_send_in_a_reorged_block_goes_back_to_pending_and_is_found_again() {
             let mut conn = db.conn().await.unwrap();
             let alice = ["bitcoin.regtest.alice.native".to_owned()];
             let network = super::support::scripted::network();
-            let spendable =
-                crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &alice, 0)
-                    .await
-                    .unwrap()["bitcoin.regtest.alice.native"]
-                    .spendable()
-                    .unwrap();
+            let spendable = crate::models::wallet_index::db::find_by_ids(
+                &mut conn,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                &alice,
+                0,
+            )
+            .await
+            .unwrap()["bitcoin.regtest.alice.native"]
+                .spendable()
+                .unwrap();
             (unspent, spendable)
         }
     };

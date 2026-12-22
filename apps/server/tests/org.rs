@@ -308,11 +308,17 @@ async fn add_wallet(router: &Router, host: &str, token: &str, kind: Value) -> (S
 /// picks wallet index `from`, always acts, and sends a little to wallet
 /// index `to`.
 fn pays(id: &str, from: &str, to: &str) -> Value {
+    pays_by(id, &json!({"ids": [from]}), &json!({"ids": [to]}))
+}
+
+/// As [`pays`], from the wallet indexes selector `from` picks to those `to`
+/// picks.
+fn pays_by(id: &str, from: &Value, to: &Value) -> Value {
     json!({
         "id": id,
         "chain": "bitcoin",
         "network": "regtest",
-        "selector": {"ids": [from]},
+        "selector": from,
         "check": {"compare": {
             "of": {"this": {}},
             "aggregate": "count",
@@ -322,7 +328,7 @@ fn pays(id: &str, from: &str, to: &str) -> Value {
         "action": {"name": "send", "input": {
             "source": {"this": {}},
             "asset": "native",
-            "destination": {"select": {"ids": [to]}},
+            "destination": {"select": to},
             "amount": {"value": "0.00000001"},
         }},
     })
@@ -2152,4 +2158,62 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
     assert_eq!(sends().await, ["pa", "pa", "pb", "pb"]);
     assert_eq!(runs(A_HOST, &in_a).await, [["pa"], ["pa"]]);
     assert_eq!(runs(B_HOST, &in_b).await, [["pb"], ["pb"]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_selects_and_pays_among_its_organizations_wallets_only() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    // In each organization a keyed payer tagged `hot` and a watched payee
+    // tagged `cold`, indexed through block 0, the confirmed one.
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&super::support::db::blobs(
+        "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret, tags) VALUES
+          ('bitcoin.regtest.pa','a','bitcoin','regtest','pa','secp256k1',x'01','[\"hot\"]'),
+          ('bitcoin.regtest.qa','a','bitcoin','regtest','qa',NULL,NULL,'[\"cold\"]'),
+          ('bitcoin.regtest.pb','b','bitcoin','regtest','pb','secp256k1',x'01','[\"hot\"]'),
+          ('bitcoin.regtest.qb','b','bitcoin','regtest','qb',NULL,NULL,'[\"cold\"]');
+         INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at,
+           state) VALUES
+          ('bitcoin.regtest.pa.native','bitcoin.regtest.pa','native',0,0,0,0),
+          ('bitcoin.regtest.qa.native','bitcoin.regtest.qa','native',0,0,0,0),
+          ('bitcoin.regtest.pb.native','bitcoin.regtest.pb','native',0,0,0,0),
+          ('bitcoin.regtest.qb.native','bitcoin.regtest.qb','native',0,0,0,0);
+         INSERT INTO network_index (chain, network, tip, confirmed)
+           VALUES ('bitcoin','regtest',0,0)
+           ON CONFLICT (chain, network) DO UPDATE SET tip = 0, confirmed = 0;",
+    ))
+    .await
+    .expect("seeded");
+    drop(conn);
+    // The same trigger in both: from every `hot` wallet to the `cold` one.
+    // The tags are on both organizations' wallets, the selectors are equal.
+    for (host, token) in [(A_HOST, &in_a), (B_HOST, &in_b)] {
+        let sweep = pays_by("sweep", &json!({"tag": "hot"}), &json!({"tag": "cold"}));
+        let create = (Method::POST, "/v1/triggers");
+        let batch = Some(json!({"triggers": [sweep]}));
+        let (status, body) = call(&router, create, Some(host), Some(token), batch).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let job = round(&state).await;
+    assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
+    // One send in each organization, from its payer to its payee.
+    let uri = (Method::GET, "/v1/jobs?kind=broadcast");
+    let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
+    let text = |job: &Value, field: &str| job["input"][field].as_str().expect(field).to_owned();
+    let jobs = jobs["jobs"].as_array().expect("jobs");
+    let mut sent: Vec<_> = jobs
+        .iter()
+        .map(|job| (text(job, "address"), text(job, "to")))
+        .collect();
+    sent.sort();
+    let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+    assert_eq!(sent, [pair("pa", "qa"), pair("pb", "qb")]);
+    // What each round saw: its own wallet, not the two that carry the tag.
+    for (host, token) in [(A_HOST, &in_a), (B_HOST, &in_b)] {
+        let uri = (Method::GET, "/v1/triggers/sweep");
+        let (_, trigger) = call(&router, uri, Some(host), Some(token), None).await;
+        assert_eq!(trigger["last_round"]["selected"], 1, "{trigger}");
+    }
 }

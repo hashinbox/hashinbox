@@ -252,7 +252,9 @@ CREATE TABLE wallet (
     CHECK ((curve IS NULL) = (secret IS NULL)),
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
-CREATE INDEX wallet_network ON wallet (chain, network);
+-- A network's wallets (a reorg's), and an organization's of them (its round
+-- of triggers reads those alone).
+CREATE INDEX wallet_network ON wallet (chain, network, org_id);
 -- An organization's wallets, by id.
 CREATE INDEX wallet_org ON wallet (org_id, id);
 -- An organization's tag reads (its tags in use) scan this, not the rows.

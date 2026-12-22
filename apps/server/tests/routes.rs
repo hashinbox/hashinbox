@@ -1140,7 +1140,14 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
         let alice = base::Address::new(network.clone(), "alice");
         let wanted = [(alice, base::Asset::native(network.clone()))];
         dsql::with_conn(&db, async |c| {
-            crate::models::wallet_index::db::find(c, &network, &wanted, 0).await
+            crate::models::wallet_index::db::find(
+                c,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                &wanted,
+                0,
+            )
+            .await
         })
         .await
     };

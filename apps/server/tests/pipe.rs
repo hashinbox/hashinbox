@@ -172,7 +172,10 @@ fn id(address: &str, asset: &str) -> String {
 
 fn ids(selector: &Selector, store: &mut Store) -> Vec<String> {
     let found = store
-        .run(async |conn| wallet_index::db::find_selected(conn, &network(), selector, 2).await)
+        .run(async |conn| {
+            wallet_index::db::find_selected(conn, &OrgId::default_org(), &network(), selector, 2)
+                .await
+        })
         .unwrap();
     found.into_iter().map(|one| one.id).collect()
 }
@@ -343,7 +346,9 @@ fn balances_are_confirmed_exact_and_folded() {
         id("b", "tok"),
     ];
     let balances = store
-        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &all, 2).await)
+        .run(async |conn| {
+            wallet_index::db::find_by_ids(conn, &OrgId::default_org(), &network(), &all, 2).await
+        })
         .unwrap();
     // The reward above the confirmed block is not counted.
     assert_eq!(confirmed(&balances, &id("a", "native")), decimal("690"));
@@ -384,7 +389,9 @@ fn a_pending_send_is_taken_off_what_its_sender_can_spend() {
     pending_send(&mut store);
     let ids = [id("a", "native"), id("b", "native")];
     let balances = store
-        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &ids, 2).await)
+        .run(async |conn| {
+            wallet_index::db::find_by_ids(conn, &OrgId::default_org(), &network(), &ids, 2).await
+        })
         .unwrap();
     let a = &balances[&id("a", "native")];
     assert_eq!(
@@ -481,7 +488,9 @@ fn a_pair_is_found_only_fully_indexed() {
     // c's native index is behind the confirmed block, d's never indexed.
     let wanted = [native("a"), native("b"), native("c"), native("d")];
     let found = store
-        .run(async |conn| wallet_index::db::find(conn, &network(), &wanted, 2).await)
+        .run(async |conn| {
+            wallet_index::db::find(conn, &OrgId::default_org(), &network(), &wanted, 2).await
+        })
         .unwrap();
     let found: Vec<String> = found.into_iter().map(|one| one.id).collect();
     assert_eq!(found, [id("a", "native"), id("b", "native")]);
@@ -626,7 +635,10 @@ fn a_tag_picks_its_wallets_indexes_on_their_network_only() {
     let other = Network::new(Chain::new("bitcoin"), "other");
     let picked = |store: &mut Store, selector: &Selector| -> Vec<String> {
         let found = store
-            .run(async |conn| wallet_index::db::find_selected(conn, &other, selector, 3).await)
+            .run(async |conn| {
+                wallet_index::db::find_selected(conn, &OrgId::default_org(), &other, selector, 3)
+                    .await
+            })
             .unwrap();
         found.into_iter().map(|one| one.id).collect()
     };
@@ -641,6 +653,94 @@ fn a_tag_picks_its_wallets_indexes_on_their_network_only() {
         picked(&mut store, &asset("native")),
         ["bitcoin.other.a.native"]
     );
+}
+
+#[test]
+fn a_selector_picks_among_its_organizations_wallets_only() {
+    let (_directory, mut store) = seeded();
+    // Organization acme keeps x and y on the same network, fully indexed: x
+    // carries the tag regtest's a carries, y carries none.
+    store
+        .sql(
+            "INSERT INTO organization (id, domain, created_at)
+               VALUES ('acme','acme.example.com',0);
+             INSERT INTO wallet (id, org_id, chain, network, address, tags) VALUES
+              ('bitcoin.regtest.x','acme','bitcoin','regtest','x','[\"hot\"]'),
+              ('bitcoin.regtest.y','acme','bitcoin','regtest','y','[]');
+             INSERT INTO wallet_index
+              (id, wallet_id, asset, requested_from, birthday, indexed_at, state) VALUES
+              ('bitcoin.regtest.x.native','bitcoin.regtest.x','native',0,0,3,0),
+              ('bitcoin.regtest.y.native','bitcoin.regtest.y','native',0,0,3,0);",
+        )
+        .unwrap();
+    tag_with(&mut store, &address("a"), "hot").unwrap();
+    let (default, acme) = (OrgId::default_org(), OrgId::parse("acme").unwrap());
+    let picked = |store: &mut Store, org: &OrgId, selector: &Selector| -> Vec<String> {
+        let found = store
+            .run(async |conn| {
+                wallet_index::db::find_selected(conn, org, &network(), selector, 2).await
+            })
+            .unwrap();
+        found.into_iter().map(|one| one.id).collect()
+    };
+    let not = |selector: Selector| Selector::Not(Box::new(selector));
+    let both = Selector::Ids(vec![id("a", "native"), id("x", "native")]);
+    let theirs = [id("x", "native"), id("y", "native")];
+
+    // Whatever a selector says, each organization gets only its own: also
+    // a `not`, whose universe is the organization's indexes, an id of the
+    // other's, and the tag they share.
+    for selector in [
+        Selector::All(vec![]),
+        asset("native"),
+        tag("hot"),
+        Selector::Untagged {},
+        both.clone(),
+        not(tag("hot")),
+        not(Selector::Ids(vec![id("a", "native")])),
+        not(Selector::Untagged {}),
+        Selector::Any(vec![tag("hot"), Selector::Untagged {}]),
+        Selector::All(vec![asset("native"), not(tag("cold"))]),
+    ] {
+        let ours = picked(&mut store, &default, &selector);
+        assert!(
+            ours.iter().all(|id| !theirs.contains(id)),
+            "{selector:?} in default: {ours:?}"
+        );
+        let of_acme = picked(&mut store, &acme, &selector);
+        assert!(
+            of_acme.iter().all(|id| theirs.contains(id)),
+            "{selector:?} in acme: {of_acme:?}"
+        );
+    }
+    assert_eq!(picked(&mut store, &acme, &tag("hot")), [id("x", "native")]);
+    assert_eq!(
+        picked(&mut store, &default, &tag("hot")),
+        [id("a", "native"), id("a", "tok")]
+    );
+    assert_eq!(
+        picked(&mut store, &acme, &Selector::Untagged {}),
+        [id("y", "native")]
+    );
+    assert_eq!(
+        picked(&mut store, &acme, &not(tag("hot"))),
+        [id("y", "native")]
+    );
+    assert_eq!(picked(&mut store, &acme, &both), [id("x", "native")]);
+    assert_eq!(picked(&mut store, &default, &both), [id("a", "native")]);
+    assert_eq!(picked(&mut store, &acme, &Selector::All(vec![])), theirs);
+
+    // What a send reads its destination with stays inside too.
+    let native = |name: &str| (address(name), Asset::native(network()));
+    let wanted = [native("a"), native("x")];
+    let found = |store: &mut Store, org: &OrgId| -> Vec<String> {
+        let found = store
+            .run(async |conn| wallet_index::db::find(conn, org, &network(), &wanted, 2).await)
+            .unwrap();
+        found.into_iter().map(|one| one.id).collect()
+    };
+    assert_eq!(found(&mut store, &default), [id("a", "native")]);
+    assert_eq!(found(&mut store, &acme), [id("x", "native")]);
 }
 
 fn send(source: Target, destination: Target, amount: Amount) -> SendInput {
@@ -685,7 +785,7 @@ fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> error::Result<Pla
     let confirmed = int(TIP)?;
     let db = store.db.clone();
     let jobs = store.run(async |_| {
-        let mut store = SqlStore::new(db, network.clone(), confirmed);
+        let mut store = SqlStore::new(db, OrgId::default_org(), network.clone(), confirmed);
         let mut on = Context::new(&mut store, &fees, &assets, &network, 100_000, None);
         let kept = on.select(&kept).await?;
         Transfer.run(send, &mut on.with(kept)).await
@@ -772,7 +872,9 @@ fn a_pending_balance_counts_what_is_already_on_its_way() {
     pending_send(&mut store);
     let ids = [id("a", "native"), id("b", "native")];
     let balances = store
-        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &ids, 2).await)
+        .run(async |conn| {
+            wallet_index::db::find_by_ids(conn, &OrgId::default_org(), &network(), &ids, 2).await
+        })
         .unwrap();
     let held = |name: &str, kind| {
         let index = balances[&id(name, "native")].clone().index().unwrap();
