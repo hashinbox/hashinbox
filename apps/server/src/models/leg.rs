@@ -498,6 +498,7 @@ impl dsql::Keyed for Movement {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use crate::models::schema::{block, transactions, wallet, wallet_index};
     use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
     /// The legs of `network`'s wallet indexes at or above `from`. An index
@@ -529,8 +530,6 @@ pub(crate) mod db {
         // (position, seq), the legs' order, as an adjustment takes the next
         // seq at a lower position; a reward or an adjustment has no
         // transaction, an adjustment no block.
-        use crate::models::schema::{block, transactions, wallet, wallet_index};
-
         // Whether the index is `org`'s: its id is bound, so this is decided
         // once, apart from the legs.
         let kept = wallet_index::table
@@ -882,8 +881,6 @@ pub(crate) mod db {
         // The `Received` legs of an address with a coin, in blocks, not
         // archived, that no `Spent` leg of the same network consumes, in a
         // block or in a pending transaction (spent from broadcast on).
-        use crate::models::schema::{block, transactions};
-
         let (s, sb, st) = diesel::alias!(leg as s, block as sb, transactions as st);
         // A spend of the coin in a block of the network.
         let mined = s

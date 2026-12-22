@@ -157,6 +157,10 @@ impl dsql::Keyed for User {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::{
+        dsl::case_when,
+        sql_types::{BigInt, Nullable},
+    };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Whether organization `org` has any user.
@@ -302,11 +306,6 @@ pub(crate) mod db {
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
-        use diesel::{
-            dsl::case_when,
-            sql_types::{BigInt, Nullable},
-        };
-
         let later = case_when(
             organization_user::invalidated_at
                 .is_null()
@@ -324,11 +323,6 @@ pub(crate) mod db {
     /// (Unix ms) in every organization it is in; how many organizations.
     /// Never moves an existing `invalidated_at` backwards.
     pub(crate) async fn invalidate_all(conn: &mut Conn, id: &str, at: i64) -> QueryResult<usize> {
-        use diesel::{
-            dsl::case_when,
-            sql_types::{BigInt, Nullable},
-        };
-
         let later = case_when(
             organization_user::invalidated_at
                 .is_null()
