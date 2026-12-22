@@ -61,9 +61,11 @@ impl fmt::Display for OrgId {
     }
 }
 
-/// Which rows a read takes of a table that keeps each organization's rows
-/// (`org_id`) beside the server's own (no `org_id`): the log. Never an
-/// `Option` whose `None` reads everything: a read says which.
+/// Which rows a read takes where an organization's rows stand beside rows
+/// that are no organization's: the log (`org_id`, none on the server's own
+/// entries) and, in the stats, the blocks and transactions every
+/// organization shares. Never an `Option` whose `None` reads everything: a
+/// read says which.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Visibility {
     /// The organization's rows alone.
@@ -81,6 +83,14 @@ impl Visibility {
             Self::OrgAndSystem(org)
         } else {
             Self::Org(org)
+        }
+    }
+
+    /// The organization reading.
+    #[must_use]
+    pub(crate) const fn org(&self) -> &OrgId {
+        match self {
+            Self::Org(org) | Self::OrgAndSystem(org) => org,
         }
     }
 

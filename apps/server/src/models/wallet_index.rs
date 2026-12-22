@@ -459,9 +459,11 @@ pub(crate) mod db {
             .collect())
     }
 
-    /// How many distinct wallets of every network are indexed.
-    pub(crate) async fn count_addresses(conn: &mut Conn) -> QueryResult<i64> {
+    /// How many distinct wallets of `org`, of every network, are indexed.
+    pub(crate) async fn count_addresses(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
         wallet_index::table
+            .inner_join(wallet::table)
+            .filter(wallet::org_id.eq(org))
             .select(diesel::dsl::count(wallet_index::wallet_id).aggregate_distinct())
             .get_result(conn)
             .await

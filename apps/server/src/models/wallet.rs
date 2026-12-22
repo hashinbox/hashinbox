@@ -638,9 +638,10 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many wallets of every network keep their key.
-    pub(crate) async fn count_keyed(conn: &mut Conn) -> QueryResult<i64> {
+    /// How many wallets of `org`, of every network, keep their key.
+    pub(crate) async fn count_keyed(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
         wallet::table
+            .filter(wallet::org_id.eq(org))
             .filter(wallet::secret.is_not_null())
             .count()
             .get_result(conn)
@@ -688,9 +689,10 @@ pub(crate) mod db {
         Ok(rows.into_iter().map(|row| row.tag).collect())
     }
 
-    /// How many tags every wallet carries, summed.
-    pub(crate) async fn count_tags(conn: &mut Conn) -> QueryResult<i64> {
+    /// How many tags every wallet of `org` carries, summed.
+    pub(crate) async fn count_tags(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
         wallet::table
+            .filter(wallet::org_id.eq(org))
             .select(sql::<BigInt>(dsql::choose!(
                 [sqlite] => "COALESCE(SUM(json_array_length(tags)), 0)",
                 [pg] => "COALESCE(SUM(json_array_length(tags::json)), 0)",

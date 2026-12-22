@@ -116,11 +116,16 @@ pub(crate) mod db {
         schema::{trigger_run, triggers},
     };
 
-    /// How many runs started in each hour from `since` (Unix seconds) on, as
-    /// (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many runs of `org`'s triggers started in each hour from `since`
+    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        org: &OrgId,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
         use diesel::{dsl::sql, sql_types::BigInt};
         trigger_run::table
+            .filter(trigger_run::org_id.eq(org))
             .filter(trigger_run::started_at.ge(since * 1_000))
             .group_by(sql::<BigInt>("hour"))
             .select((

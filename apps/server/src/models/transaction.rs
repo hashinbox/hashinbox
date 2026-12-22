@@ -18,7 +18,7 @@ use super::{
     block::BlockId,
     id::typed_id,
     int, leg,
-    organization::OrgId,
+    organization::{OrgId, Visibility},
     schema::{self, transaction_with_legs, transactions},
     uint, wallet_index,
 };
@@ -446,9 +446,30 @@ pub(crate) mod db {
             .await
     }
 
-    /// Of every network: how many transactions are kept mined, how many
-    /// of those reverted, and how many are pending.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64, i64)> {
+    /// The ids of the transactions holding a leg of a wallet of `$org`, to
+    /// look `transactions::id` up in. A transaction is shared: an
+    /// organization's are those holding one of its legs, and a count of
+    /// them starts from those legs, never from every transaction kept
+    /// (`EXISTS` per transaction is, on SQLite, a walk of them all).
+    macro_rules! of_legs_of {
+        ($org:expr) => {{
+            use schema::{leg as l, wallet as w, wallet_index as wi};
+            l::table
+                .inner_join(wi::table.on(wi::id.eq(l::wallet_index_id)))
+                .inner_join(w::table.on(w::id.eq(wi::wallet_id)))
+                .filter(w::org_id.eq($org))
+                .select(l::transaction)
+        }};
+    }
+
+    /// Of the transactions of every network `visibility` reads (an
+    /// organization alone, those holding a leg of its wallets; with the
+    /// server's own, every transaction kept): how many are kept mined, how
+    /// many of those reverted, and how many are pending.
+    pub(crate) async fn count(
+        conn: &mut Conn,
+        visibility: &Visibility,
+    ) -> QueryResult<(i64, i64, i64)> {
         use diesel::{
             dsl::{case_when, count, sum},
             sql_types::Integer,
@@ -458,7 +479,11 @@ pub(crate) mod db {
         let reverted = transactions::block
             .is_not_null()
             .and(transactions::state.eq(2));
-        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = transactions::table
+        let mut read = transactions::table.into_boxed();
+        if let Visibility::Org(org) = visibility {
+            read = read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)));
+        }
+        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = read
             .select((
                 count(transactions::block),
                 sum(case_when(reverted, one())),
@@ -469,23 +494,40 @@ pub(crate) mod db {
         Ok((mined, reverted.unwrap_or(0), pending.unwrap_or(0)))
     }
 
-    /// How many kept transactions of every network are mined in blocks
-    /// stamped in each hour from `since` (Unix seconds) on, as
-    /// (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many kept transactions of every network `visibility` reads
+    /// ([`count`]) are mined in blocks stamped in each hour from `since`
+    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        visibility: &Visibility,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
-        transactions::table
-            .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
-            .filter(block::timestamp.ge(since))
-            .group_by(diesel::dsl::sql::<BigInt>("hour"))
-            .select((
-                diesel::dsl::sql::<BigInt>("(block.timestamp - ")
-                    .bind::<BigInt, _>(since)
-                    .sql(") / 3600 AS hour"),
-                diesel::dsl::count_star(),
-            ))
-            .load(conn)
-            .await
+        // One statement, read with or without `$of`, a filter: a grouped
+        // statement cannot be boxed to add one.
+        macro_rules! by_hour {
+            ($($of:expr)?) => {
+                transactions::table
+                    .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
+                    $(.filter($of))?
+                    .filter(block::timestamp.ge(since))
+                    .group_by(diesel::dsl::sql::<BigInt>("hour"))
+                    .select((
+                        diesel::dsl::sql::<BigInt>("(block.timestamp - ")
+                            .bind::<BigInt, _>(since)
+                            .sql(") / 3600 AS hour"),
+                        diesel::dsl::count_star(),
+                    ))
+                    .load(conn)
+                    .await
+            };
+        }
+        match visibility {
+            Visibility::OrgAndSystem(_) => by_hour!(),
+            Visibility::Org(org) => {
+                by_hour!(transactions::id.nullable().eq_any(of_legs_of!(org)))
+            }
+        }
     }
 
     /// Whether transaction `transaction_with_legs.id` in hand holds a leg of

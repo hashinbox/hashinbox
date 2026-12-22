@@ -862,9 +862,16 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many legs (movements and rewards) every network keeps.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
-        leg::table.count().get_result(conn).await
+    /// How many legs (movements and rewards) the wallets of `org` keep, of
+    /// every network.
+    pub(crate) async fn count(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
+        leg::table
+            .inner_join(wallet_index::table.on(wallet_index::id.eq(leg::wallet_index_id)))
+            .inner_join(wallet::table.on(wallet::id.eq(wallet_index::wallet_id)))
+            .filter(wallet::org_id.eq(org))
+            .count()
+            .get_result(conn)
+            .await
     }
 
     /// Every unspent coin of `addresses` (all of `network`), as inputs, in

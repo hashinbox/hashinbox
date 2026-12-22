@@ -564,7 +564,7 @@ fn triggers_and_their_runs_are_stored() {
     };
     insert().unwrap();
     assert!(insert().is_err());
-    let count = async |conn: &mut dsql::Conn| trigger::db::count(conn).await;
+    let count = async |conn: &mut dsql::Conn| trigger::db::count(conn, &OrgId::default_org()).await;
     assert_eq!(store.run(count).unwrap(), (1, 1), "kept, enabled");
     let found = store
         .run(async |conn| trigger::db::find_enabled(conn, &network()).await)

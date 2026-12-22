@@ -248,8 +248,8 @@ pub(crate) mod db {
         triggers::table.insert_all(conn, rows).await
     }
 
-    /// How many triggers are kept, and how many of them are enabled.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64)> {
+    /// How many triggers `org` keeps, and how many of them are enabled.
+    pub(crate) async fn count(conn: &mut Conn, org: &OrgId) -> QueryResult<(i64, i64)> {
         use diesel::{
             dsl::{case_when, count_star, sum},
             sql_types::Integer,
@@ -257,6 +257,7 @@ pub(crate) mod db {
 
         let enabled = case_when(triggers::enabled, 1.into_sql::<Integer>());
         let (all, enabled): (i64, Option<i64>) = triggers::table
+            .filter(triggers::org_id.eq(org))
             .select((count_star(), sum(enabled)))
             .get_result(conn)
             .await?;

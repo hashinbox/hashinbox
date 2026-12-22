@@ -528,10 +528,12 @@ async fn pending_transactions_are_kept_until_mined() {
     assert_eq!(rows(&directory, "p").await.0, [None]);
     let counts = async || {
         let mut conn = db.conn().await.unwrap();
-        let transactions = crate::models::transaction::db::count(&mut conn)
+        let org = crate::models::organization::OrgId::default_org();
+        let every = crate::models::Visibility::OrgAndSystem(org.clone());
+        let transactions = crate::models::transaction::db::count(&mut conn, &every)
             .await
             .unwrap();
-        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn)
+        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn, &org)
             .await
             .unwrap();
         (transactions, addresses)
@@ -2318,7 +2320,10 @@ async fn a_reorg_deletes_its_blocks_with_their_facts() {
         amount: Decimal::from(1),
     }];
     index(&storage, &forked).await;
-    let legs = async || dsql::with_conn(&db, crate::models::leg::db::count).await;
+    let legs = async || {
+        let org = crate::models::organization::OrgId::default_org();
+        dsql::with_conn(&db, async |c| crate::models::leg::db::count(c, &org).await).await
+    };
     assert_eq!(legs().await.unwrap(), 2, "r's leg and the reward");
 
     let mut chain = forked[..5].to_vec();

@@ -6,7 +6,8 @@
 //! wallet, with its tags, sends, indexes and legs, its organization's alone,
 //! and of a shared transaction each organization its own legs; a trigger and
 //! its runs, named by a slug that is each organization's own; a log entry
-//! its organization's to read, the server's own the default one's.
+//! its organization's to read, the server's own the default one's; the
+//! stats what each organization keeps.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -2887,4 +2888,212 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
     assert!(events(&own).contains("index.leg"), "{own:?}");
     let foreign = listed(of_wallet, Some(B_HOST), &in_b).await;
     assert!(foreign.is_empty(), "b reads a's wallet: {foreign:?}");
+}
+
+#[tokio::test]
+async fn the_stats_count_what_an_organization_keeps_and_the_default_one_every_block() {
+    // The newest block's stamp, on the hour: the last day of chain time
+    // ends with its hour.
+    const TIP: i64 = 1_800_000_000;
+    const HOUR: i64 = 3_600;
+
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let default = OrgId::default_org();
+    member(&state.db, &default, "ops@example.com", "com.hashinbox").await;
+    let ours = session(&router, None, "ops@example.com").await;
+    // a keeps two keys (ka, and na, never indexed) and watches wa; b keeps
+    // kb; the default organization watches wd. Block 0, older than a day,
+    // pays wa. Block 1 holds t1 (ka pays kb, and its fee) and t2 (ka's,
+    // reverted), block 2 t3 (kb's), block 3 t5 (wd's) and a reward of kb's,
+    // block 4, the tip, a transaction with no leg kept. t4 (ka's) is
+    // pending; wa's balance was adjusted once, a leg of no block.
+    let stamps = [
+        TIP - 30 * HOUR,
+        TIP - 2 * HOUR,
+        TIP - 2 * HOUR + 60,
+        TIP - HOUR,
+        TIP,
+    ];
+    let blocks = stamps.iter().enumerate().map(|(position, stamp)| {
+        format!(
+            "('bitcoin.regtest.0{position}','bitcoin','regtest',{position},{position},\
+             x'0{position}',{stamp})"
+        )
+    });
+    let blocks = blocks.collect::<Vec<_>>().join(",");
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&super::support::db::blobs(&format!(
+        "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret, tags) VALUES
+          ('bitcoin.regtest.ka','a','bitcoin','regtest','ka','secp256k1',x'01','[\"cold\",\"hot\"]'),
+          ('bitcoin.regtest.na','a','bitcoin','regtest','na','secp256k1',x'02','[]'),
+          ('bitcoin.regtest.wa','a','bitcoin','regtest','wa',NULL,NULL,'[\"hot\"]'),
+          ('bitcoin.regtest.kb','b','bitcoin','regtest','kb','secp256k1',x'03','[\"hot\"]'),
+          ('bitcoin.regtest.wd','default','bitcoin','regtest','wd',NULL,NULL,'[]');
+         INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at,
+           state) VALUES
+          ('bitcoin.regtest.ka.native','bitcoin.regtest.ka','native',0,0,0,0),
+          ('bitcoin.regtest.ka.tok','bitcoin.regtest.ka','tok',0,0,0,0),
+          ('bitcoin.regtest.wa.native','bitcoin.regtest.wa','native',0,0,0,0),
+          ('bitcoin.regtest.kb.native','bitcoin.regtest.kb','native',0,0,0,0),
+          ('bitcoin.regtest.wd.native','bitcoin.regtest.wd','native',0,0,0,0);
+         INSERT INTO block (id, chain, network, position, height, hash, timestamp) VALUES
+          {blocks};
+         INSERT INTO \"transaction\" (id, block, chain, network, txid, \"order\", state, bytes,
+           broadcasted_at, position) VALUES
+          ('bitcoin.regtest.t0','bitcoin.regtest.00','bitcoin','regtest','t0',0,1,x'00',NULL,0),
+          ('bitcoin.regtest.t1','bitcoin.regtest.01','bitcoin','regtest','t1',0,1,x'00',NULL,1),
+          ('bitcoin.regtest.t2','bitcoin.regtest.01','bitcoin','regtest','t2',1,2,x'00',NULL,1),
+          ('bitcoin.regtest.t3','bitcoin.regtest.02','bitcoin','regtest','t3',0,1,x'00',NULL,2),
+          ('bitcoin.regtest.t5','bitcoin.regtest.03','bitcoin','regtest','t5',0,1,x'00',NULL,3),
+          ('bitcoin.regtest.t6','bitcoin.regtest.04','bitcoin','regtest','t6',0,1,x'00',NULL,4),
+          ('bitcoin.regtest.t4',NULL,'bitcoin','regtest','t4',NULL,0,x'00',1000,NULL);
+         INSERT INTO leg (id, block, \"transaction\", leg_index, kind, address, asset, amount,
+           wallet_index_id, position, seq, total, total_received, total_sent) VALUES
+          ('bitcoin.regtest.t0.0','bitcoin.regtest.00','bitcoin.regtest.t0',0,0,'wa','native',
+            '9','bitcoin.regtest.wa.native',0,1,'9','9','0'),
+          ('bitcoin.regtest.t1.0','bitcoin.regtest.01','bitcoin.regtest.t1',0,1,'ka','native',
+            '5','bitcoin.regtest.ka.native',1,1,'-5','0','5'),
+          ('bitcoin.regtest.t1.1','bitcoin.regtest.01','bitcoin.regtest.t1',1,0,'kb','native',
+            '5','bitcoin.regtest.kb.native',1,1,'5','5','0'),
+          ('bitcoin.regtest.t1.2','bitcoin.regtest.01','bitcoin.regtest.t1',2,4,'ka','native',
+            '1','bitcoin.regtest.ka.native',1,2,'-6','0','6'),
+          ('bitcoin.regtest.t2.0','bitcoin.regtest.01','bitcoin.regtest.t2',0,1,'ka','tok',
+            '2','bitcoin.regtest.ka.tok',1,1,'-2','0','2'),
+          ('bitcoin.regtest.t3.0','bitcoin.regtest.02','bitcoin.regtest.t3',0,0,'kb','native',
+            '1','bitcoin.regtest.kb.native',2,2,'6','6','0'),
+          ('bitcoin.regtest.t5.0','bitcoin.regtest.03','bitcoin.regtest.t5',0,0,'wd','native',
+            '4','bitcoin.regtest.wd.native',3,1,'4','4','0'),
+          ('bitcoin.regtest.t4.0',NULL,'bitcoin.regtest.t4',0,1,'ka','native',
+            '3','bitcoin.regtest.ka.native',NULL,NULL,NULL,NULL,NULL),
+          ('bitcoin.regtest.r3.0','bitcoin.regtest.03',NULL,0,5,'kb','native',
+            '1','bitcoin.regtest.kb.native',3,3,'7','7','0'),
+          ('bitcoin.regtest.wa.a0',NULL,NULL,0,6,'wa','native',
+            '2','bitcoin.regtest.wa.native',0,2,'11','9','0');"
+    )))
+    .await
+    .expect("seeded");
+    drop(conn);
+    // a keeps two triggers, one of them paused; b one, of the same slug. a's
+    // ran twice in the last day and once before it, b's once.
+    let index = |name: &str| format!("bitcoin.regtest.{name}.native");
+    let (of_a, of_b) = (index("ka"), index("kb"));
+    let create = (Method::POST, "/v1/triggers");
+    let two = json!({"triggers": [pays("one", &of_a, &of_a), pays("two", &of_a, &of_a)]});
+    let (status, body) = call(
+        &router,
+        create.clone(),
+        Some(A_HOST),
+        Some(&in_a),
+        Some(two),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let one = json!({"triggers": [pays("one", &of_b, &of_b)]});
+    let (status, body) = call(&router, create, Some(B_HOST), Some(&in_b), Some(one)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut paused = pays("two", &of_a, &of_a);
+    let fields = paused.as_object_mut().expect("an object");
+    fields.remove("id");
+    fields.insert("enabled".to_owned(), json!(false));
+    let uri = (Method::PUT, "/v1/triggers/two");
+    let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), Some(paused)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = i64::try_from(tasks::now()).expect("a time");
+    let (lately, long_ago) = (now - 60_000, now - 30 * HOUR * 1_000);
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&format!(
+        "INSERT INTO trigger_run (org_id, id, \"trigger\", started_at, jobs, stats) VALUES
+          ('a','one.{now}','one',{now},'[]','{{}}'),
+          ('a','one.{lately}','one',{lately},'[]','{{}}'),
+          ('a','one.{long_ago}','one',{long_ago},'[]','{{}}'),
+          ('b','one.{now}','one',{now},'[]','{{}}')"
+    ))
+    .await
+    .expect("runs");
+    drop(conn);
+
+    let stats = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/stats");
+        let (status, body) = call(&router, uri, host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    // Its counts, in the order named.
+    let counts = |stats: &Value| {
+        let named = [
+            "wallets",
+            "addresses",
+            "tags",
+            "blocks",
+            "transactions",
+            "reverted",
+            "pending",
+            "movements",
+            "triggers",
+            "enabled",
+        ];
+        named.map(|count| stats[count].as_u64().expect("a count"))
+    };
+    // The hours of its last day of chain time that hold anything, as (hours
+    // before the tip's, blocks, transactions).
+    let chain = |stats: &Value| -> Vec<(i64, u64, u64)> {
+        let hours = stats["chain"].as_array().expect("hours");
+        assert_eq!(hours.len(), 24, "{hours:?}");
+        assert_eq!(hours[23]["start"], TIP, "the tip's hour, whoever reads");
+        let held = hours.iter().filter_map(|hour| {
+            let before = (TIP - hour["start"].as_i64()?) / HOUR;
+            let (blocks, transactions) = (hour["blocks"].as_u64()?, hour["transactions"].as_u64()?);
+            (blocks + transactions > 0).then_some((before, blocks, transactions))
+        });
+        held.collect()
+    };
+    // The runs of its last day of this server's time.
+    let runs = |stats: &Value| -> u64 {
+        let hours = stats["server"].as_array().expect("hours");
+        hours.iter().filter_map(|hour| hour["runs"].as_u64()).sum()
+    };
+
+    // a: its two keys, its two indexed addresses (ka's two indexes are one),
+    // its three tags; the two blocks its wallets moved in, of the five; its
+    // three mined transactions (t1 once, whatever its legs), one reverted,
+    // one pending; its six legs, the adjustment one of them; its triggers
+    // and their runs.
+    let of_a = stats(Some(A_HOST), &in_a).await;
+    assert_eq!(counts(&of_a), [2, 2, 3, 2, 3, 1, 1, 6, 2, 1], "{of_a}");
+    assert_eq!(chain(&of_a), [(2, 1, 2)], "{of_a}");
+    assert_eq!(runs(&of_a), 2, "{of_a}");
+    // b: t1 is b's too, by its own leg; block 3 by its reward, a leg of no
+    // transaction.
+    let of_b = stats(Some(B_HOST), &in_b).await;
+    assert_eq!(counts(&of_b), [1, 1, 1, 3, 2, 0, 0, 3, 1, 1], "{of_b}");
+    assert_eq!(chain(&of_b), [(2, 2, 2), (1, 1, 0)], "{of_b}");
+    assert_eq!(runs(&of_b), 1, "{of_b}");
+    // The default organization, which runs the server: every block and
+    // every transaction kept (also the one no wallet has a leg of), and of
+    // the rest what is its own.
+    let of_ours = stats(None, &ours).await;
+    assert_eq!(
+        counts(&of_ours),
+        [0, 1, 0, 5, 6, 1, 1, 1, 0, 0],
+        "{of_ours}"
+    );
+    assert_eq!(
+        chain(&of_ours),
+        [(2, 2, 3), (1, 1, 1), (0, 1, 1)],
+        "{of_ours}"
+    );
+    assert_eq!(runs(&of_ours), 0, "{of_ours}");
+
+    // Read as one organization alone, the default one counts the block and
+    // the transaction its wallet moved in, as any other does.
+    let alone = Visibility::Org(default);
+    let read = dsql::with_conn(&state.db, async |c| {
+        crate::usecase::stats::read(c, &alone).await
+    });
+    let read = read.await.expect("the stats");
+    assert_eq!((read.blocks, read.transactions, read.movements), (1, 1, 1));
+    let blocks: u64 = read.chain.iter().map(|hour| hour.blocks).sum();
+    let transactions: u64 = read.chain.iter().map(|hour| hour.transactions).sum();
+    assert_eq!((blocks, transactions), (1, 1), "each in its hour");
 }
