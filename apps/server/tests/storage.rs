@@ -4287,18 +4287,30 @@ async fn paged_lists_are_served_by_an_index() {
             .await
             .unwrap();
     });
-    served!("a job's log", async |c| {
-        let filter = log::LogFilter {
-            job_id: Some(1),
-            ..Default::default()
-        };
-        log::db::find_page(c, &filter, after(9)).await.unwrap();
-    });
-    served!("a network's log", async |c| {
-        let filter = log::LogFilter {
-            network: Some(network.clone()),
-            ..Default::default()
-        };
+    // The default organization reads the server's own entries too; any
+    // other its own alone.
+    let (ours, theirs) = (
+        organization::Visibility::for_request(organization::OrgId::default_org()),
+        organization::Visibility::for_request(organization::OrgId::parse("acme").unwrap()),
+    );
+    for visibility in [&ours, &theirs] {
+        served!("a job's log", async |c| {
+            let filter = log::LogFilter {
+                job_id: Some(1),
+                ..log::LogFilter::of(visibility.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+        served!("a network's log", async |c| {
+            let filter = log::LogFilter {
+                network: Some(network.clone()),
+                ..log::LogFilter::of(visibility.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+    }
+    served!("an organization's log", async |c| {
+        let filter = log::LogFilter::of(theirs.clone());
         log::db::find_page(c, &filter, after(9)).await.unwrap();
     });
     served!("a node's failures", async |c| {

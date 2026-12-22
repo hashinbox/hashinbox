@@ -53,7 +53,7 @@ async fn text(router: &Router, uri: &str) -> (StatusCode, String) {
 
 /// The status and the events (name, data, id) of `GET uri`, read to its
 /// end, sent with each of `headers`.
-async fn events(
+pub(super) async fn events(
     router: &Router,
     uri: &str,
     headers: &[(&str, &str)],
@@ -1989,8 +1989,9 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
 }
 
 /// A job keeps its newest 10 000 entries, the entries of no job each
-/// network's newest 10 000 and no network's newest 10 000; a month-old one
-/// goes however few its job has.
+/// network's newest 10 000 and no network's newest 10 000, and each
+/// organization's its own newest 10 000; a month-old one goes however few
+/// its job has.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
     use dsql::prelude::*;
@@ -2010,15 +2011,18 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
              (901,'n.a','broadcast',0,0,0,NULL,'{{}}',0,0),
              (902,'n.b','broadcast',0,0,0,NULL,'{{}}',0,0);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10005)
-             INSERT INTO log (at, level, target, message, fields, chain, network, job_id)
-             SELECT {now}, 'info', 'big', CAST(i AS TEXT), '{{}}', 'bitcoin', 'regtest', 901
+             INSERT INTO log (at, level, target, message, fields, chain, network, job_id,
+               org_id)
+             SELECT {now}, 'info', 'big', CAST(i AS TEXT), '{{}}', 'bitcoin', 'regtest', 901, NULL
                FROM n
-             UNION ALL SELECT {now}, 'info', 'small', CAST(i AS TEXT), '{{}}', NULL, NULL, 902
-               FROM n WHERE i <= 3
+             UNION ALL SELECT {now}, 'info', 'small', CAST(i AS TEXT), '{{}}', NULL, NULL, 902,
+               NULL FROM n WHERE i <= 3
              UNION ALL SELECT {now}, 'info', 'regtest', CAST(i AS TEXT), '{{}}', 'bitcoin',
-               'regtest', NULL FROM n WHERE i <= 10003
-             UNION ALL SELECT {now}, 'info', 'none', CAST(i AS TEXT), '{{}}', NULL, NULL, NULL
-               FROM n WHERE i <= 10002;
+               'regtest', NULL, NULL FROM n WHERE i <= 10003
+             UNION ALL SELECT {now}, 'info', 'none', CAST(i AS TEXT), '{{}}', NULL, NULL, NULL,
+               NULL FROM n WHERE i <= 10002
+             UNION ALL SELECT {now}, 'info', 'acme', CAST(i AS TEXT), '{{}}', 'bitcoin',
+               'regtest', NULL, 'acme' FROM n WHERE i <= 10004;
              INSERT INTO log (at, level, target, message, fields, job_id)
                VALUES (0, 'info', 'small', 'ancient', '{{}}', 902);"
         ))
@@ -2036,6 +2040,8 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
         ("small", 3, "1"),
         ("regtest", 10_000, "4"),
         ("none", 10_000, "3"),
+        // An organization's, capped apart from its network's.
+        ("acme", 10_000, "5"),
     ] {
         let messages: Vec<u32> = kept
             .iter()

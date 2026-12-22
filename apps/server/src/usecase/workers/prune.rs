@@ -51,9 +51,13 @@ const HISTORY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The most log entries one job keeps, newest first.
 const LOGS_PER_JOB: i64 = 10_000;
 
-/// The most log entries of no job one network keeps (and no network),
-/// newest first.
+/// The most of the server's own log entries of no job one network keeps
+/// (and no network), newest first.
 const LOGS_PER_NETWORK: i64 = 10_000;
+
+/// The most log entries of no job one organization keeps, newest first:
+/// its own count, so no other organization's entries push its out.
+const LOGS_PER_ORG: i64 = 10_000;
 
 /// Deletes the jobs that succeeded long enough ago, and the blocks nothing
 /// needs.
@@ -116,8 +120,8 @@ impl Worker for Prune {
 
     /// Deletes what succeeded before [`KEEP`] ago, the log entries before
     /// [`ROUTINE_KEPT`] (`debug`, `trace`) or [`HISTORY_KEPT`] ago and those
-    /// past [`LOGS_PER_JOB`] or [`LOGS_PER_NETWORK`], then prunes blocks ([`Self::blocks`]); a failed read or write
-    /// retries.
+    /// past [`LOGS_PER_JOB`], [`LOGS_PER_NETWORK`] or [`LOGS_PER_ORG`], then
+    /// prunes blocks ([`Self::blocks`]); a failed read or write retries.
     async fn run(&self, _cx: Context<'_, (), ()>) -> Ack {
         let now = tasks::now();
         let (Ok(before), Ok(routine_before), Ok(history_before)) = (
@@ -134,6 +138,7 @@ impl Worker for Prune {
                 log::db::delete_before(tx, routine_before, history_before).await?;
                 log::db::delete_beyond_per_job(tx, LOGS_PER_JOB).await?;
                 log::db::delete_jobless_beyond_per_network(tx, LOGS_PER_NETWORK).await?;
+                log::db::delete_jobless_beyond_per_org(tx, LOGS_PER_ORG).await?;
                 Ok::<_, error::Error>(())
             })
             .await?;

@@ -5,9 +5,10 @@
 //! scopes, its sessions, its logins and its keys each organization's own; a
 //! wallet, with its tags, sends, indexes and legs, its organization's alone,
 //! and of a shared transaction each organization its own legs; a trigger and
-//! its runs, named by a slug that is each organization's own.
+//! its runs, named by a slug that is each organization's own; a log entry
+//! its organization's to read, the server's own the default one's.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -26,12 +27,12 @@ use tower::ServiceExt as _;
 use super::support::{
     ROOT_EMAIL, ROOT_PASSWORD,
     db::{fresh, seeded},
-    scripted::{Script, container},
+    scripted::{Script, container, network},
 };
 use crate::{
     api::{self, AppState, middleware::OrgMiddleware},
     models::{
-        Client, Json as DbJson, Organization, Session, User,
+        Client, Json as DbJson, Log, LogFilter, Organization, Session, User, Visibility, log,
         organization::{self, CATCH_ALL, OrgId},
         session::{Claimed, SessionId},
         setting, user, user_2fa, user_key, wallet_index,
@@ -2305,4 +2306,362 @@ async fn a_trigger_selects_and_pays_among_its_organizations_wallets_only() {
         let (_, trigger) = call(&router, uri, Some(host), Some(token), None).await;
         assert_eq!(trigger["last_round"]["selected"], selected, "{trigger}");
     }
+}
+
+/// A log entry `id` of event `target` with `fields`; with `org`, an `org`
+/// field too, as a span of that organization's, or its event, sends.
+fn entry(id: i64, target: &str, org: Option<&OrgId>, fields: &[(&str, &str)]) -> Log {
+    let named = org.map(|org| ("org".to_owned(), org.to_string()));
+    let fields = fields
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()));
+    let fields: BTreeMap<String, String> = fields.chain(named).collect();
+    let kept = Log::new(id, tracing::Level::INFO, target.to_owned(), None, fields);
+    Log { id, ..kept }
+}
+
+/// A reader, the ids each of its six filters reads, and the events it may
+/// filter by.
+type Reads<'a> = (Visibility, [&'a [i64]; 6], &'a [&'a str]);
+
+/// The ids of the entries `filter` reads, as its page lists them.
+async fn read(db: &crate::db::Db, filter: &LogFilter) -> Vec<i64> {
+    let page = dsql::Page {
+        after: None,
+        limit: 100,
+    };
+    let logs = dsql::with_conn(db, async |c| log::db::find_page(c, filter, page).await);
+    let logs = logs.await.expect("a page");
+    logs.into_iter().map(|log| log.id).collect()
+}
+
+#[tokio::test]
+async fn an_organization_reads_its_own_log_entries_and_the_default_one_the_servers_too() {
+    let (_router, state, _directory) = app().await;
+    let db = &state.db;
+    let (a, b) = two_orgs(db).await;
+    let default = OrgId::default_org();
+    let regtest = ("network", "bitcoin/regtest");
+    let entries = vec![
+        entry(1, "auth.login.ok", Some(&a), &[]),
+        entry(2, "auth.login.ok", Some(&b), &[]),
+        entry(3, "setting.changed", Some(&default), &[]),
+        // A node failing inside a request of a's: the server's own.
+        entry(4, "rpc.http.failed", Some(&a), &[regtest]),
+        entry(5, "index.leg", Some(&a), &[regtest, ("wallet", "w1")]),
+        entry(6, "index.leg", Some(&b), &[regtest, ("wallet", "w2")]),
+        entry(7, "trigger.fired", Some(&a), &[("trigger_id", "sweep")]),
+        entry(8, "trigger.fired", Some(&b), &[("trigger_id", "sweep")]),
+        entry(9, "app.start", None, &[]),
+        // Its organization was not found when it was logged: the server's own.
+        entry(10, "index.leg", None, &[regtest, ("wallet", "w1")]),
+    ];
+    let kept = entries.clone();
+    dsql::with_conn(db, async |c| log::db::insert_all(c, kept).await)
+        .await
+        .expect("kept");
+
+    // Each filter of one reader: every entry, a trigger's, a wallet's, a
+    // network's, an event's, and all of them oldest first.
+    let filters = |visibility: &Visibility| {
+        let all = || LogFilter::of(visibility.clone());
+        [
+            all(),
+            LogFilter {
+                trigger_id: Some("sweep".to_owned()),
+                ..all()
+            },
+            LogFilter {
+                wallet_id: Some("bitcoin.regtest.w1".to_owned()),
+                ..all()
+            },
+            LogFilter {
+                network: Some(network()),
+                ..all()
+            },
+            LogFilter {
+                targets: vec!["index.leg".to_owned()],
+                ..all()
+            },
+            LogFilter {
+                after: Some(0),
+                ..all()
+            },
+        ]
+    };
+    let readers: [Reads<'_>; 3] = [
+        (
+            Visibility::for_request(a.clone()),
+            [&[7, 5, 1], &[7], &[5], &[5], &[5], &[1, 5, 7]],
+            &["auth.login.ok", "index.leg", "trigger.fired"],
+        ),
+        (
+            Visibility::for_request(b.clone()),
+            [&[8, 6, 2], &[8], &[], &[6], &[6], &[2, 6, 8]],
+            &["auth.login.ok", "index.leg", "trigger.fired"],
+        ),
+        (
+            Visibility::for_request(default),
+            [&[10, 9, 4, 3], &[], &[10], &[10, 4], &[10], &[3, 4, 9, 10]],
+            &[
+                "app.start",
+                "index.leg",
+                "rpc.http.failed",
+                "setting.changed",
+            ],
+        ),
+    ];
+    for (visibility, pages, events) in readers {
+        for (filter, page) in filters(&visibility).iter().zip(pages) {
+            let ids = read(db, filter).await;
+            assert_eq!(ids, page, "{filter:?}");
+            // The live stream's filter reads in memory what the statement reads.
+            for entry in &entries {
+                let (heard, listed) = (filter.matches(entry), ids.contains(&entry.id));
+                assert_eq!(heard, listed, "entry {} by {filter:?}", entry.id);
+            }
+        }
+        let targets = dsql::with_conn(db, async |c| log::db::find_targets(c, &visibility).await);
+        assert_eq!(targets.await.expect("the events"), events, "{visibility:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_organizations_entries_outside_a_job_are_pruned_by_its_own_count() {
+    use tasks::{Admission, Job, Store as _, Topic};
+
+    let (_router, state, _directory) = app().await;
+    let db = &state.db;
+    let (a, b) = two_orgs(db).await;
+    let default = OrgId::default_org();
+    let job = Job::new(Topic::parse("a-send").expect("a topic"), "k", json!({}));
+    let Admission::Queued(job) = state.queue.enqueue(job, false).await.expect("queued") else {
+        panic!("a new job");
+    };
+    let job = job.0.to_string();
+    let (regtest, in_job) = (("network", "bitcoin/regtest"), ("job_id", job.as_str()));
+    let outside = |ids: std::ops::RangeInclusive<i64>, org: Option<&OrgId>| {
+        let event = if org.is_some() {
+            "auth.login.ok"
+        } else {
+            "app.start"
+        };
+        let entries = ids.map(|id| entry(id, event, org, &[]));
+        entries.collect::<Vec<_>>()
+    };
+    // b's few are older than any of a's: a's count never reaches them.
+    let mut entries = outside(1..=3, Some(&b));
+    entries.push(entry(11, "send.sign.signed", Some(&a), &[in_job]));
+    entries.extend(outside(12..=18, Some(&a)));
+    // a's newest are in a job: they are not counted in its entries outside one.
+    entries.push(entry(19, "send.end.final", Some(&a), &[in_job]));
+    entries.push(entry(20, "send.end.final", Some(&a), &[in_job]));
+    entries.extend(outside(21..=26, None));
+    entries.push(entry(31, "node.demoted", None, &[regtest]));
+    entries.push(entry(32, "node.demoted", None, &[regtest]));
+    entries.extend(outside(41..=43, Some(&default)));
+    dsql::with_conn(db, async |c| log::db::insert_all(c, entries).await)
+        .await
+        .expect("kept");
+
+    let pruned = dsql::with_conn(db, async |c| {
+        let servers = log::db::delete_jobless_beyond_per_network(c, 4).await?;
+        let theirs = log::db::delete_jobless_beyond_per_org(c, 4).await?;
+        Ok::<_, error::Error>((servers, theirs))
+    });
+    let pruned = pruned.await.expect("pruned");
+    assert_eq!(
+        pruned,
+        (2, 3),
+        "the server's two oldest of no network, a's three oldest"
+    );
+    let left = |visibility: Visibility| async move {
+        let mut ids = read(db, &LogFilter::of(visibility)).await;
+        ids.reverse();
+        ids
+    };
+    let of_a = left(Visibility::Org(a)).await;
+    assert_eq!(
+        of_a,
+        [11, 15, 16, 17, 18, 19, 20],
+        "its newest four outside a job, and its job's"
+    );
+    assert_eq!(
+        left(Visibility::Org(b)).await,
+        [1, 2, 3],
+        "b's are counted apart"
+    );
+    let ours = left(Visibility::OrgAndSystem(default)).await;
+    assert_eq!(
+        ours,
+        [23, 24, 25, 26, 31, 32, 41, 42, 43],
+        "the server's per network, the default's apart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organizations_log_lists_and_streams_its_own_events_only() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let (_, db, _directory) = seeded().await;
+    let build = |feed: &crate::usecase::logs::Feed| {
+        api::router(Arc::new(AppState {
+            container: container(&db, Arc::new(Script::default())),
+            db: db.clone(),
+            queue: crate::usecase::tasks::queue(db.clone()),
+            actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
+            logs: feed.clone(),
+            candles: Default::default(),
+            chains: Default::default(),
+            root_exists: Default::default(),
+            stream: httpio::sse::SseStream::default().lifetime(Duration::from_millis(300)),
+        }))
+    };
+    let feed = crate::usecase::logs::feed();
+    let router = build(&feed);
+    let dispatch = super::routes::subscriber(&db, feed);
+    let logged = async {
+        let (in_a, in_b) = two_roots(&router, &db).await;
+        member(
+            &db,
+            &OrgId::default_org(),
+            "ops@example.com",
+            "com.hashinbox",
+        )
+        .await;
+        let ours = session(&router, None, "ops@example.com").await;
+        let uri = (Method::PUT, "/v1/settings/instance");
+        let renamed = Some(json!({"value": "A"}));
+        let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), renamed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The server's own, though the span they run in is a request of a's: a
+        // node's failure, a failure's cause chain, a library's line.
+        tracing::info_span!("request", org = "a").in_scope(|| {
+            tracing::warn!(target: "rpc.http.failed", status = "429", "A node failed");
+            tracing::warn!(target: "api.error", error = "the cause chain", "A request failed");
+            tracing::info!(target: "hyper_util::client", "A library's line");
+        });
+        (in_a, in_b, ours)
+    };
+    let (in_a, in_b, ours) = logged.with_subscriber(dispatch.clone()).await;
+    let readers = [(Some(A_HOST), &in_a), (Some(B_HOST), &in_b), (None, &ours)];
+
+    // The events of a reader's entries, newest first, once the last one
+    // logged is stored (one writer stores them in order).
+    let listed = async |host: Option<&str>, token: &str| {
+        let (status, body) =
+            call(&router, (Method::GET, "/v1/logs"), host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let logs = body["logs"].as_array().cloned().unwrap_or_default();
+        let event = |log: &Value| log["target"].as_str().unwrap_or_default().to_owned();
+        logs.iter().map(event).collect::<Vec<String>>()
+    };
+    super::support::until("the entries stored", || async {
+        let events = listed(None, &ours).await;
+        let last = events.iter().any(|event| event == "hyper_util::client");
+        last.then_some(()).ok_or(format!("{events:?}"))
+    })
+    .await;
+    assert_eq!(
+        listed(Some(A_HOST), &in_a).await,
+        ["setting.changed", "auth.login.ok"]
+    );
+    assert_eq!(listed(Some(B_HOST), &in_b).await, ["auth.login.ok"]);
+    let servers = listed(None, &ours).await;
+    for event in [
+        "hyper_util::client",
+        "api.error",
+        "rpc.http.failed",
+        "auth.login.ok",
+    ] {
+        assert!(
+            servers.iter().any(|kept| kept == event),
+            "{event}: {servers:?}"
+        );
+    }
+    let logins = servers
+        .iter()
+        .filter(|event| *event == "auth.login.ok")
+        .count();
+    assert_eq!(logins, 1, "its own login alone: {servers:?}");
+    assert!(
+        !servers.iter().any(|event| event == "setting.changed"),
+        "{servers:?}"
+    );
+
+    // The events a reader may filter by are those of the entries it reads.
+    let events = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/logs/targets");
+        let (_, body) = call(&router, uri, host, Some(token), None).await;
+        let events = body["targets"].as_array().cloned().unwrap_or_default();
+        let events = events
+            .iter()
+            .filter_map(|event| event.as_str().map(str::to_owned));
+        events.collect::<Vec<String>>()
+    };
+    assert_eq!(
+        events(Some(A_HOST), &in_a).await,
+        ["auth.login.ok", "setting.changed"]
+    );
+    assert_eq!(events(Some(B_HOST), &in_b).await, ["auth.login.ok"]);
+    let servers = events(None, &ours).await;
+    assert!(
+        servers.iter().any(|event| event == "api.error"),
+        "{servers:?}"
+    );
+    assert!(
+        !servers.iter().any(|event| event == "setting.changed"),
+        "{servers:?}"
+    );
+
+    // The stream, resumed from before them all: what the feed still holds,
+    // then, on a server started again (a new feed), what the table holds.
+    let window = async |router: &Router, uri: &str, host: Option<&str>, token: &str| {
+        let bearer = format!("Bearer {token}");
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend(host.map(|host| ("host", host)));
+        let (status, sent) = super::routes::events(router, uri, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{sent:?}");
+        let entries = sent.iter().filter(|(event, ..)| event.is_empty());
+        let entries =
+            entries.map(|(_, data, _)| serde_json::from_str::<Value>(data).expect("an entry"));
+        let event = |log: Value| match log["message"].as_str() {
+            Some(message) => message.to_owned(),
+            None => log["target"].as_str().unwrap_or_default().to_owned(),
+        };
+        entries.map(event).collect::<Vec<String>>()
+    };
+    let resumed = "/v1/logs/stream?cursor=0";
+    let again = build(&crate::usecase::logs::feed());
+    for router in [&router, &again] {
+        let heard = window(router, resumed, Some(A_HOST), &in_a).await;
+        assert_eq!(
+            heard,
+            ["auth.login.ok", "setting.changed"],
+            "a's, oldest first"
+        );
+        let heard = window(router, resumed, Some(B_HOST), &in_b).await;
+        assert_eq!(heard, ["auth.login.ok"], "b's");
+    }
+
+    // And live: each window hears its organization's new entries, the
+    // default one's the server's too.
+    let open = readers.map(|(host, token)| {
+        let (router, token) = (router.clone(), token.clone());
+        tokio::spawn(async move { window(&router, "/v1/logs/stream", host, &token).await })
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tracing::dispatcher::with_default(&dispatch, || {
+        let failed = |org: &str, message: &str| {
+            let request = tracing::info_span!("request", org);
+            request.in_scope(|| tracing::info!(target: "auth.login.failed", "{message}"));
+        };
+        failed("a", "a's");
+        failed("b", "b's");
+        tracing::warn!(target: "index.reorg", "the server's");
+    });
+    let [of_a, of_b, of_ours] = open;
+    assert_eq!(of_a.await.expect("a window"), ["a's"]);
+    assert_eq!(of_b.await.expect("a window"), ["b's"]);
+    assert_eq!(of_ours.await.expect("a window"), ["the server's"]);
 }
