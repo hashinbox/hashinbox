@@ -3,7 +3,8 @@
 //! exemption (`/health`, `/openapi.json`); settings and the recovery
 //! passphrase kept per organization; a user in several organizations, its
 //! scopes, its sessions, its logins and its keys each organization's own; a
-//! wallet, with its tags, sends, indexes and legs, its organization's alone.
+//! wallet, with its tags, sends, indexes and legs, its organization's alone,
+//! and of a shared transaction each organization its own legs.
 
 use std::{sync::Arc, time::Duration};
 
@@ -1784,4 +1785,125 @@ async fn the_indexes_and_legs_of_a_wallet_are_its_organizations() {
     let (status, body) = call(&router, (Method::DELETE, &native(alice)), a, in_a, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(own().await, Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_shows_an_organization_its_own_legs_only() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    member(
+        &state.db,
+        &OrgId::default_org(),
+        "root@example.com",
+        "com.hashinbox",
+    )
+    .await;
+    let in_default = session(&router, None, "root@example.com").await;
+    // alice is organization a's, bob is b's. Block 0 holds t1 (alice pays
+    // bob) and t3 (bob alone); t2 (alice pays bob) and t4 (alice alone) are
+    // pending.
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&super::support::db::blobs(
+        "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+          ('bitcoin.regtest.alice','a','bitcoin','regtest','alice'),
+          ('bitcoin.regtest.bob','b','bitcoin','regtest','bob');
+         INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at,
+           state) VALUES
+          ('bitcoin.regtest.alice.native','bitcoin.regtest.alice','native',0,0,0,0),
+          ('bitcoin.regtest.bob.native','bitcoin.regtest.bob','native',0,0,0,0);
+         INSERT INTO block (id, chain, network, position, height, hash) VALUES
+          ('bitcoin.regtest.00','bitcoin','regtest',0,0,x'00');
+         INSERT INTO \"transaction\" (id, block, chain, network, txid, \"order\", state, bytes,
+           broadcasted_at, position) VALUES
+          ('bitcoin.regtest.t1','bitcoin.regtest.00','bitcoin','regtest','t1',0,1,x'00',NULL,0),
+          ('bitcoin.regtest.t3','bitcoin.regtest.00','bitcoin','regtest','t3',1,1,x'00',NULL,0),
+          ('bitcoin.regtest.t2',NULL,'bitcoin','regtest','t2',NULL,0,x'00',1000,NULL),
+          ('bitcoin.regtest.t4',NULL,'bitcoin','regtest','t4',NULL,0,x'00',2000,NULL);
+         INSERT INTO leg (id, block, \"transaction\", leg_index, kind, address, asset, amount,
+           wallet_index_id, position, seq, total, total_received, total_sent) VALUES
+          ('bitcoin.regtest.t1.0','bitcoin.regtest.00','bitcoin.regtest.t1',0,1,'alice','native',
+            '5','bitcoin.regtest.alice.native',0,1,'-5','0','5'),
+          ('bitcoin.regtest.t1.1','bitcoin.regtest.00','bitcoin.regtest.t1',1,0,'bob','native',
+            '5','bitcoin.regtest.bob.native',0,1,'5','5','0'),
+          ('bitcoin.regtest.t3.0','bitcoin.regtest.00','bitcoin.regtest.t3',0,0,'bob','native',
+            '1','bitcoin.regtest.bob.native',0,2,'6','6','0'),
+          ('bitcoin.regtest.t2.0',NULL,'bitcoin.regtest.t2',0,1,'alice','native',
+            '2','bitcoin.regtest.alice.native',NULL,NULL,NULL,NULL,NULL),
+          ('bitcoin.regtest.t2.1',NULL,'bitcoin.regtest.t2',1,0,'bob','native',
+            '2','bitcoin.regtest.bob.native',NULL,NULL,NULL,NULL,NULL),
+          ('bitcoin.regtest.t4.0',NULL,'bitcoin.regtest.t4',0,1,'alice','native',
+            '3','bitcoin.regtest.alice.native',NULL,NULL,NULL,NULL,NULL);",
+    ))
+    .await
+    .expect("seeded");
+    drop(conn);
+
+    // A list as (txid, the addresses of its legs), page by page of `limit`.
+    let listed = async |host: Option<&str>, token: &str, uri: &str, limit: usize| {
+        let mut seen = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let join = if uri.contains('?') { '&' } else { '?' };
+            let uri = format!("{uri}{join}limit={limit}{cursor}");
+            let (status, page) = call(&router, (Method::GET, &uri), host, Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            for transaction in page["transactions"].as_array().expect("transactions") {
+                let legs = transaction["legs"].as_array().expect("legs");
+                let of = |leg: &Value| leg["address"].as_str().expect("an address").to_owned();
+                let txid = transaction["txid"].as_str().expect("a txid").to_owned();
+                seen.push((txid, legs.iter().map(of).collect::<Vec<_>>()));
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return seen,
+            }
+        }
+    };
+    let own = |txids: &[&str], address: &str| -> Vec<(String, Vec<String>)> {
+        let legs = vec![address.to_owned()];
+        let of = |txid: &&str| ((*txid).to_owned(), legs.clone());
+        txids.iter().map(of).collect()
+    };
+    let all = "/v1/networks/bitcoin/regtest/transactions";
+    let pending = "/v1/networks/bitcoin/regtest/transactions?pending=true";
+    let block = "/v1/networks/bitcoin/regtest/blocks/0/transactions";
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+    for limit in [100, 1] {
+        // Each organization: the transactions it has a leg in, with its legs
+        // only; a page of one walks each of them once.
+        assert_eq!(
+            listed(a, &in_a, all, limit).await,
+            own(&["t4", "t2", "t1"], "alice"),
+            "a, all, pages of {limit}"
+        );
+        assert_eq!(
+            listed(b, &in_b, all, limit).await,
+            own(&["t2", "t3", "t1"], "bob"),
+            "b, all, pages of {limit}"
+        );
+        assert_eq!(
+            listed(a, &in_a, pending, limit).await,
+            own(&["t2", "t4"], "alice"),
+            "a, pending, pages of {limit}"
+        );
+        assert_eq!(
+            listed(b, &in_b, pending, limit).await,
+            own(&["t2"], "bob"),
+            "b, pending, pages of {limit}"
+        );
+        assert_eq!(
+            listed(a, &in_a, block, limit).await,
+            own(&["t1"], "alice"),
+            "a, block 0, pages of {limit}"
+        );
+        assert_eq!(
+            listed(b, &in_b, block, limit).await,
+            own(&["t1", "t3"], "bob"),
+            "b, block 0, pages of {limit}"
+        );
+        // An organization with no wallet in them sees none.
+        for uri in [all, pending, block] {
+            assert_eq!(listed(None, &in_default, uri, limit).await, [], "{uri}");
+        }
+    }
 }

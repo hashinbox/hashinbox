@@ -1861,7 +1861,13 @@ async fn blocks_and_transactions_read_with_their_children() {
             block::db::get_by_position(tx, &network, 0)
                 .await
                 .optional()?,
-            transaction::db::find_by_block_page(tx, &id, first(100)).await?,
+            transaction::db::find_by_block_page(
+                tx,
+                &crate::models::organization::OrgId::default_org(),
+                &id,
+                first(100),
+            )
+            .await?,
             leg::db::find_page(
                 tx,
                 &crate::models::organization::OrgId::default_org(),
@@ -1869,7 +1875,13 @@ async fn blocks_and_transactions_read_with_their_children() {
                 first(1),
             )
             .await?,
-            transaction::db::find_pending_page(tx, &network, first(100)).await?,
+            transaction::db::find_pending_page(
+                tx,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                first(100),
+            )
+            .await?,
             transaction::db::get(tx, "bitcoin.regtest.b")
                 .await
                 .optional()?,
@@ -1910,14 +1922,15 @@ async fn blocks_and_transactions_read_with_their_children() {
         list: &str,
     ) -> error::Result<Vec<String>> {
         use crate::models::transaction;
+        let org = crate::models::organization::OrgId::default_org();
         let mut txids = Vec::new();
         let mut after = None;
         loop {
             let page = Page { after, limit: 1 };
             let page = match list {
-                "pending" => transaction::db::find_pending_page(conn, network, page).await?,
-                "block" => transaction::db::find_by_block_page(conn, id, page).await?,
-                _ => transaction::db::find_page(conn, network, page).await?,
+                "pending" => transaction::db::find_pending_page(conn, &org, network, page).await?,
+                "block" => transaction::db::find_by_block_page(conn, &org, id, page).await?,
+                _ => transaction::db::find_page(conn, &org, network, page).await?,
             };
             txids.extend(page.iter().map(|t| t.txid.clone()));
             let Some(cursor) = page.cursor(1) else {

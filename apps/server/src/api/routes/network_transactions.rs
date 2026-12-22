@@ -21,7 +21,10 @@ use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::transaction::{self, Transaction},
+    models::{
+        organization::OrgId,
+        transaction::{self, Transaction},
+    },
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -66,6 +69,7 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
@@ -81,12 +85,16 @@ async fn list(
     // Not configured here: 404 (`unsupported`), not an empty page.
     state.container.service(&network)?;
     // Only the pending ones, oldest sent first; else pending and mined in
-    // live blocks, newest first.
+    // live blocks, newest first. One read: the page and whose its legs are
+    // agree.
     let transactions = dsql::with_conn(&state.db, async |c| {
-        if query.pending == Some(true) {
-            return transaction::db::find_pending_page(c, &network, page).await;
-        }
-        transaction::db::find_page(c, &network, page).await
+        dsql::read(c, async |tx| {
+            if query.pending == Some(true) {
+                return transaction::db::find_pending_page(tx, &org, &network, page).await;
+            }
+            transaction::db::find_page(tx, &org, &network, page).await
+        })
+        .await
     })
     .await?;
     Ok(Json(ListResponse {

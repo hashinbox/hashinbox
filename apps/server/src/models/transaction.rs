@@ -18,6 +18,7 @@ use super::{
     block::BlockId,
     id::typed_id,
     int, leg,
+    organization::OrgId,
     schema::{self, transaction_with_legs, transactions},
     uint, wallet_index,
 };
@@ -487,11 +488,47 @@ pub(crate) mod db {
             .await
     }
 
-    /// At most `page.limit` transactions of `network`, pending or mined,
-    /// with their legs, newest first: pending by `broadcasted_at`,
-    /// then mined by (position, `order`); after `page.after` when given.
+    /// Whether transaction `transaction_with_legs.id` in hand holds a leg of
+    /// a wallet of `$org`: a transaction is shared, its legs are each their
+    /// wallet's organization's.
+    macro_rules! with_leg_of {
+        ($org:expr) => {{
+            use schema::{leg as l, wallet as w, wallet_index as wi};
+            diesel::dsl::exists(
+                l::table
+                    .inner_join(wi::table.on(wi::id.eq(l::wallet_index_id)))
+                    .inner_join(w::table.on(w::id.eq(wi::wallet_id)))
+                    .filter(l::transaction.eq(transaction_with_legs::id.nullable()))
+                    .filter(w::org_id.eq($org)),
+            )
+        }};
+    }
+
+    /// `page` with only the legs of wallets of `org`: one read of which of
+    /// its legs' indexes `org` keeps. To run in the read that loaded `page`
+    /// ([`dsql::read`]): an index deleted between the two would leave a
+    /// transaction without a leg.
+    async fn own(
+        conn: &mut Conn,
+        org: &OrgId,
+        mut page: Vec<Transaction>,
+    ) -> QueryResult<Vec<Transaction>> {
+        let legs = page.iter().flat_map(|transaction| &transaction.legs);
+        let indexes = legs.map(|leg| String::from(leg.wallet_index_id.clone()));
+        let ours = wallet_index::db::find_kept(conn, org, &indexes.collect()).await?;
+        for transaction in &mut page {
+            transaction.keep(&ours);
+        }
+        Ok(page)
+    }
+
+    /// At most `page.limit` transactions of `network` with a leg of a wallet
+    /// of `org`, pending or mined, each with those legs, newest first:
+    /// pending by `broadcasted_at`, then mined by (position, `order`); after
+    /// `page.after` when given. Two reads: see [`own`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -507,6 +544,7 @@ pub(crate) mod db {
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
+            .filter(with_leg_of!(org))
             .order((
                 mined.desc(),
                 in_block.desc(),
@@ -521,14 +559,17 @@ pub(crate) mod db {
             let rest = in_block.lt(order).or(in_block.eq(order).and(rest));
             query = query.filter(mined.lt(position).or(mined.eq(position).and(rest)));
         }
-        query.load(conn).await
+        let page = query.load(conn).await?;
+        own(conn, org, page).await
     }
 
-    /// At most `page.limit` pending transactions of `network` (its mempool),
-    /// with their legs, oldest broadcast first; after `page.after` when
-    /// given.
+    /// At most `page.limit` pending transactions of `network` (its mempool)
+    /// with a leg of a wallet of `org`, each with those legs, oldest
+    /// broadcast first; after `page.after` when given. Two reads: see
+    /// [`own`].
     pub(crate) async fn find_pending_page(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -544,19 +585,23 @@ pub(crate) mod db {
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
             .filter(t::block.is_null())
+            .filter(with_leg_of!(org))
             .order((broadcast, t::txid))
             .limit(page.limit)
             .into_boxed();
         if let Some(txid) = txid {
             query = query.filter(dsql::after((broadcast, t::txid), (broadcasted_at, txid)));
         }
-        query.load(conn).await
+        let page = query.load(conn).await?;
+        own(conn, org, page).await
     }
 
-    /// At most `page.limit` transactions of block `block` (an id), with
-    /// their legs, in block order; after `page.after` when given.
+    /// At most `page.limit` transactions of block `block` (an id) with a leg
+    /// of a wallet of `org`, each with those legs, in block order; after
+    /// `page.after` when given. Two reads: see [`own`].
     pub(crate) async fn find_by_block_page(
         conn: &mut Conn,
+        org: &OrgId,
         block: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -568,13 +613,15 @@ pub(crate) mod db {
         let in_block = coalesce(t::order, 0_i64);
         let mut query = t::table
             .filter(t::block.eq(block.as_ref()))
+            .filter(with_leg_of!(org))
             .order((in_block, t::txid))
             .limit(page.limit)
             .into_boxed();
         if let Some(txid) = txid {
             query = query.filter(dsql::after((in_block, t::txid), (order, txid)));
         }
-        query.load(conn).await
+        let page = query.load(conn).await?;
+        own(conn, org, page).await
     }
 
     /// The pending transactions `sender` pays from (a leg of it spent,

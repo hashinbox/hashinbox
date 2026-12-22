@@ -866,6 +866,22 @@ pub(crate) mod db {
         }
     }
 
+    /// Of indexes `ids`, those of a wallet of `org`.
+    pub(crate) async fn find_kept(
+        conn: &mut Conn,
+        org: &OrgId,
+        ids: &BTreeSet<String>,
+    ) -> QueryResult<BTreeSet<String>> {
+        let kept: Vec<String> = wallet_index::table
+            .inner_join(wallet::table)
+            .filter(wallet_index::id.eq_any(ids))
+            .filter(wallet::org_id.eq(org))
+            .select(wallet_index::id)
+            .load(conn)
+            .await?;
+        Ok(kept.into_iter().collect())
+    }
+
     /// The ids of `ids` not kept, in their order.
     pub(crate) async fn find_missing(conn: &mut Conn, ids: &[String]) -> QueryResult<Vec<String>> {
         let kept: BTreeSet<String> = wallet_index::table
