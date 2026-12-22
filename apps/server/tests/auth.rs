@@ -865,6 +865,20 @@ async fn a_public_route_refuses_a_bad_token_and_answers_without_one() {
         let (status, body) = call(&router, method, path, Some("not-a-token"), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
     }
+
+    // A well-formed token nobody issued is looked up under `/v1` (401); the
+    // routes outside an organization only parse it.
+    let nobody = Client::User(uuid::Uuid::now_v7().to_string());
+    let scopes = "com.hashinbox".parse().unwrap();
+    let unknown = Claimed::new(nobody, session_id(), None, scopes, now(), 600);
+    let unknown = unknown.to_jwt(b"a secret no user has");
+    let token = Some(unknown.as_str());
+    let (status, body) = call(&router, Method::GET, "/v1/version", token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = call(&router, Method::GET, "/openapi.json", token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&router, Method::GET, "/health", token, None).await;
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
 
 /// `template` (a `require!`'s) with each `{placeholder}` a sample id.
@@ -1149,9 +1163,10 @@ async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id");
-    let user = crate::models::user::db::get(&mut db.conn().await.unwrap(), id)
-        .await
-        .expect("the user");
+    let user =
+        crate::models::user::db::get(&mut db.conn().await.unwrap(), &OrgId::default_org(), id)
+            .await
+            .expect("the user");
     let issued = |age: i64, amr: Vec<Amr>| {
         let scopes = user.scopes.clone();
         sessions::issue(&user, session_id(), scopes, 100, amr, now() - age).0

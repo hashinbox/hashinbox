@@ -43,7 +43,6 @@ impl OrgId {
     }
 
     /// Whether this id is `"default"`.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_default(&self) -> bool {
         self.0 == DEFAULT

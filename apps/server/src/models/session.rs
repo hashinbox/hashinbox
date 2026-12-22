@@ -2,7 +2,10 @@
 //! belong to (its user, and its key when a key signed it). No table:
 //! every JWT is a session, HS256, issued by a user (the server signs
 //! it at login with the user's `session_secret`) or by a key (signed with
-//! its secret's text, `his/…`), told apart by its [`Client`].
+//! its secret's text, `his/…`), told apart by its [`Client`]. Both are one
+//! organization's: a user has a `session_secret` for each organization it
+//! is in, and a key is kept in one, so a session of one organization does
+//! not verify in another.
 //! `httpio::middleware::jwt` encodes it; `httpio`'s `JwtMiddleware` parses
 //! it and checks its times, `api::middleware::auth` its issuer's signature.
 
@@ -228,9 +231,9 @@ impl Claimed {
     }
 }
 
-/// A session: what its JWT claims, its user, and its key when a key
-/// signed it. A handler only sees one its issuer has checked
-/// (`api::middleware`).
+/// A session: what its JWT claims, its user in the organization of the
+/// request, and its key when a key signed it. A handler only sees one its
+/// issuer has checked (`api::middleware`).
 #[derive(Clone, Debug)]
 pub(crate) struct Session {
     /// What it claims; its scopes expanded once checked.
@@ -273,17 +276,22 @@ pub(crate) mod db {
     use error::ResultExt as _;
 
     use super::{Claimed, Client, Session};
-    use crate::models::{user, user_key};
+    use crate::models::{organization::OrgId, user, user_key};
 
-    /// The session `claims` name: with its user (`user/{id}`), or its key
-    /// and the key's user (`hip/…`); `None` unless kept.
-    pub(crate) async fn get(conn: &mut Conn, claims: Claimed) -> error::Result<Option<Session>> {
+    /// The session `claims` name in organization `org`: with its user
+    /// (`user/{id}`), or its key and the key's user (`hip/…`); `None`
+    /// unless kept and the user in the organization.
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: &OrgId,
+        claims: Claimed,
+    ) -> error::Result<Option<Session>> {
         let found = match &claims.client {
-            Client::User(id) => user::db::get(conn, id)
+            Client::User(id) => user::db::get(conn, org, id)
                 .await
                 .optional()?
                 .map(|user| (user, None)),
-            Client::Key(id) => user_key::db::get_with_user(conn, id)
+            Client::Key(id) => user_key::db::get_with_user(conn, org, id)
                 .await
                 .optional()?
                 .map(|(key, user)| (user, Some(key))),

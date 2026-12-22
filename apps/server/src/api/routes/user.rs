@@ -19,7 +19,7 @@ use super::session::{CreateResponse as IssuedSession, totp_of};
 use crate::{
     api::AppState,
     events,
-    models::{Session, User, User2fa, UserKey, user, user_2fa},
+    models::{Session, User, User2fa, UserKey, session::Amr, user, user_2fa},
     usecase::{
         now,
         sessions::{self, TOTP_REQUIRED, reason},
@@ -37,13 +37,24 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(confirm_two_factor))
 }
 
-/// The caller's own user, or 403 for a key: a password or a two-factor is
-/// the user's alone.
+/// The caller's own user, to change its password or its two-factor: 403
+/// for a key (they are the user's alone), and for a session of the recovery
+/// passphrase outside the default organization. A user's login is the same
+/// in every organization it is in, so one organization's passphrase does
+/// not change it; the default organization's (a self-hosted install's) does,
+/// as before. Checked on the session alone, before anything is read, hashed
+/// or used.
 fn own_user(session: &Session) -> Result<&User, Error> {
     ensure!(
         session.key.is_none(),
         PermissionDenied,
         "a key may not change its user"
+    );
+    let recovered = session.claims.amr.contains(&Amr::Passphrase);
+    ensure!(
+        !recovered || session.user.org_id.is_default(),
+        PermissionDenied,
+        "a recovery passphrase session may not change its user's login"
     );
     Ok(&session.user)
 }
@@ -153,14 +164,7 @@ async fn update(
     let Json(request) = request?;
     request.validate()?;
     let hash = users::hashed(request.password).await?;
-    // Every other session ends: `invalidated_at` is now. The fresh session
-    // is issued the next second, so the invalidation (second precision)
-    // spares it alone.
-    let at = now();
-    dsql::with_conn(&state.db, async |c| {
-        user::db::update_password_hash(c, &user.id, &hash, at).await
-    })
-    .await?;
+    let at = users::save_password(&state.db, &session, &hash).await?;
     let (scopes, amr) = (session.claims.scopes.clone(), session.claims.amr.clone());
     let next_second = at.div_euclid(1000) + 1;
     let ttl = sessions::DEFAULT_TTL;
@@ -294,12 +298,12 @@ async fn stop_two_factor(
     };
     // Logs the user out everywhere; the code used and two-factor off in
     // one transaction.
-    let (id, at) = (&user.id, now());
+    let id = &user.id;
     dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             users::use_code(tx, user, code).await?;
             user_2fa::db::delete(tx, id).await?;
-            user::db::invalidate(tx, id, at).await?;
+            user::db::invalidate_all(tx, id, now()).await?;
             Ok::<_, Error>(())
         })
         .await

@@ -49,10 +49,13 @@ struct ReadResponse {
 )]
 async fn read(org: OrgId, State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, Error> {
     let mut conn = state.db.conn().await?;
-    let root_exists = users::root_exists(&mut conn, &state.root_exists).await?;
+    // Only the default organization is set up by its first visitor; the
+    // read is skipped for every other one.
+    let missing_root =
+        org.is_default() && !users::root_exists(&mut conn, &state.root_exists).await?;
     Ok(Json(ReadResponse {
         version: VERSION.to_owned(),
-        missing_root: (!root_exists).then_some(true),
+        missing_root: missing_root.then_some(true),
         settings: setting::public(&mut conn, &org).await?,
     }))
 }

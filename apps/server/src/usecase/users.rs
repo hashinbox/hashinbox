@@ -1,7 +1,7 @@
 //! Users (design 096), what `/v1/users`, `/v1/user` and the bootstrap
 //! share: a user asked for, built (its password hashed) and kept (the root
 //! only while no user exists), whether the root exists (cached once true),
-//! and a two-factor code used.
+//! a password saved and a two-factor code used.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,7 +17,8 @@ use super::{
 };
 use crate::{
     auth,
-    models::{User, User2fa, user, user_2fa},
+    db::Db,
+    models::{Session, User, User2fa, organization::OrgId, user, user_2fa},
 };
 
 /// A user asked for: `POST /v1/users`.
@@ -80,55 +81,56 @@ pub(crate) async fn hashed(password: String) -> Result<String, Error> {
         .context("the password hash did not finish")?
 }
 
-/// The user `new` asks for, holding `scopes`, its password hashed.
+/// The user of organization `org` `new` asks for, holding `scopes` there,
+/// its password hashed.
 ///
 /// # Errors
 ///
 /// The hash.
-pub(crate) async fn user_of(new: NewUser, scopes: Scopes) -> Result<User, Error> {
+pub(crate) async fn user_of(new: NewUser, scopes: Scopes, org: OrgId) -> Result<User, Error> {
     let hash = match new.password {
         Some(password) => Some(hashed(password).await?),
         None => None,
     };
-    User::new(new.email, new.name, hash, scopes, now())
+    User::new(org, new.email, new.name, hash, scopes, now())
 }
 
-/// Keeps `user` on `conn` (in the caller's write); already exists when it
-/// is the `root` and a user exists first, or when the email is taken.
+/// Keeps `user` on `conn` (in the caller's write): the person, then it in
+/// its organization. Already exists when it is the `root` and its
+/// organization has a user first, or when the email is taken, in any
+/// organization: a person who exists is put in no organization here.
 ///
 /// # Errors
 ///
-/// The store.
-pub(crate) async fn insert(
-    conn: &mut Conn,
-    user: &User,
-    root: bool,
-) -> error::Result<Result<(), Error>> {
-    if root && user::db::any(conn).await? {
-        return Ok(Err(Error::already_exists("the root user exists already")));
+/// [`error::Kind::AlreadyExists`] when the root exists or the email is
+/// taken; the store.
+pub(crate) async fn insert(conn: &mut Conn, user: &User, root: bool) -> error::Result<()> {
+    if root && user::db::any(conn, &user.org_id).await? {
+        bail!(AlreadyExists, "the root user exists already");
     }
     match user::db::insert(conn, user).await {
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        )) => return Ok(Err(Error::already_exists("the email is taken"))),
+        )) => bail!(AlreadyExists, "the email is taken"),
         kept => kept?,
     }
-    Ok(Ok(()))
+    user::db::insert_member(conn, user).await?;
+    Ok(())
 }
 
-/// The root user `new` asks for: every scope, its password hashed; kept
-/// by [`insert`].
+/// The root user of organization `org` `new` asks for: every scope, its
+/// password hashed; kept by [`insert`].
 ///
 /// # Errors
 ///
 /// The hash; no randomness.
-pub(crate) async fn root_of(new: NewUser) -> Result<User, Error> {
-    user_of(new, auth::everything()).await
+pub(crate) async fn root_of(new: NewUser, org: OrgId) -> Result<User, Error> {
+    user_of(new, auth::everything(), org).await
 }
 
-/// Whether a user exists: `root_exists` once true, else read (one
-/// `EXISTS`) and kept in it when true.
+/// Whether the default organization has a user: `root_exists` once true,
+/// else read (one `EXISTS`) and kept in it when true.
 ///
 /// # Errors
 ///
@@ -137,7 +139,7 @@ pub(crate) async fn root_exists(conn: &mut Conn, root_exists: &AtomicBool) -> Re
     if root_exists.load(Ordering::Relaxed) {
         return Ok(true);
     }
-    let exists = user::db::any(conn).await?;
+    let exists = user::db::any(conn, &OrgId::default_org()).await?;
     if exists {
         root_exists.store(true, Ordering::Relaxed);
     }
@@ -166,4 +168,39 @@ pub(crate) async fn use_code(conn: &mut Conn, user: &User, code: String) -> Resu
         "the code is wrong, or used already"
     );
     Ok(row)
+}
+
+/// Writes `hash` and invalidates every organization's sessions of `session`'s
+/// user in one transaction, returning the invalidation timestamp (Unix ms).
+/// Re-checks the user's membership and secret inside the transaction so a
+/// user disabled, removed, recreated or logged out while hashing cannot
+/// change the shared password or end another organization's sessions.
+///
+/// # Errors
+///
+/// Unauthenticated, `session_expired`, when the session is no longer
+/// accepted; the store.
+pub(crate) async fn save_password(db: &Db, session: &Session, hash: &str) -> Result<i64, Error> {
+    let user = &session.user;
+    dsql::with_conn(db, async |c| {
+        dsql::begin(c, async |tx| {
+            let current = user::db::get(tx, &user.org_id, &user.id).await.optional()?;
+            let still_ok = current.is_some_and(|current| {
+                current.session_secret == user.session_secret
+                    && current.accepts(&session.claims, None)
+            });
+            ensure!(
+                still_ok,
+                Unauthenticated,
+                reason = reason::SESSION_EXPIRED,
+                "the session expired or was ended: log in again"
+            );
+            let at = now();
+            user::db::update_password_hash(tx, &user.id, hash).await?;
+            user::db::invalidate_all(tx, &user.id, at).await?;
+            Ok::<_, Error>(at)
+        })
+        .await
+    })
+    .await
 }

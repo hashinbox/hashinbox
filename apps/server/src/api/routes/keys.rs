@@ -23,7 +23,9 @@ use crate::{
     api::{AppState, IndexParams},
     auth, events,
     models::{
-        Session, User, UserKey, user,
+        Session, User, UserKey,
+        organization::OrgId,
+        user,
         user_key::{self, KeySecret},
     },
     usecase::{now, sessions::Packed},
@@ -74,8 +76,9 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("key list")?;
     let limit = page.limit;
+    let (org, user) = (&session.user.org_id, &session.user.id);
     let keys = dsql::with_conn(&state.db, async |c| {
-        user_key::db::find_page(c, &session.user.id, page).await
+        user_key::db::find_page(c, org, user, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -160,6 +163,7 @@ async fn create(
     };
     let secret = KeySecret::generate()?;
     let key = UserKey::new(
+        user.org_id.clone(),
         user.id.clone(),
         request.name.trim().to_owned(),
         scopes,
@@ -260,15 +264,14 @@ async fn change(
     state: &AppState,
     user: &User,
     id: &str,
-    change: impl AsyncFnOnce(&mut dsql::Conn, &str, &str, i64) -> diesel::QueryResult<usize>,
+    change: impl AsyncFnOnce(&mut dsql::Conn, &OrgId, &str, &str, i64) -> diesel::QueryResult<usize>,
 ) -> Result<UserKey, Error> {
-    let at = now();
     let changed = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
-            if change(tx, &user.id, id, at).await? == 0 {
+            if change(tx, &user.org_id, &user.id, id, now()).await? == 0 {
                 return Ok::<_, Error>(None);
             }
-            user_key::db::get(tx, id).await.optional()
+            user_key::db::get(tx, &user.org_id, id).await.optional()
         })
         .await
     })
