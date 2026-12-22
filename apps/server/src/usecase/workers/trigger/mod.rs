@@ -31,7 +31,10 @@ use tracing::Instrument as _;
 use super::{TIMEOUT, broadcast::SendIntent, index::Target};
 use crate::{
     db::Db,
-    models::{Json, Task as Row, TriggerRun, int, network_index, task, trigger, trigger_run, uint},
+    models::{
+        Json, Task as Row, TriggerRun, int, network_index, organization::OrgId, task, trigger,
+        trigger_run, uint,
+    },
     usecase::{tasks::Queue, trigger::SqlStore},
 };
 
@@ -123,9 +126,13 @@ impl Worker for Round {
             // Its wallet reads are pinned to `confirmed`, and the round's
             // topic keeps the network's broadcasts out: no snapshot needed.
             let mut store = SqlStore::new(self.db.clone(), network.clone(), confirmed);
+            // Each decision with its trigger's organization: a round answers
+            // in the order given.
+            let (orgs, triggers): (Vec<_>, Vec<_>) = triggers.into_iter().unzip();
             let decided = round.run(&mut store, triggers).await;
+            let decided: Vec<_> = orgs.into_iter().zip(decided).collect();
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
-            for one in &decided {
+            for (_, one) in &decided {
                 let (trigger_id, stats) = (one.trigger.as_str(), one.last.stats);
                 wallets += stats.selected;
                 if let Some(reason) = &one.last.refused {
@@ -159,7 +166,7 @@ impl Worker for Round {
                 };
                 dsql::with_conn(&self.db, save).await?
             };
-            let queued = decided.iter().zip(&jobs).flat_map(|(one, ids)| {
+            let queued = decided.iter().zip(&jobs).flat_map(|((_, one), ids)| {
                 let effects = one.effects.iter().zip(ids);
                 effects.map(|(effect, id)| (one.trigger.as_str(), effect, *id))
             });
@@ -201,7 +208,8 @@ impl Worker for Round {
 }
 
 /// Every trigger's last round, and each acting one's jobs and run, at
-/// `now`; each decision's job ids, in effect order. A trigger disabled or
+/// `now`, each in its organization; each decision's job ids, in effect
+/// order. A trigger disabled or
 /// deleted since the round read it keeps nothing and queues nothing (no
 /// ids). The one write to
 /// the queue outside its store, allowed because the jobs are not unique:
@@ -212,12 +220,12 @@ async fn save(
     conn: &mut Conn,
     round: &Job,
     now: u64,
-    decided: &[Decision<Job>],
+    decided: &[(OrgId, Decision<Job>)],
 ) -> error::Result<Vec<Vec<i64>>> {
     let now = int(now)?;
     let mut queued = Vec::with_capacity(decided.len());
-    for one in decided {
-        let kept = trigger::db::update_last_round(conn, &one.trigger, &one.last).await?;
+    for (org, one) in decided {
+        let kept = trigger::db::update_last_round(conn, org, &one.trigger, &one.last).await?;
         if kept == 0 || one.effects.is_empty() {
             queued.push(Vec::new());
             continue;
@@ -229,7 +237,7 @@ async fn save(
         let run = TriggerRun {
             jobs: Json(jobs.iter().map(ToString::to_string).collect()),
             stats: Json(one.last.stats),
-            ..TriggerRun::new(&one.trigger, now)
+            ..TriggerRun::new(org, &one.trigger, now)
         };
         trigger_run::db::insert(conn, &run).await?;
         queued.push(jobs);

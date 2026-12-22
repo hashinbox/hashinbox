@@ -14,7 +14,7 @@ use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 use tasks::Job;
 
-use super::{Json, schema::triggers};
+use super::{Json, organization::OrgId, schema::triggers};
 
 /// The amount terms this server offers: `{"value": "1.5"}`,
 /// `{"balance": {…}}`, `{"fee": {…}}`.
@@ -139,6 +139,9 @@ impl Condition for Check {
 #[derive(Clone, Debug, Queryable, Selectable, Insertable, Serialize, utoipa::ToSchema)]
 #[diesel(table_name = triggers, check_for_backend(dsql::Backend))]
 pub(crate) struct Trigger {
+    /// The organization it belongs to, and acts in; not shown.
+    #[serde(skip)]
+    pub(crate) org_id: OrgId,
     /// Its slug: 1 to 64 of `[a-z0-9-]`.
     pub(crate) id: String,
     /// Chain name, as `GET /v1/assets` lists it.
@@ -235,11 +238,12 @@ pub(crate) mod db {
     use super::{Check, Filter, Trigger};
     use crate::models::{
         TriggerRun,
+        organization::OrgId,
         schema::{trigger_run, triggers},
         uint,
     };
 
-    /// Stores `rows` in one statement; an existing id is refused.
+    /// Stores `rows` in one statement; an id its organization has is refused.
     pub(crate) async fn insert(conn: &mut Conn, rows: Vec<Trigger>) -> QueryResult<usize> {
         triggers::table.insert_all(conn, rows).await
     }
@@ -259,22 +263,24 @@ pub(crate) mod db {
         Ok((all, enabled.unwrap_or(0)))
     }
 
-    /// The trigger `id`.
-    pub(crate) async fn get_by_id(conn: &mut Conn, id: &str) -> QueryResult<Trigger> {
+    /// The trigger `id` of `org`.
+    pub(crate) async fn get_by_id(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<Trigger> {
         triggers::table
-            .find(id)
+            .find((org, id))
             .select(Trigger::as_select())
             .first(conn)
             .await
     }
 
-    /// At most `page.limit` triggers with an id after `page.after` when given,
-    /// by id.
+    /// At most `page.limit` triggers of `org` with an id after `page.after`
+    /// when given, by id.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         page: dsql::Page<String>,
     ) -> QueryResult<Vec<Trigger>> {
         triggers::table
+            .filter(triggers::org_id.eq(org))
             .filter(triggers::id.gt(page.after.unwrap_or_default()))
             .order(triggers::id)
             .limit(page.limit)
@@ -283,7 +289,8 @@ pub(crate) mod db {
             .await
     }
 
-    /// Replaces trigger `trigger.id` of `trigger.group_id` with `trigger`,
+    /// Replaces trigger `trigger.id` of `trigger.group_id` in
+    /// `trigger.org_id` with `trigger`,
     /// keeping its `created_at`, and whether it is enabled unless `enabled`
     /// is given; whether it is. Not found when none, or when another was
     /// created under its id since (its group is another).
@@ -292,7 +299,7 @@ pub(crate) mod db {
         trigger: &Trigger,
         enabled: Option<bool>,
     ) -> QueryResult<bool> {
-        diesel::update(triggers::table.find(&trigger.id))
+        diesel::update(triggers::table.find((&trigger.org_id, &trigger.id)))
             .filter(triggers::group_id.eq(&trigger.group_id))
             .set((
                 triggers::chain.eq(&trigger.chain),
@@ -309,8 +316,11 @@ pub(crate) mod db {
             .await
     }
 
-    /// The enabled triggers of `network`, by id, each with when its latest
-    /// run started: what a round takes.
+    /// The enabled triggers of `network`, every organization's, by
+    /// organization then id, each with its organization and when its latest
+    /// run started: what a round takes. A run's id is only its
+    /// organization's own (two organizations' triggers of one slug that
+    /// acted in one round share it), so the latest run is joined by both.
     ///
     /// # Errors
     ///
@@ -318,42 +328,54 @@ pub(crate) mod db {
     pub(crate) async fn find_enabled(
         conn: &mut Conn,
         network: &Network,
-    ) -> error::Result<Vec<Enabled<Filter, Check>>> {
+    ) -> error::Result<Vec<(OrgId, Enabled<Filter, Check>)>> {
+        let latest = trigger_run::org_id
+            .eq(triggers::org_id)
+            .and(trigger_run::id.nullable().eq(triggers::last_run));
         let rows: Vec<(Trigger, Option<TriggerRun>)> = triggers::table
-            .left_join(trigger_run::table.on(trigger_run::id.nullable().eq(triggers::last_run)))
+            .left_join(trigger_run::table.on(latest))
             .filter(triggers::chain.eq(network.chain.as_str()))
             .filter(triggers::network.eq(&network.name))
             .filter(triggers::enabled.eq(true))
-            .order(triggers::id)
+            .order((triggers::org_id, triggers::id))
             .select((Trigger::as_select(), Option::<TriggerRun>::as_select()))
             .load(conn)
             .await?;
         rows.into_iter()
             .map(|(row, run)| {
-                Ok(Enabled {
+                let enabled = Enabled {
                     trigger: row.definition(),
                     id: row.id,
                     last_run: run.map(|run| uint(run.started_at)).transpose()?,
-                })
+                };
+                Ok((row.org_id, enabled))
             })
             .collect()
     }
 
-    /// Keeps `round` as trigger `id`'s last while it is still enabled; how
-    /// many it updated (0 or 1): 0 when it went or was disabled since.
+    /// Keeps `round` as the last of trigger `id` of `org` while it is still
+    /// enabled; how many it updated (0 or 1): 0 when it went or was disabled
+    /// since.
     pub(crate) async fn update_last_round(
         conn: &mut Conn,
+        org: &OrgId,
         id: &str,
         round: &LastRound,
     ) -> QueryResult<usize> {
-        diesel::update(triggers::table.find(id).filter(triggers::enabled.eq(true)))
+        let enabled = triggers::table
+            .find((org, id))
+            .filter(triggers::enabled.eq(true));
+        diesel::update(enabled)
             .set(triggers::last_round.eq(Some(super::Json(round.clone()))))
             .execute(conn)
             .await
     }
 
-    /// Removes trigger `id` and its runs; how many triggers went (0 or 1).
-    pub(crate) async fn delete(conn: &mut Conn, id: &str) -> QueryResult<usize> {
-        diesel::delete(triggers::table.find(id)).execute(conn).await
+    /// Removes trigger `id` of `org` and its runs; how many triggers went
+    /// (0 or 1).
+    pub(crate) async fn delete(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<usize> {
+        diesel::delete(triggers::table.find((org, id)))
+            .execute(conn)
+            .await
     }
 }

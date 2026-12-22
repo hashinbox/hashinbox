@@ -738,10 +738,12 @@ CREATE INDEX log_market ON log (market, id);
 -- Entries by time: a jump to a moment, and the prune.
 CREATE INDEX log_at ON log (at);
 
--- One trigger (pipes): its selector, filter, check and action as JSON, the
--- types of `apps/server/src/models/trigger.rs`. id: its slug, chosen at creation.
+-- One trigger (pipes) of one organization: its selector, filter, check and
+-- action as JSON, the types of `apps/server/src/models/trigger.rs`. id: its
+-- slug, chosen at creation, its organization's own: another may use it too.
 CREATE TABLE "trigger" (
-    id         TEXT    NOT NULL PRIMARY KEY,
+    org_id     TEXT    NOT NULL REFERENCES organization (id),
+    id         TEXT    NOT NULL,
     chain      TEXT    NOT NULL,
     network    TEXT    NOT NULL,
     group_id   TEXT    NOT NULL, -- The batch it was created in: one UUIDv7 per create.
@@ -753,10 +755,13 @@ CREATE TABLE "trigger" (
     created_at INTEGER NOT NULL, -- Unix ms.
     updated_at INTEGER NOT NULL, -- Unix ms.
     -- Its latest run, set in the write that records it; NULL: never run.
-    last_run   TEXT    REFERENCES trigger_run (id) ON DELETE SET NULL,
+    last_run   TEXT,
     -- JSON: what its last round saw (`trigger::LastRound`), acted or not;
     -- NULL: no round yet.
     last_round TEXT             CHECK (json_valid(last_round)),
+    PRIMARY KEY (org_id, id),
+    -- A run goes only with its trigger, never alone while it is the latest.
+    FOREIGN KEY (org_id, last_run) REFERENCES trigger_run (org_id, id),
     CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9-]*')
 );
 CREATE INDEX trigger_network ON "trigger" (chain, network);
@@ -764,16 +769,20 @@ CREATE INDEX trigger_group ON "trigger" (group_id);
 
 -- One run of a trigger: started when its action is decided, with the jobs
 -- it queued.
--- id: "{trigger}.{started_at}".
+-- id: "{trigger}.{started_at}": the same in every organization whose trigger
+-- of that slug acted in the same round, so its organization is in its key.
 CREATE TABLE trigger_run (
-    id         TEXT    NOT NULL PRIMARY KEY,
-    "trigger"  TEXT    NOT NULL REFERENCES "trigger" (id) ON DELETE CASCADE,
+    org_id     TEXT    NOT NULL,
+    id         TEXT    NOT NULL,
+    "trigger"  TEXT    NOT NULL,
     started_at INTEGER NOT NULL, -- Unix ms.
     jobs       TEXT    NOT NULL CHECK (json_valid(jobs)), -- The send jobs' ids, a JSON list.
     stats      TEXT    NOT NULL CHECK (json_valid(stats)), -- JSON: what its round saw (`trigger::Stats`).
+    PRIMARY KEY (org_id, id),
+    FOREIGN KEY (org_id, "trigger") REFERENCES "trigger" (org_id, id) ON DELETE CASCADE,
     CHECK (id = "trigger" || '.' || started_at)
 );
-CREATE INDEX trigger_run_latest ON trigger_run ("trigger", started_at);
+CREATE INDEX trigger_run_latest ON trigger_run (org_id, "trigger", started_at);
 
 -- Durable job queue (packages/tasks `Store`, the server's usecase/tasks.rs).
 
@@ -810,6 +819,7 @@ CREATE INDEX q_due ON q (kind, run_at) WHERE status IN (0, 1);
 -- longer kept; a run that queued none has one row of NULLs.
 CREATE VIEW trigger_run_with_jobs AS
 SELECT
+    run.org_id,
     run.id AS run,
     run."trigger",
     run.started_at,

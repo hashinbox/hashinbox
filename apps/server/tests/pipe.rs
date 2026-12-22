@@ -157,7 +157,7 @@ fn tags_of(store: &mut Store, address: &Address) -> Vec<String> {
 }
 
 fn start_run(store: &mut Store, trigger: &str, now: i64) -> diesel::QueryResult<TriggerRun> {
-    let run = TriggerRun::new(trigger, now);
+    let run = TriggerRun::new(&OrgId::default_org(), trigger, now);
     store.run(async |conn| trigger_run::db::insert(conn, &run).await)?;
     Ok(run)
 }
@@ -526,7 +526,9 @@ fn the_sweep_trigger_round_trips_through_json() {
 #[test]
 fn triggers_and_their_runs_are_stored() {
     let (_directory, mut store) = seeded();
+    let org = OrgId::default_org();
     let trigger = Trigger {
+        org_id: org.clone(),
         id: "sweep".to_owned(),
         chain: "bitcoin".to_owned(),
         network: "regtest".to_owned(),
@@ -559,21 +561,24 @@ fn triggers_and_their_runs_are_stored() {
         .run(async |conn| trigger::db::find_enabled(conn, &network()).await)
         .unwrap();
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].trigger, trigger.definition());
-    assert_eq!(found[0].trigger.filter, None);
-    assert!(found[0].last_run.is_none(), "never run");
+    assert_eq!(found[0].0, org, "with its organization");
+    assert_eq!(found[0].1.trigger, trigger.definition());
+    assert_eq!(found[0].1.trigger.filter, None);
+    assert!(found[0].1.last_run.is_none(), "never run");
 
     start_run(&mut store, "sweep", 10).unwrap();
     start_run(&mut store, "sweep", 20).unwrap();
     let found = store
         .run(async |conn| trigger::db::find_enabled(conn, &network()).await)
         .unwrap();
-    assert_eq!(found[0].last_run, Some(20));
+    assert_eq!(found[0].1.last_run, Some(20));
     assert!(start_run(&mut store, "missing", 10).is_err());
     let started = |after: Option<i64>, store: &mut Store| -> Vec<i64> {
         let page = dsql::Page { after, limit: 1 };
         let runs = store
-            .run(async |conn| trigger_run::db::find_page(conn, "sweep", page).await)
+            .run(async |conn| {
+                trigger_run::db::find_page(conn, &OrgId::default_org(), "sweep", page).await
+            })
             .unwrap();
         runs.iter().map(|run| run.started_at).collect()
     };
@@ -589,8 +594,9 @@ fn triggers_and_their_runs_are_stored() {
         stats: ::trigger::Stats::default(),
         refused: None,
     };
-    let keep =
-        async |conn: &mut dsql::Conn| trigger::db::update_last_round(conn, "sweep", &last).await;
+    let keep = async |conn: &mut dsql::Conn| {
+        trigger::db::update_last_round(conn, &org, "sweep", &last).await
+    };
     assert_eq!(store.run(keep).unwrap(), 1);
     store
         .sql(r#"UPDATE "trigger" SET enabled = FALSE WHERE id = 'sweep'"#)
@@ -600,7 +606,7 @@ fn triggers_and_their_runs_are_stored() {
 
     let deleted = store
         .run(async |conn| {
-            diesel::delete(crate::models::schema::triggers::table.find("sweep"))
+            diesel::delete(crate::models::schema::triggers::table.find((&org, "sweep")))
                 .execute(conn)
                 .await
         })
@@ -610,7 +616,7 @@ fn triggers_and_their_runs_are_stored() {
         after: None,
         limit: 10,
     };
-    let runs = store.run(async |conn| trigger_run::db::find_page(conn, "sweep", page).await);
+    let runs = store.run(async |conn| trigger_run::db::find_page(conn, &org, "sweep", page).await);
     assert!(runs.unwrap().is_empty());
 }
 

@@ -4,7 +4,8 @@
 //! passphrase kept per organization; a user in several organizations, its
 //! scopes, its sessions, its logins and its keys each organization's own; a
 //! wallet, with its tags, sends, indexes and legs, its organization's alone,
-//! and of a shared transaction each organization its own legs.
+//! and of a shared transaction each organization its own legs; a trigger and
+//! its runs, named by a slug that is each organization's own.
 
 use std::{sync::Arc, time::Duration};
 
@@ -301,6 +302,42 @@ async fn add_wallet(router: &Router, host: &str, token: &str, kind: Value) -> (S
     }
     let uri = (Method::POST, "/v1/wallets");
     call(router, uri, Some(host), Some(token), Some(body)).await
+}
+
+/// A trigger `id` of the scripted network as a create call writes it: it
+/// picks wallet index `from`, always acts, and sends a little to wallet
+/// index `to`.
+fn pays(id: &str, from: &str, to: &str) -> Value {
+    json!({
+        "id": id,
+        "chain": "bitcoin",
+        "network": "regtest",
+        "selector": {"ids": [from]},
+        "check": {"compare": {
+            "of": {"this": {}},
+            "aggregate": "count",
+            "operator": "at_least",
+            "value": {"value": "1"},
+        }},
+        "action": {"name": "send", "input": {
+            "source": {"this": {}},
+            "asset": "native",
+            "destination": {"select": {"ids": [to]}},
+            "amount": {"value": "0.00000001"},
+        }},
+    })
+}
+
+/// One trigger round of the scripted network, run to its end: its job after.
+async fn round(state: &Arc<AppState>) -> tasks::Job {
+    use crate::usecase::workers::{index::Target, trigger::Round};
+    let target = Target {
+        chain: "bitcoin".into(),
+        network: "regtest".into(),
+    };
+    let (container, queue) = (state.container.clone(), state.queue.clone());
+    let worker = Round::new(container, state.db.clone(), queue, state.actions.clone());
+    super::routes::run_once(&state.queue, worker, &target).await
 }
 
 /// Looks up `host` (or `*` when `None`) and picks exact over `*`.
@@ -1906,4 +1943,213 @@ async fn a_transaction_shows_an_organization_its_own_legs_only() {
             assert_eq!(listed(None, &in_default, uri, limit).await, [], "{uri}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_slug_is_each_organizations_own() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+    let (in_a, in_b) = (Some(in_a.as_str()), Some(in_b.as_str()));
+    let sweep = "/v1/triggers/sweep";
+    let create = (Method::POST, "/v1/triggers");
+    let list = (Method::GET, "/v1/triggers");
+    let from = |index: &str| json!({"ids": [index]});
+    let batch = |from: &str| Some(json!({"triggers": [pays("sweep", from, "x")]}));
+
+    // Both organizations name a trigger `sweep`; neither is told of the other's.
+    let (status, body) = call(&router, create.clone(), a, in_a, batch("of-a")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(&router, create.clone(), b, in_b, batch("of-b")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(&router, create, a, in_a, batch("again")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "its own is taken: {body}");
+    for (host, token, index) in [(a, in_a, "of-a"), (b, in_b, "of-b")] {
+        let (status, read) = call(&router, (Method::GET, sweep), host, token, None).await;
+        assert_eq!((status, &read["selector"]), (StatusCode::OK, &from(index)));
+        let (_, listed) = call(&router, list.clone(), host, token, None).await;
+        let listed = listed["triggers"].as_array().expect("triggers").clone();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["selector"], from(index));
+    }
+
+    // Replacing a's leaves b's as it was.
+    let mut replaced = pays("sweep", "of-a-2", "x");
+    replaced.as_object_mut().expect("an object").remove("id");
+    let (status, body) = call(
+        &router,
+        (Method::PUT, sweep),
+        a,
+        in_a,
+        Some(replaced.clone()),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["selector"]),
+        (StatusCode::OK, &from("of-a-2"))
+    );
+    let (_, read) = call(&router, (Method::GET, sweep), b, in_b, None).await;
+    assert_eq!(read["selector"], from("of-b"), "{read}");
+
+    // Each has its own runs: a page of one holds its own latest, whatever
+    // the other's are.
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(
+        "INSERT INTO trigger_run (org_id, id, \"trigger\", started_at, jobs, stats) VALUES
+          ('a','sweep.5','sweep',5,'[]','{}'),
+          ('b','sweep.8','sweep',8,'[]','{}'),
+          ('b','sweep.9','sweep',9,'[]','{}')",
+    )
+    .await
+    .expect("runs");
+    drop(conn);
+    for (host, token, latest) in [(a, in_a, 5), (b, in_b, 9)] {
+        let uri = (Method::GET, "/v1/triggers/sweep/runs?limit=1");
+        let (status, page) = call(&router, uri, host, token, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["runs"][0]["started_at"], latest, "{page}");
+    }
+
+    // A slug only b has is unknown in a, to read, replace or delete; its runs
+    // page is an unknown trigger's: empty.
+    let only = Some(json!({"triggers": [pays("only-b", "of-b", "x")]}));
+    let (status, body) = call(&router, (Method::POST, "/v1/triggers"), b, in_b, only).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let theirs = "/v1/triggers/only-b";
+    let nobodys = "/v1/triggers/nobodys";
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PUT, Some(replaced)),
+        (Method::DELETE, None),
+    ] {
+        let unknown = call(&router, (method.clone(), nobodys), a, in_a, body.clone()).await;
+        let other = call(&router, (method.clone(), theirs), a, in_a, body).await;
+        assert_eq!(other.0, StatusCode::NOT_FOUND, "{method}: {}", other.1);
+        assert_eq!(other, unknown, "{method}");
+    }
+    let runs = |trigger: &str| format!("{trigger}/runs");
+    let unknown = call(&router, (Method::GET, &runs(nobodys)), a, in_a, None).await;
+    let other = call(&router, (Method::GET, &runs(theirs)), a, in_a, None).await;
+    assert_eq!(other.1, json!({"runs": [], "next_cursor": null}));
+    assert_eq!(other, unknown);
+    let (status, read) = call(&router, (Method::GET, theirs), b, in_b, None).await;
+    assert_eq!((status, &read["selector"]), (StatusCode::OK, &from("of-b")));
+
+    // Deleting a's leaves b's.
+    let (status, body) = call(&router, (Method::DELETE, sweep), a, in_a, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = call(&router, (Method::GET, sweep), a, in_a, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, read) = call(&router, (Method::GET, sweep), b, in_b, None).await;
+    assert_eq!((status, &read["selector"]), (StatusCode::OK, &from("of-b")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    // In each organization a keyed payer and a watched payee, indexed through
+    // block 0, the confirmed one.
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&super::support::db::blobs(
+        "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret) VALUES
+          ('bitcoin.regtest.pa','a','bitcoin','regtest','pa','secp256k1',x'01'),
+          ('bitcoin.regtest.qa','a','bitcoin','regtest','qa',NULL,NULL),
+          ('bitcoin.regtest.pb','b','bitcoin','regtest','pb','secp256k1',x'01'),
+          ('bitcoin.regtest.qb','b','bitcoin','regtest','qb',NULL,NULL);
+         INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at,
+           state) VALUES
+          ('bitcoin.regtest.pa.native','bitcoin.regtest.pa','native',0,0,0,0),
+          ('bitcoin.regtest.qa.native','bitcoin.regtest.qa','native',0,0,0,0),
+          ('bitcoin.regtest.pb.native','bitcoin.regtest.pb','native',0,0,0,0),
+          ('bitcoin.regtest.qb.native','bitcoin.regtest.qb','native',0,0,0,0);
+         INSERT INTO network_index (chain, network, tip, confirmed)
+           VALUES ('bitcoin','regtest',0,0)
+           ON CONFLICT (chain, network) DO UPDATE SET tip = 0, confirmed = 0;",
+    ))
+    .await
+    .expect("seeded");
+    drop(conn);
+    // Both name their trigger `sweep`: each pays from its payer to its payee.
+    for (host, token, payer, payee) in [
+        (
+            A_HOST,
+            &in_a,
+            "bitcoin.regtest.pa.native",
+            "bitcoin.regtest.qa.native",
+        ),
+        (
+            B_HOST,
+            &in_b,
+            "bitcoin.regtest.pb.native",
+            "bitcoin.regtest.qb.native",
+        ),
+    ] {
+        let batch = Some(json!({"triggers": [pays("sweep", payer, payee)]}));
+        let create = (Method::POST, "/v1/triggers");
+        let (status, body) = call(&router, create, Some(host), Some(token), batch).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // The jobs each organization's runs page shows, run by run, as their
+    // senders; and every send job queued, as its sender.
+    let runs = async |host: &str, token: &str| -> Vec<Vec<String>> {
+        let uri = (Method::GET, "/v1/triggers/sweep/runs");
+        let (status, page) = call(&router, uri, Some(host), Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let mut senders = Vec::new();
+        for run in page["runs"].as_array().expect("runs") {
+            let mut of_run = Vec::new();
+            for job in run["jobs"].as_array().expect("jobs") {
+                let uri = format!("/v1/jobs/{}", job["id"].as_str().expect("a job id"));
+                let (_, job) =
+                    call(&router, (Method::GET, &uri), Some(host), Some(token), None).await;
+                of_run.push(
+                    job["input"]["address"]
+                        .as_str()
+                        .expect("a sender")
+                        .to_owned(),
+                );
+            }
+            senders.push(of_run);
+        }
+        senders
+    };
+    let sends = async || -> Vec<String> {
+        let uri = (Method::GET, "/v1/jobs?kind=broadcast");
+        let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
+        let jobs = jobs["jobs"].as_array().expect("jobs");
+        let sender = |job: &Value| {
+            job["input"]["address"]
+                .as_str()
+                .expect("a sender")
+                .to_owned()
+        };
+        let mut senders: Vec<String> = jobs.iter().map(sender).collect();
+        senders.sort();
+        senders
+    };
+
+    // One round: both act at the same moment, so their runs share one id.
+    // Each queued its own send, once, and shows only its own.
+    let job = round(&state).await;
+    assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
+    assert_eq!(sends().await, ["pa", "pb"]);
+    assert_eq!(runs(A_HOST, &in_a).await, [["pa"]]);
+    assert_eq!(runs(B_HOST, &in_b).await, [["pb"]]);
+
+    // The next round (it waits for its network's sends ahead of it, so they
+    // end first) reads each trigger with its own latest run, of the two of
+    // that id: again one send each.
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute("UPDATE q SET status = 2 WHERE kind = 'broadcast'")
+        .await
+        .expect("the sends ended");
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let job = round(&state).await;
+    assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
+    assert_eq!(sends().await, ["pa", "pa", "pb", "pb"]);
+    assert_eq!(runs(A_HOST, &in_a).await, [["pa"], ["pa"]]);
+    assert_eq!(runs(B_HOST, &in_b).await, [["pb"], ["pb"]]);
 }

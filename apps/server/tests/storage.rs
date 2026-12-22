@@ -4289,7 +4289,8 @@ async fn paged_lists_are_served_by_an_index() {
             .unwrap();
     });
     served!("triggers", async |c| {
-        trigger::db::find_page(c, after("a".to_owned()))
+        let org = organization::OrgId::default_org();
+        trigger::db::find_page(c, &org, after("a".to_owned()))
             .await
             .unwrap();
     });

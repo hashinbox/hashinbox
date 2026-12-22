@@ -922,12 +922,12 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
                created_at, updated_at) VALUES
              (7,'n.a','broadcast',2,0,1,NULL,'{}',0,0),
              (8,'n.b','broadcast',3,0,1,'insufficient-funds','{}',0,0);
-             INSERT INTO "trigger" (id, chain, network, group_id, selector, "check", action,
-               enabled, created_at, updated_at) VALUES
-             ('t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
+             INSERT INTO "trigger" (org_id, id, chain, network, group_id, selector, "check",
+               action, enabled, created_at, updated_at) VALUES
+             ('default','t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
               '{"name":"send","input":{}}',TRUE,0,0);
-             INSERT INTO trigger_run (id, "trigger", started_at, jobs, stats)
-               VALUES ('t.5','t',5,'["7","8"]',
+             INSERT INTO trigger_run (org_id, id, "trigger", started_at, jobs, stats)
+               VALUES ('default','t.5','t',5,'["7","8"]',
                 '{"selected":3,"kept":2,"checked":true,"jobs":2}');"#,
         )
         .await
@@ -1280,7 +1280,7 @@ async fn app(
 
 /// `worker`'s job of `input` enqueued, claimed, run once and settled: the
 /// job as stored after.
-async fn run_once<W: tasks::Worker + 'static>(
+pub(super) async fn run_once<W: tasks::Worker + 'static>(
     queue: &crate::usecase::tasks::Queue,
     worker: W,
     input: &W::Input,
