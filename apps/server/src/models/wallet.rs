@@ -231,6 +231,7 @@ pub(crate) mod db {
 
     use super::{Json, Secret, Wallet, WalletId, is_tag};
     use crate::models::{
+        organization::OrgId,
         schema::wallet,
         wallet_index::{WalletIndex, db::IndexRow},
     };
@@ -314,16 +315,22 @@ pub(crate) mod db {
         }
     }
 
-    /// Wallet `id` with its indexes measured against their network's
+    /// Wallet `id` of `org` with its indexes measured against their network's
     /// `network` row, in one query. Never its key.
     ///
     /// # Errors
     ///
-    /// Not found unless kept; when the read fails or a stored value does not decode.
-    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> error::Result<Wallet> {
+    /// Not found unless kept in `org`; when the read fails or a stored value
+    /// does not decode.
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> error::Result<Wallet> {
         let id = id.as_ref();
-        // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
-        // them) as one JSON object by asset. No key is read.
+        // Wallet `?1` of organization `?2` with its indexes (as
+        // `wallet_index_with_balance` reads them) as one JSON object by
+        // asset. No key is read.
         let row: AtTip = diesel::sql_query(dsql::choose!(
             [sqlite] => r#"
             SELECT
@@ -363,7 +370,8 @@ pub(crate) mod db {
                     WHERE wi.wallet_id = w.id
                 ), '{}') AS indexes
             FROM wallet w
-            WHERE w.id = ?1"#,
+            WHERE w.id = ?1
+              AND w.org_id = ?2"#,
             [pg] => r#"
             SELECT
                 w.id,
@@ -402,25 +410,29 @@ pub(crate) mod db {
                     WHERE wi.wallet_id = w.id
                 ), '{}') AS indexes
             FROM wallet w
-            WHERE w.id = $1"#,
+            WHERE w.id = $1
+              AND w.org_id = $2"#,
         ))
         .bind::<Text, _>(id)
+        .bind::<Text, _>(org.as_str())
         .get_result(conn)
         .await?;
         row.try_into()
     }
 
-    /// At most `page.limit` wallets with an id after `page.after` when given,
-    /// by id, each as [`get`], in one query.
+    /// At most `page.limit` wallets of `org` with an id after `page.after`
+    /// when given, by id, each as [`get`], in one query.
     ///
     /// # Errors
     ///
     /// As [`get`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         page: Page<String>,
     ) -> error::Result<Vec<Wallet>> {
-        // As in [`get`], for at most `?2` wallets with an id after `?1`, by id.
+        // As in [`get`], for at most `?3` wallets of organization `?1` with
+        // an id after `?2`, by id.
         let rows: Vec<AtTip> = diesel::sql_query(dsql::choose!(
             [sqlite] => r#"
             SELECT
@@ -460,9 +472,10 @@ pub(crate) mod db {
                     WHERE wi.wallet_id = w.id
                 ), '{}') AS indexes
             FROM wallet w
-            WHERE w.id > ?1
+            WHERE w.org_id = ?1
+              AND w.id > ?2
             ORDER BY w.id
-            LIMIT ?2"#,
+            LIMIT ?3"#,
             [pg] => r#"
             SELECT
                 w.id,
@@ -501,10 +514,12 @@ pub(crate) mod db {
                     WHERE wi.wallet_id = w.id
                 ), '{}') AS indexes
             FROM wallet w
-            WHERE w.id > $1
+            WHERE w.org_id = $1
+              AND w.id > $2
             ORDER BY w.id
-            LIMIT $2"#,
+            LIMIT $3"#,
         ))
+        .bind::<Text, _>(org.as_str())
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
         .load(conn)
@@ -512,16 +527,18 @@ pub(crate) mod db {
         rows.into_iter().map(Wallet::try_from).collect()
     }
 
-    /// Keeps `wallet` without its tags: a new row, or, for a kept row, its key
-    /// if it was watch-only and its `external_id` if it had none (its tags and
-    /// indexes stay); a kept key or `external_id` stays. Whether the row is
-    /// new.
-    pub(crate) async fn insert(conn: &mut Conn, wallet: &Wallet) -> QueryResult<bool> {
+    /// Keeps `wallet` in `org` without its tags: a new row, or, for a row
+    /// `org` keeps, its key if it was watch-only and its `external_id` if it
+    /// had none (its tags and indexes stay); a kept key or `external_id`
+    /// stays. Whether the row is new. A row another organization keeps is
+    /// left as it is: not new, and [`get`] does not find it in `org`.
+    pub(crate) async fn insert(conn: &mut Conn, org: &OrgId, wallet: &Wallet) -> QueryResult<bool> {
         let secret = wallet.secret.0.as_ref().map(|key| key.as_bytes());
-        // A new row; nothing when its id is kept.
+        // A new row; nothing when its id is kept, by any organization.
         let created = diesel::insert_into(wallet::table)
             .values((
                 wallet::id.eq(&wallet.id),
+                wallet::org_id.eq(org),
                 wallet::chain.eq(&wallet.chain),
                 wallet::network.eq(&wallet.network),
                 wallet::address.eq(&wallet.address),
@@ -537,7 +554,9 @@ pub(crate) mod db {
         if created {
             return Ok(true);
         }
-        let kept = wallet::table.find(wallet.id.as_ref());
+        let kept = wallet::table
+            .find(wallet.id.as_ref())
+            .filter(wallet::org_id.eq(org));
         // The key (if any) of a kept watch-only row; a kept key stays.
         if let Some(secret) = secret {
             diesel::update(kept.filter(wallet::secret.is_null()))
@@ -576,11 +595,16 @@ pub(crate) mod db {
         Wallet::from(row).into_signer()
     }
 
-    /// Whether wallet `id` is kept with its key.
-    pub(crate) async fn is_keyed(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<bool> {
+    /// Whether `org` keeps wallet `id` with its key.
+    pub(crate) async fn is_keyed(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<bool> {
         diesel::select(diesel::dsl::exists(
             wallet::table
                 .find(id.as_ref())
+                .filter(wallet::org_id.eq(org))
                 .filter(wallet::secret.is_not_null()),
         ))
         .get_result(conn)
@@ -603,10 +627,12 @@ pub(crate) mod db {
         tag: String,
     }
 
-    /// At most `page.limit` tags in use on any wallet after `page.after` when
-    /// given, sorted, each once. Reads only the tags (their index).
+    /// At most `page.limit` tags in use on any wallet of `org` after
+    /// `page.after` when given, sorted, each once. On SQLite it reads only
+    /// the tags (their index).
     pub(crate) async fn find_tags_page(
         conn: &mut Conn,
+        org: &OrgId,
         page: Page<String>,
     ) -> QueryResult<Vec<String>> {
         let rows: Vec<InUse> = diesel::sql_query(dsql::choose!(
@@ -614,17 +640,20 @@ pub(crate) mod db {
             SELECT DISTINCT
                 j.value AS tag
             FROM wallet w, json_each(w.tags) j
-            WHERE j.value > ?1
+            WHERE w.org_id = ?1
+              AND j.value > ?2
             ORDER BY tag
-            LIMIT ?2",
+            LIMIT ?3",
             [pg] => "
             SELECT DISTINCT
                 j.value COLLATE \"C\" AS tag
             FROM wallet w, json_array_elements_text(w.tags::json) AS j (value)
-            WHERE j.value COLLATE \"C\" > $1
+            WHERE w.org_id = $1
+              AND j.value COLLATE \"C\" > $2
             ORDER BY tag
-            LIMIT $2",
+            LIMIT $3",
         ))
+        .bind::<Text, _>(org.as_str())
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
         .load(conn)
@@ -643,14 +672,15 @@ pub(crate) mod db {
             .await
     }
 
-    /// Adds (`add`) or removes `tag` on wallet `id`; `None` when no such
-    /// wallet, else whether its tags changed.
+    /// Adds (`add`) or removes `tag` on wallet `id` of `org`; `None` when
+    /// `org` keeps no such wallet, else whether its tags changed.
     ///
     /// # Errors
     ///
     /// When `tag` is not [`is_tag`], or the read or write fails.
     pub(crate) async fn update_tag(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         tag: &str,
         add: bool,
@@ -661,8 +691,8 @@ pub(crate) mod db {
             InvalidArgument,
             "a tag is 1 to 64 of [a-z0-9-]: {tag:?}"
         );
-        let Some(Json(mut tags)) = wallet::table
-            .find(id)
+        let kept = wallet::table.find(id).filter(wallet::org_id.eq(org));
+        let Some(Json(mut tags)) = kept
             .select(wallet::tags)
             .first::<Json<BTreeSet<String>>>(conn)
             .await
@@ -676,7 +706,7 @@ pub(crate) mod db {
             tags.remove(tag)
         };
         if changed {
-            diesel::update(wallet::table.find(id))
+            diesel::update(kept)
                 .set(wallet::tags.eq(Json(tags)))
                 .execute(conn)
                 .await?;

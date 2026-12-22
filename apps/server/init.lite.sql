@@ -234,9 +234,12 @@ FROM "transaction" t;
 -- Every address the server knows on a network, keyed or watch-only: its
 -- key's curve and bytes (both NULL: watch-only, no key kept), and its tags
 -- (pipes' labels), a JSON list kept sorted, each once, each [a-z0-9-]{1,64}.
+-- org_id: the organization it belongs to. An address has one wallet here,
+-- so one organization: its indexes and legs are that organization's too.
 -- id: "{chain}.{network}.{address}".
 CREATE TABLE wallet (
     id      TEXT NOT NULL PRIMARY KEY,
+    org_id  TEXT NOT NULL REFERENCES organization (id),
     chain   TEXT NOT NULL,
     network TEXT NOT NULL,
     address TEXT NOT NULL,
@@ -250,8 +253,10 @@ CREATE TABLE wallet (
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
 CREATE INDEX wallet_network ON wallet (chain, network);
--- Tag reads (the tags in use, the tag selectors) scan this, not the rows.
-CREATE INDEX wallet_tags ON wallet (tags);
+-- An organization's wallets, by id.
+CREATE INDEX wallet_org ON wallet (org_id, id);
+-- An organization's tag reads (its tags in use) scan this, not the rows.
+CREATE INDEX wallet_tags ON wallet (org_id, tags);
 
 -- One asset of one wallet being indexed; its chain, network and address are
 -- the wallet's. Facts are kept for every block from birthday through
@@ -308,7 +313,7 @@ CREATE TABLE transaction_index (
 CREATE INDEX transaction_index_network ON transaction_index (chain, network);
 CREATE INDEX transaction_index_progress ON transaction_index (indexed_at);
 
--- A wallet index with its wallet's network, address and tags, whether its
+-- A wallet index with its wallet's network, address, tags and organization, whether its
 -- key is kept, the position it is indexed through and how far that is
 -- behind its network's indexer tip, and the indexer's confirmed position
 -- (`finality_at`). Its balances are NULL before its first block (NULL
@@ -334,6 +339,7 @@ SELECT
     w.network,
     w.address,
     w.tags,
+    w.org_id,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
     MAX(i.tip - wi.indexed_at, 0) AS behind_tip,

@@ -19,7 +19,9 @@ use dsql::prelude::SimpleAsyncConnection as _;
 use super::support::scripted::network;
 use crate::{
     models::{
-        Json, Trigger, TriggerRun, Wallet, int, trigger,
+        Json, Trigger, TriggerRun, Wallet, int,
+        organization::OrgId,
+        trigger,
         trigger::{Amount, AmountTerm, Check, Compare, Filter},
         trigger_run, wallet, wallet_index,
         wallet_index::WalletIndex,
@@ -53,13 +55,13 @@ INSERT INTO block (id, chain, network, position, height, hash) VALUES
  ('bitcoin.regtest.02','bitcoin','regtest',2,2,x'02'),
  ('bitcoin.regtest.03','bitcoin','regtest',3,3,x'03'),
  ('bitcoin.other.03','bitcoin','other',3,3,x'03');
-INSERT INTO wallet (id, chain, network, address) VALUES
- ('bitcoin.regtest.a','bitcoin','regtest','a'),
- ('bitcoin.regtest.b','bitcoin','regtest','b'),
- ('bitcoin.regtest.c','bitcoin','regtest','c'),
- ('bitcoin.regtest.d','bitcoin','regtest','d'),
- ('bitcoin.regtest.e','bitcoin','regtest','e'),
- ('bitcoin.other.a','bitcoin','other','a');
+INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+ ('bitcoin.regtest.a','default','bitcoin','regtest','a'),
+ ('bitcoin.regtest.b','default','bitcoin','regtest','b'),
+ ('bitcoin.regtest.c','default','bitcoin','regtest','c'),
+ ('bitcoin.regtest.d','default','bitcoin','regtest','d'),
+ ('bitcoin.regtest.e','default','bitcoin','regtest','e'),
+ ('bitcoin.other.a','default','bitcoin','other','a');
 INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at, state) VALUES
  ('bitcoin.regtest.a.native','bitcoin.regtest.a','native',0,0,3,0),
  ('bitcoin.regtest.b.native','bitcoin.regtest.b','native',0,0,2,0),
@@ -130,8 +132,9 @@ fn seeded() -> (tempfile::TempDir, Store) {
 /// whether its tags changed.
 fn tag_with(store: &mut Store, address: &Address, name: &str) -> error::Result<bool> {
     store.run(async |conn| {
-        wallet::db::insert(conn, &Wallet::from_address(address)?).await?;
-        wallet::db::update_tag(conn, &wallet::WalletId::of(address)?, name, true)
+        let org = OrgId::default_org();
+        wallet::db::insert(conn, &org, &Wallet::from_address(address)?).await?;
+        wallet::db::update_tag(conn, &org, &wallet::WalletId::of(address)?, name, true)
             .await?
             .ok_or_else(|| error::Error::not_found("the wallet is kept"))
     })
@@ -140,12 +143,16 @@ fn tag_with(store: &mut Store, address: &Address, name: &str) -> error::Result<b
 /// The tags of the wallet of `address`.
 fn tags_of(store: &mut Store, address: &Address) -> Vec<String> {
     store.run(async |conn| {
-        wallet::db::get(conn, wallet::WalletId::of(address).unwrap())
-            .await
-            .optional()
-            .unwrap()
-            .map(|wallet| wallet.tags.0.into_iter().collect())
-            .unwrap_or_default()
+        wallet::db::get(
+            conn,
+            &OrgId::default_org(),
+            wallet::WalletId::of(address).unwrap(),
+        )
+        .await
+        .optional()
+        .unwrap()
+        .map(|wallet| wallet.tags.0.into_iter().collect())
+        .unwrap_or_default()
     })
 }
 
@@ -193,7 +200,9 @@ fn tags_are_kept_once_listed_and_removed() {
     let id = wallet::WalletId::of(&a).unwrap();
     assert_eq!(
         store
-            .run(async |conn| wallet::db::update_tag(conn, &id, "hot", false).await)
+            .run(async |conn| {
+                wallet::db::update_tag(conn, &OrgId::default_org(), &id, "hot", false).await
+            })
             .unwrap(),
         Some(true)
     );
@@ -201,7 +210,9 @@ fn tags_are_kept_once_listed_and_removed() {
     let nobody = "bitcoin.regtest.nobody";
     assert_eq!(
         store
-            .run(async |conn| wallet::db::update_tag(conn, nobody, "hot", true).await)
+            .run(async |conn| {
+                wallet::db::update_tag(conn, &OrgId::default_org(), nobody, "hot", true).await
+            })
             .unwrap(),
         None
     );
@@ -688,7 +699,7 @@ fn a_send_pays_per_source_or_per_destination() {
         let key = crypto::SecretBytes::new(vec![1]);
         let keyed = Wallet::new(&address(name), crypto::Curve::Secp256k1, key).unwrap();
         store
-            .run(async |conn| wallet::db::insert(conn, &keyed).await)
+            .run(async |conn| wallet::db::insert(conn, &OrgId::default_org(), &keyed).await)
             .unwrap();
     }
     let sent = |from: &str, to: &str, amount: &str| {
@@ -729,13 +740,13 @@ fn a_send_to_many_is_one_job_per_payment_in_order() {
     let key = crypto::SecretBytes::new(vec![1]);
     let keyed = Wallet::new(&address("a"), crypto::Curve::Secp256k1, key).unwrap();
     store
-        .run(async |conn| wallet::db::insert(conn, &keyed).await)
+        .run(async |conn| wallet::db::insert(conn, &OrgId::default_org(), &keyed).await)
         .unwrap();
     // f: a second destination fully indexed in native.
     store
         .sql(
-            "INSERT INTO wallet (id, chain, network, address) VALUES
-              ('bitcoin.regtest.f','bitcoin','regtest','f');
+            "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+              ('bitcoin.regtest.f','default','bitcoin','regtest','f');
              INSERT INTO wallet_index
               (id, wallet_id, asset, requested_from, birthday, indexed_at, state) VALUES
               ('bitcoin.regtest.f.native','bitcoin.regtest.f','native',0,0,3,0);",

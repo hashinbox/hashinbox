@@ -27,6 +27,12 @@ impl Stores {
         Self { db, candles }
     }
 
+    /// Its pool: a test keeps a wallet on it before the wallet's first index.
+    #[cfg(test)]
+    pub(crate) const fn db(&self) -> &Db {
+        &self.db
+    }
+
     /// Every store on `db`, valuing by `candles`, as the services take
     /// them.
     pub(crate) fn storage(db: Db, candles: MarketCandles1hExchangeAssetMapCached) -> base::Storage {

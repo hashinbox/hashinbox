@@ -24,6 +24,7 @@ use crate::api::create_status;
 use crate::{
     api::AppState,
     models::{
+        organization::OrgId,
         wallet::WalletId,
         wallet_index::{self, IndexState, WalletIndex},
     },
@@ -84,6 +85,7 @@ struct CreateRequest {
     tag = "wallets"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
@@ -93,7 +95,14 @@ async fn create(
     let Json(request) = request?;
     let id = WalletId::parse(&path.id)?;
     let container = &state.container;
-    let index = wallets::create_index(container, &state.db, &id, &request.asset, request.start);
+    let index = wallets::create_index(
+        container,
+        &state.db,
+        &org,
+        &id,
+        &request.asset,
+        request.start,
+    );
     let (created, index) = index.await?;
     Ok((create_status(created), Json(index)))
 }

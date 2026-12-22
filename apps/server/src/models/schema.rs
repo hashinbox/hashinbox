@@ -71,6 +71,7 @@ diesel::table! {
 diesel::table! {
     wallet (id) {
         id -> Text,
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         address -> Text,
@@ -173,6 +174,7 @@ diesel::table! {
         network -> Text,
         address -> Text,
         tags -> Text,
+        org_id -> Text,
         keyed -> Bool,
         indexed_through -> Nullable<BigInt>,
         behind_tip -> Nullable<BigInt>,

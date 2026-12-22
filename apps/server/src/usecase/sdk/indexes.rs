@@ -1,30 +1,29 @@
-//! `WalletIndexStore` on the `wallet_index` model; an index's wallet is kept
-//! with it (watch-only when its key is not kept). A settle and a restart
-//! write on the `leg`, `transaction` and `transaction_index` models too.
+//! `WalletIndexStore` on the `wallet_index` model; an index is kept for a
+//! wallet that is kept already (the store knows no organization to keep one
+//! in). A settle and a restart write on the `leg`, `transaction` and
+//! `transaction_index` models too.
 
 use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
 
 use super::Stores;
 use crate::models::{
-    Leg, Wallet, int,
+    Leg, int,
     leg::{self, Legs},
     transaction,
     transaction_index::Why,
-    uint, wallet, wallet_index,
+    uint, wallet_index,
     wallet_index::WalletIndexId,
 };
 use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Stores {
-    /// The index first (the chain's reads), then one write: its wallet and
-    /// the index.
+    /// The index first (the chain's reads), then one write: the index, of a
+    /// wallet kept already (none: refused by its foreign key).
     async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> ::error::Result<()> {
         let index = index.index().await?;
-        let mut conn = self.db.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
-            wallet::db::insert(tx, &Wallet::from_address(&index.address)?).await?;
-            wallet_index::db::insert(tx, &index).await
+        dsql::with_conn(&self.db, async |c| {
+            wallet_index::db::insert(c, &index).await
         })
         .await
     }

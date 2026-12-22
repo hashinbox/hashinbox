@@ -70,7 +70,20 @@ fn empty(network: &Network, from: u64, to: u64, fork: u8) -> Blocks {
     )
 }
 
+/// Keeps the watch-only wallet of `address` in the default organization, as
+/// creating a wallet does before its first index: the store keeps an index
+/// only for a kept wallet.
+async fn keep_watched(storage: &Stores, address: &Address) {
+    let row = crate::models::Wallet::from_address(address).expect("a wallet row");
+    let org = crate::models::organization::OrgId::default_org();
+    let mut conn = storage.db().conn().await.expect("a connection");
+    crate::models::wallet::db::insert(&mut conn, &org, &row)
+        .await
+        .expect("the wallet kept");
+}
+
 pub(super) async fn watch(storage: &Stores, address: &Address, birthday: u64) {
+    keep_watched(storage, address).await;
     let index = WalletIndex {
         address: address.clone(),
         asset: native(&address.network),
@@ -896,9 +909,13 @@ async fn pending_legs_never_count() {
 pub(super) async fn keep(db: &Db, wallet: &dyn base::Wallet) {
     let row = crate::models::Wallet::try_from(wallet).expect("a wallet row");
     let mut conn = db.conn().await.expect("a connection");
-    crate::models::wallet::db::insert(&mut conn, &row)
-        .await
-        .expect("the wallet kept");
+    crate::models::wallet::db::insert(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &row,
+    )
+    .await
+    .expect("the wallet kept");
 }
 
 #[tokio::test]
@@ -910,9 +927,13 @@ async fn a_kept_key_signs_and_a_watched_address_does_not() {
     keep(&db, &keys.keyed("alice")).await;
     let watched = crate::models::Wallet::from_address(&address(&network, "bob")).unwrap();
     let mut conn = db.conn().await.unwrap();
-    crate::models::wallet::db::insert(&mut conn, &watched)
-        .await
-        .unwrap();
+    crate::models::wallet::db::insert(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &watched,
+    )
+    .await
+    .unwrap();
     let signer = async |name: &str| {
         let id = WalletId::of(&address(&network, name)).unwrap();
         get_signer(&mut db.conn().await.unwrap(), &id).await
@@ -1292,7 +1313,8 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
                 after: None,
                 limit: 100,
             };
-            let found = crate::models::wallet::db::find_page(tx, wallets).await?;
+            let org = crate::models::organization::OrgId::default_org();
+            let found = crate::models::wallet::db::find_page(tx, &org, wallets).await?;
             let mut legs = Vec::new();
             for one in &found {
                 let id = &one.indexes["native"].id;
@@ -2340,6 +2362,7 @@ async fn a_watched_address_opens_at_its_balance_and_a_new_one_at_zero() {
 /// `storage`.
 pub(super) async fn watch_at(storage: &Stores, indexer: &Indexer, name: &str, from: u64) {
     let network = network();
+    keep_watched(storage, &address(&network, name)).await;
     let target = WalletIndexTarget::new(indexer.chain(), address(&network, name), native(&network));
     let target = target.with_birthday(Birthday::At(from));
     WalletIndexStore::insert(storage, &target).await.unwrap();
@@ -2414,6 +2437,7 @@ async fn a_depth_line_with_final_at_the_tip_reads_blocks_and_settles_only_far_be
         native(&network),
     );
     let target = target.with_birthday(Birthday::At(2)).with_settle(true);
+    keep_watched(&storage, &address(&network, "alice")).await;
     WalletIndexStore::insert(&storage, &target).await.unwrap();
     assert_eq!(
         progress(&storage).await,
@@ -3234,7 +3258,8 @@ async fn a_re_index_after_a_jump_starts_at_the_depth_line_without_the_old_coins(
     let wallet = crate::models::wallet::WalletId::of(&address(&network, "alice")).unwrap();
     let create = async |start| {
         let start = Some(start);
-        crate::usecase::wallets::create_index(&container, &db, &wallet, "native", start).await
+        let org = crate::models::organization::OrgId::default_org();
+        crate::usecase::wallets::create_index(&container, &db, &org, &wallet, "native", start).await
     };
     let error = create(899).await.unwrap_err();
     assert!(error.message.contains("start at 900"), "{error:?}");

@@ -270,9 +270,12 @@ FROM "transaction" t;
 -- Every address the server knows on a network, keyed or watch-only: its
 -- key's curve and bytes (both NULL: watch-only, no key kept), and its tags
 -- (pipes' labels), a JSON list kept sorted, each once, each [a-z0-9-]{1,64}.
+-- org_id: the organization it belongs to. An address has one wallet here,
+-- so one organization: its indexes and legs are that organization's too.
 -- id: "{chain}.{network}.{address}".
 CREATE TABLE wallet (
     id      TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    org_id  TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
     chain   TEXT COLLATE "C" NOT NULL,
     network TEXT COLLATE "C" NOT NULL,
     address TEXT COLLATE "C" NOT NULL,
@@ -286,6 +289,8 @@ CREATE TABLE wallet (
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
 CREATE INDEX wallet_network ON wallet (chain, network);
+-- An organization's wallets, by id.
+CREATE INDEX wallet_org ON wallet (org_id, id);
 -- No index on `tags` (SQLite has one for its tag reads): a btree row holds
 -- at most 2704 bytes, so a wallet with many tags would be refused.
 
@@ -449,7 +454,7 @@ CREATE TABLE network_index (
     FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
 
--- A wallet index with its wallet's network, address and tags, whether its
+-- A wallet index with its wallet's network, address, tags and organization, whether its
 -- key is kept, the position it is indexed through and how far that is
 -- behind its network's indexer tip, and the indexer's confirmed position
 -- (`finality_at`). Its balances are NULL before its first block (NULL
@@ -476,6 +481,7 @@ SELECT
     w.network,
     w.address,
     w.tags,
+    w.org_id,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
     CASE WHEN i.tip - wi.indexed_at < 0 THEN 0 ELSE i.tip - wi.indexed_at END AS behind_tip,

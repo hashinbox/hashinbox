@@ -2,7 +2,8 @@
 //! host matching (RFC 9112 authority-first order), and infrastructure route
 //! exemption (`/health`, `/openapi.json`); settings and the recovery
 //! passphrase kept per organization; a user in several organizations, its
-//! scopes, its sessions, its logins and its keys each organization's own.
+//! scopes, its sessions, its logins and its keys each organization's own; a
+//! wallet, with its tags and sends, its organization's alone.
 
 use std::{sync::Arc, time::Duration};
 
@@ -276,6 +277,29 @@ async fn confirm_two_factor(
 async fn whoami(router: &Router, host: Option<&str>, token: &str) -> (StatusCode, Value) {
     let (status, body) = call(router, (Method::GET, "/v1/user"), host, Some(token), None).await;
     (status, body["user"].clone())
+}
+
+/// Organizations `a` and `b` ([`two_orgs`]), each with a root logged in on
+/// its host: the two sessions.
+async fn two_roots(router: &Router, db: &crate::db::Db) -> (String, String) {
+    let (a, b) = two_orgs(db).await;
+    member(db, &a, "root-a@example.com", "com.hashinbox").await;
+    member(db, &b, "root-b@example.com", "com.hashinbox").await;
+    let in_a = session(router, Some(A_HOST), "root-a@example.com").await;
+    let in_b = session(router, Some(B_HOST), "root-b@example.com").await;
+    (in_a, in_b)
+}
+
+/// Creates a wallet of the scripted network on `host` with `token`: `kind`
+/// is its `address` or its `secret` (the scripted chain's key text is its
+/// address text), with an `external_id` when given.
+async fn add_wallet(router: &Router, host: &str, token: &str, kind: Value) -> (StatusCode, Value) {
+    let mut body = json!({"chain": "bitcoin", "network": "regtest"});
+    if let (Some(body), Value::Object(kind)) = (body.as_object_mut(), kind) {
+        body.extend(kind);
+    }
+    let uri = (Method::POST, "/v1/wallets");
+    call(router, uri, Some(host), Some(token), Some(body)).await
 }
 
 /// Looks up `host` (or `*` when `None`) and picks exact over `*`.
@@ -1399,4 +1423,206 @@ async fn save_password_rejects_a_session_ended_while_hashing() {
         .expect("alice in b");
     assert_eq!(in_b.password_hash.as_deref(), Some("new-hash"));
     assert_eq!(in_b.invalidated_at, Some(at));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_is_read_listed_tagged_and_sent_from_in_its_own_organization() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+    let (in_a, in_b) = (Some(in_a.as_str()), Some(in_b.as_str()));
+    let alice = "/v1/wallets/bitcoin.regtest.alice";
+    let bob = "/v1/wallets/bitcoin.regtest.bob";
+    let nobody = "/v1/wallets/bitcoin.regtest.nobody";
+
+    // Organization a watches alice and tags it, and imports bob with its key.
+    let (status, kept) =
+        add_wallet(&router, A_HOST, in_a.unwrap(), json!({"address": "alice"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{kept}");
+    let (status, kept) = add_wallet(&router, A_HOST, in_a.unwrap(), json!({"secret": "bob"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{kept}");
+    let tag = format!("{alice}/tags/vip");
+    let (status, body) = call(&router, (Method::PUT, &tag), a, in_a, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // It reads them, lists them and lists its tag.
+    let (status, read) = call(&router, (Method::GET, alice), a, in_a, None).await;
+    assert_eq!((status, &read["tags"]), (StatusCode::OK, &json!(["vip"])));
+    let (_, list) = call(&router, (Method::GET, "/v1/wallets"), a, in_a, None).await;
+    let ids = |list: &Value| -> Vec<String> {
+        let wallets = list["wallets"].as_array().expect("wallets");
+        let id = |wallet: &Value| wallet["id"].as_str().expect("an id").to_owned();
+        wallets.iter().map(id).collect()
+    };
+    assert_eq!(ids(&list), ["bitcoin.regtest.alice", "bitcoin.regtest.bob"]);
+    let tags = (Method::GET, "/v1/wallets/tags");
+    let (_, in_use) = call(&router, tags.clone(), a, in_a, None).await;
+    assert_eq!(in_use["tags"], json!(["vip"]), "{in_use}");
+
+    // Organization b lists none of it, and each of a's wallets answers it
+    // exactly what a wallet nobody keeps answers.
+    let (_, list) = call(&router, (Method::GET, "/v1/wallets"), b, in_b, None).await;
+    assert_eq!(list["wallets"], json!([]), "{list}");
+    let (_, in_use) = call(&router, tags, b, in_b, None).await;
+    assert_eq!(in_use["tags"], json!([]), "{in_use}");
+    let unknown = call(&router, (Method::GET, nobody), b, in_b, None).await;
+    let theirs = call(&router, (Method::GET, alice), b, in_b, None).await;
+    assert_eq!(theirs.0, StatusCode::NOT_FOUND, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    for (method, tag) in [(Method::PUT, "hot"), (Method::DELETE, "vip")] {
+        let of = |wallet: &str| format!("{wallet}/tags/{tag}");
+        let unknown = call(&router, (method.clone(), &of(nobody)), b, in_b, None).await;
+        let theirs = call(&router, (method.clone(), &of(alice)), b, in_b, None).await;
+        assert_eq!(
+            theirs.0,
+            StatusCode::NOT_FOUND,
+            "{method} {tag}: {}",
+            theirs.1
+        );
+        assert_eq!(theirs, unknown, "{method} {tag}");
+    }
+    let (_, read) = call(&router, (Method::GET, alice), a, in_a, None).await;
+    assert_eq!(read["tags"], json!(["vip"]), "{read}");
+
+    // A send from a's keyed wallet: b is told what a watch-only or unknown
+    // wallet is told, and nothing is queued. a is told something else: its
+    // wallet holds the key, only its index is missing.
+    let payment = Some(json!({"destination": "alice", "amount": "1"}));
+    let from = |wallet: &str| format!("{wallet}/transactions");
+    let unknown = call(
+        &router,
+        (Method::POST, &from(nobody)),
+        b,
+        in_b,
+        payment.clone(),
+    )
+    .await;
+    let theirs = call(
+        &router,
+        (Method::POST, &from(bob)),
+        b,
+        in_b,
+        payment.clone(),
+    )
+    .await;
+    assert_eq!(theirs.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    let own = call(&router, (Method::POST, &from(bob)), a, in_a, payment).await;
+    assert_eq!(own.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", own.1);
+    assert_ne!(own.1, theirs.1);
+    let (_, jobs) = call(&router, (Method::GET, "/v1/jobs"), a, in_a, None).await;
+    assert_eq!(jobs["jobs"], json!([]), "{jobs}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_another_organization_keeps_is_refused_and_its_wallet_left_as_it_is() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    // Organization a watches alice under its own reference, and carol under none.
+    let mine = json!({"address": "alice", "external_id": "cus-a"});
+    let (status, kept) = add_wallet(&router, A_HOST, &in_a, mine).await;
+    assert_eq!(status, StatusCode::CREATED, "{kept}");
+    let (status, kept) = add_wallet(&router, A_HOST, &in_a, json!({"address": "carol"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{kept}");
+
+    // Organization b cannot add either: not to watch, not with the key (which
+    // would land in a's row), not with a reference of its own.
+    for theirs in [
+        json!({"address": "alice"}),
+        json!({"secret": "alice"}),
+        json!({"address": "alice", "external_id": "cus-b"}),
+        json!({"address": "alice", "external_id": "cus-a"}),
+        json!({"secret": "carol", "external_id": "cus-b"}),
+    ] {
+        let (status, error) = add_wallet(&router, B_HOST, &in_b, theirs.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{theirs}: {error}");
+        assert_eq!(error["message"], "the address is already kept", "{error}");
+    }
+    let read = async |name: &str| {
+        let uri = format!("/v1/wallets/bitcoin.regtest.{name}");
+        call(
+            &router,
+            (Method::GET, &uri),
+            Some(A_HOST),
+            Some(&in_a),
+            None,
+        )
+        .await
+    };
+    let (status, alice) = read("alice").await;
+    assert_eq!(status, StatusCode::OK, "{alice}");
+    assert_eq!(
+        (&alice["keyed"], &alice["external_id"]),
+        (&json!(false), &json!("cus-a"))
+    );
+    let (_, carol) = read("carol").await;
+    assert_eq!(
+        (&carol["keyed"], &carol["external_id"]),
+        (&json!(false), &Value::Null)
+    );
+    let (_, list) = call(
+        &router,
+        (Method::GET, "/v1/wallets"),
+        Some(B_HOST),
+        Some(&in_b),
+        None,
+    )
+    .await;
+    assert_eq!(list["wallets"], json!([]), "{list}");
+
+    // Its own organization still adds the key and the reference it lacks.
+    let (status, alice) = add_wallet(&router, A_HOST, &in_a, json!({"secret": "alice"})).await;
+    assert_eq!(
+        (status, &alice["keyed"]),
+        (StatusCode::OK, &json!(true)),
+        "{alice}"
+    );
+    let named = json!({"address": "carol", "external_id": "cus-c"});
+    let (status, carol) = add_wallet(&router, A_HOST, &in_a, named).await;
+    assert_eq!(
+        (status, &carol["external_id"]),
+        (StatusCode::OK, &json!("cus-c")),
+        "{carol}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_organizations_adding_one_new_address_at_once_one_does() {
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let add = |host: &'static str, token: String| {
+        let router = router.clone();
+        tokio::spawn(
+            async move { add_wallet(&router, host, &token, json!({"secret": "dave"})).await },
+        )
+    };
+    let both = async { tokio::join!(add(A_HOST, in_a.clone()), add(B_HOST, in_b.clone())) };
+    // A hang (two writers waiting on each other) fails here, not the run.
+    let (first, second) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("both answered");
+    let (first, second) = (first.expect("a task"), second.expect("a task"));
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} / {}",
+        first.1,
+        second.1
+    );
+
+    // One wallet, read in the one organization that added it.
+    let dave = (Method::GET, "/v1/wallets/bitcoin.regtest.dave");
+    let (in_a, _) = call(&router, dave.clone(), Some(A_HOST), Some(&in_a), None).await;
+    let (in_b, _) = call(&router, dave, Some(B_HOST), Some(&in_b), None).await;
+    let mut statuses = [in_a, in_b];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::NOT_FOUND]);
+    let winner = if first.0 == StatusCode::CREATED {
+        in_a
+    } else {
+        in_b
+    };
+    assert_eq!(winner, StatusCode::OK, "the one that created it reads it");
 }

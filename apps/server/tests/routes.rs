@@ -694,7 +694,12 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     hank.external_id = Some("cus-4".to_owned());
     let mut conn = db.conn().await.unwrap();
     let late = dsql::begin(&mut conn, async |tx| {
-        wallet::db::insert(tx, &hank).await?;
+        wallet::db::insert(
+            tx,
+            &crate::models::organization::OrgId::default_org(),
+            &hank,
+        )
+        .await?;
         let late = json!({ "address": "hank", "external_id": "cus-5" });
         let late = tokio::spawn(create(late));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2058,9 +2063,9 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
         .await
         .unwrap()
         .batch_execute(&super::support::db::blobs(
-            "INSERT INTO wallet (id, chain, network, address, curve, secret) VALUES
-              ('bitcoin.regtest.payer','bitcoin','regtest','payer','secp256k1',x'01'),
-              ('bitcoin.regtest.payee','bitcoin','regtest','payee',NULL,NULL);
+            "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret) VALUES
+              ('bitcoin.regtest.payer','default','bitcoin','regtest','payer','secp256k1',x'01'),
+              ('bitcoin.regtest.payee','default','bitcoin','regtest','payee',NULL,NULL);
              INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday,
                indexed_at, state) VALUES
               ('bitcoin.regtest.payer.native','bitcoin.regtest.payer','native',0,0,0,0),
