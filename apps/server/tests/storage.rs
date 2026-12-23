@@ -4373,3 +4373,38 @@ async fn paged_lists_are_served_by_an_index() {
             .unwrap();
     });
 }
+
+/// One job is read without listing the wallets its reader's organization
+/// keeps: on every backend its payment's wallet is looked up by id, for an
+/// organization alone and for the one that reads the server's jobs too.
+#[tokio::test]
+async fn a_job_is_read_by_looking_up_its_wallet_alone() {
+    let (_storage, db, _directory) = seeded().await;
+    // Postgres weighs that lookup against one hashed list of the wallets by
+    // what it knows of the table: it is told of an organization keeping many.
+    dsql::pg! {
+        let many = "INSERT INTO wallet (id, org_id, chain, network, address)
+                    SELECT 'bitcoin.regtest.w' || n, 'default', 'bitcoin', 'regtest', 'w' || n
+                    FROM generate_series(1, 5000) n;
+                    ANALYZE wallet";
+        let mut conn = db.conn().await.unwrap();
+        dsql::prelude::SimpleAsyncConnection::batch_execute(&mut conn, many).await.unwrap();
+        drop(conn);
+    }
+    let by_id = dsql::choose!(
+        [sqlite] => "(id=?)",
+        [pg] => "(id = replace(",
+    );
+    for org in [
+        crate::models::organization::OrgId::default_org(),
+        crate::models::organization::OrgId::parse("acme").unwrap(),
+    ] {
+        let visibility = crate::models::organization::Visibility::for_request(org);
+        let reader = crate::usecase::workers::broadcast::reader(&visibility);
+        let steps = plans(&db, async |c| {
+            drop(crate::models::task::db::get_by_id_for(c, reader, 1).await);
+        })
+        .await;
+        assert!(steps.iter().any(|step| step.contains(by_id)), "{steps:#?}");
+    }
+}

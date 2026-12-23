@@ -128,7 +128,7 @@ impl Task {
 pub(crate) mod db {
     use diesel::{
         dsl::{exists, not, sql},
-        expression::BoxableExpression,
+        expression::{BoxableExpression, ValidGrouping, is_aggregate},
         prelude::*,
         sql_types::{BigInt, Bool, Integer, Text},
     };
@@ -137,33 +137,58 @@ pub(crate) mod db {
     use super::{Filter, Reader, Task, Visibility};
     use crate::models::schema::{organization, q, wallet};
 
-    /// Whether the job in hand, of a statement on `q`, is one `reader`
-    /// reads. An organization alone: the payments from its wallets. With
-    /// the server's own: those, and every job that is no payment; and where
-    /// it is the only organization, every job, since none can be another's.
-    /// That is asked first, once a statement, so a server of one
-    /// organization reads the queue as it did before organizations. A
-    /// payment's wallet is looked up among the organization's wallet ids
-    /// (`IN`): SQLite runs an `EXISTS` once for each job. Nothing ties a
-    /// job to its wallet's row: what comes to delete an organization or a
-    /// wallet must delete its payments' jobs in the same write, or the
-    /// organization left alone, or the next to keep that address, would
-    /// read them.
-    fn read_by<'a>(
-        reader: Reader<'a>,
-    ) -> Box<dyn BoxableExpression<q::table, dsql::Backend, SqlType = Bool> + 'a> {
-        let org = reader.visibility.org();
-        let wallets = wallet::table
-            .filter(wallet::org_id.eq(org))
-            .select(wallet::id);
-        let own = sql::<Text>("replace(q.topic, ':', '.')").eq_any(wallets);
+    /// A condition on the job in hand, of a statement on `q`.
+    type Read<'a> = Box<dyn BoxableExpression<q::table, dsql::Backend, SqlType = Bool> + 'a>;
+
+    /// The wallet id a payment's topic names, of the job in hand.
+    const WALLET: &str = "replace(q.topic, ':', '.')";
+
+    /// Whether the job in hand is one `reader` reads, `own` saying whether
+    /// it is a payment from a wallet of the reader's organization. An
+    /// organization alone: the payments from its wallets. With the server's
+    /// own: those, and every job that is no payment; and where it is the
+    /// only organization, every job, since none can be another's. That is
+    /// asked first, once a statement, so a server of one organization reads
+    /// the queue as it did before organizations. Nothing ties a job to its
+    /// wallet's row: what comes to delete an organization or a wallet must
+    /// delete its payments' jobs in the same write, or the organization
+    /// left alone, or the next to keep that address, would read them.
+    fn scope<'a, Own>(reader: Reader<'a>, own: Own) -> Read<'a>
+    where
+        Own: BoxableExpression<q::table, dsql::Backend, SqlType = Bool>
+            + ValidGrouping<(), IsAggregate = is_aggregate::Never>
+            + 'a,
+    {
         match reader.visibility {
             Visibility::Org(_) => Box::new(q::kind.eq(reader.payments).and(own)),
-            Visibility::OrgAndSystem(_) => {
+            Visibility::OrgAndSystem(org) => {
                 let others = organization::table.filter(organization::id.ne(org));
                 Box::new(not(exists(others)).or(q::kind.ne(reader.payments)).or(own))
             }
         }
+    }
+
+    /// [`scope`] for a statement over many jobs: a payment's wallet is
+    /// looked up among the organization's wallet ids (`IN`), since SQLite
+    /// runs an `EXISTS` once for each job.
+    fn read_by(reader: Reader<'_>) -> Read<'_> {
+        let org = reader.visibility.org();
+        let wallets = wallet::table
+            .filter(wallet::org_id.eq(org))
+            .select(wallet::id);
+        scope(reader, sql::<Text>(WALLET).eq_any(wallets))
+    }
+
+    /// [`scope`] for the read of one job: its payment's wallet alone is
+    /// looked up (`EXISTS`). The list of [`read_by`] is built whole for
+    /// every statement, so one job would cost by the wallets its reader's
+    /// organization keeps.
+    fn read_one_by(reader: Reader<'_>) -> Read<'_> {
+        let org = reader.visibility.org();
+        let kept = wallet::table
+            .filter(wallet::org_id.eq(org))
+            .filter(wallet::id.eq(sql::<Text>(WALLET)));
+        scope(reader, exists(kept))
     }
 
     /// Inserts `task` stamped `now`; its id, the next place in line.
@@ -337,7 +362,7 @@ pub(crate) mod db {
     ) -> QueryResult<(i64, Task, i64, i64)> {
         q::table
             .find(id)
-            .filter(read_by(reader))
+            .filter(read_one_by(reader))
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
             .first(conn)
             .await
