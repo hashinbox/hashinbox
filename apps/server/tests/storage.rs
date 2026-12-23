@@ -4408,3 +4408,27 @@ async fn a_job_is_read_by_looking_up_its_wallet_alone() {
         assert!(steps.iter().any(|step| step.contains(by_id)), "{steps:#?}");
     }
 }
+
+dsql::sqlite! {
+    /// An organization's page of a network's transactions is read from its
+    /// legs: each transaction is looked up by id, never every transaction
+    /// of the network walked and asked for a leg, which is how SQLite runs
+    /// an `EXISTS`. Postgres plans the two alike: nothing to hold it to.
+    #[tokio::test]
+    async fn an_organizations_transactions_are_read_from_its_legs() {
+        let (_storage, db, _directory) = seeded().await;
+        let org = crate::models::organization::OrgId::parse("acme").unwrap();
+        let page = Page {
+            after: None,
+            limit: 10,
+        };
+        let steps = plans(&db, async |c| {
+            crate::models::transaction::db::find_page(c, &org, &network(), page)
+                .await
+                .unwrap();
+        })
+        .await;
+        let by_id = "sqlite_autoindex_transaction_1 (id=?)";
+        assert!(steps.iter().any(|step| step.contains(by_id)), "{steps:#?}");
+    }
+}

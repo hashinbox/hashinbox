@@ -447,10 +447,10 @@ pub(crate) mod db {
     }
 
     /// The ids of the transactions holding a leg of a wallet of `$org`, to
-    /// look `transactions::id` up in. A transaction is shared: an
-    /// organization's are those holding one of its legs, and a count of
-    /// them starts from those legs, never from every transaction kept
-    /// (`EXISTS` per transaction is, on SQLite, a walk of them all).
+    /// look a transaction's id up in. A transaction is shared: an
+    /// organization's are those holding one of its legs, and a count or a
+    /// page of them starts from those legs, never from every transaction
+    /// kept (`EXISTS` per transaction is, on SQLite, a walk of them all).
     macro_rules! of_legs_of {
         ($org:expr) => {{
             use schema::{leg as l, wallet as w, wallet_index as wi};
@@ -567,7 +567,9 @@ pub(crate) mod db {
     /// At most `page.limit` transactions of `network` with a leg of a wallet
     /// of `org`, pending or mined, each with those legs, newest first:
     /// pending by `broadcasted_at`, then mined by (position, `order`); after
-    /// `page.after` when given. Two reads: see [`own`].
+    /// `page.after` when given. Read from its legs (`of_legs_of!`): the
+    /// page sorts every transaction it reads, so it reads the
+    /// organization's, not the network's. Two reads: see [`own`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
         org: &OrgId,
@@ -586,7 +588,7 @@ pub(crate) mod db {
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
-            .filter(with_leg_of!(org))
+            .filter(t::id.nullable().eq_any(of_legs_of!(org)))
             .order((
                 mined.desc(),
                 in_block.desc(),
@@ -607,8 +609,10 @@ pub(crate) mod db {
 
     /// At most `page.limit` pending transactions of `network` (its mempool)
     /// with a leg of a wallet of `org`, each with those legs, oldest
-    /// broadcast first; after `page.after` when given. Two reads: see
-    /// [`own`].
+    /// broadcast first; after `page.after` when given. The pending are
+    /// few, each asked for such a leg (`with_leg_of!`): the ids of
+    /// [`find_page`] would be listed whole, at the cost of every leg the
+    /// organization keeps. Two reads: see [`own`].
     pub(crate) async fn find_pending_page(
         conn: &mut Conn,
         org: &OrgId,
