@@ -4411,9 +4411,12 @@ async fn a_job_is_read_by_looking_up_its_wallet_alone() {
 
 dsql::sqlite! {
     /// An organization's page of a network's transactions is read from its
-    /// legs: each transaction is looked up by id, never every transaction
-    /// of the network walked and asked for a leg, which is how SQLite runs
-    /// an `EXISTS`. Postgres plans the two alike: nothing to hold it to.
+    /// legs on that network's wallets: the wallets are found by network and
+    /// organization, and each transaction is looked up by id. Never every
+    /// transaction of the network walked and asked for a leg, which is how
+    /// SQLite runs an `EXISTS`; nor the organization's transactions of
+    /// every network looked up, which a list of all its legs costs.
+    /// Postgres plans by what it knows of the rows: nothing to hold it to.
     #[tokio::test]
     async fn an_organizations_transactions_are_read_from_its_legs() {
         let (_storage, db, _directory) = seeded().await;
@@ -4429,6 +4432,9 @@ dsql::sqlite! {
         })
         .await;
         let by_id = "sqlite_autoindex_transaction_1 (id=?)";
-        assert!(steps.iter().any(|step| step.contains(by_id)), "{steps:#?}");
+        let of_network = "wallet_network (chain=? AND network=? AND org_id=?)";
+        for mark in [by_id, of_network] {
+            assert!(steps.iter().any(|step| step.contains(mark)), "{mark}: {steps:#?}");
+        }
     }
 }

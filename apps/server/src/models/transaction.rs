@@ -563,9 +563,11 @@ pub(crate) mod db {
     /// At most `page.limit` transactions of `network` with a leg of a wallet
     /// of `org`, pending or mined, each with those legs, newest first:
     /// pending by `broadcasted_at`, then mined by (position, `order`); after
-    /// `page.after` when given. Read from its legs (`of_legs_of!`): the
-    /// page sorts every transaction it reads, so it reads the
-    /// organization's, not the network's. Two reads: see [`own`].
+    /// `page.after` when given. Read from its legs (`of_legs_of!`) on
+    /// `network`'s wallets: the page looks up and sorts every transaction
+    /// listed, so the list holds the organization's of `network`, not the
+    /// network's and not the organization's of every network. A leg's
+    /// wallet is of its transaction's network. Two reads: see [`own`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
         org: &OrgId,
@@ -581,10 +583,13 @@ pub(crate) mod db {
         let mined = coalesce(t::position, i64::MAX);
         let in_block = coalesce(t::order, 0_i64);
         let broadcast = coalesce(t::broadcasted_at, 0_i64);
+        let listed = of_legs_of!(org)
+            .filter(schema::wallet::chain.eq(network.chain.as_str()))
+            .filter(schema::wallet::network.eq(&network.name));
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
-            .filter(t::id.nullable().eq_any(of_legs_of!(org)))
+            .filter(t::id.nullable().eq_any(listed))
             .order((
                 mined.desc(),
                 in_block.desc(),
@@ -608,7 +613,7 @@ pub(crate) mod db {
     /// broadcast first; after `page.after` when given. The pending are
     /// few, each asked for such a leg (`with_leg_of!`): the ids of
     /// [`find_page`] would be listed whole, at the cost of every leg the
-    /// organization keeps. Two reads: see [`own`].
+    /// organization keeps there. Two reads: see [`own`].
     pub(crate) async fn find_pending_page(
         conn: &mut Conn,
         org: &OrgId,
