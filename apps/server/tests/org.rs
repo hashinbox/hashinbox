@@ -1993,6 +1993,8 @@ async fn a_trigger_slug_is_each_organizations_own() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = call(&router, create, a, in_a, batch("again")).await;
     assert_eq!(status, StatusCode::CONFLICT, "its own is taken: {body}");
+    let named = &body["details"]["fields"][0]["field"];
+    assert_eq!(named, "id", "the id, not the organization: {body}");
     for (host, token, index) in [(a, in_a, "of-a"), (b, in_b, "of-b")] {
         let (status, read) = call(&router, (Method::GET, sweep), host, token, None).await;
         assert_eq!((status, &read["selector"]), (StatusCode::OK, &from(index)));

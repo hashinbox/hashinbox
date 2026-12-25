@@ -280,9 +280,19 @@ async fn create(
         rows.push(row);
     }
     // All or none: a taken id fails the insert (`already_exists`) and
-    // rolls the batch back.
+    // rolls the batch back. Its key starts with the organization, no field
+    // of the request: the id is the one named.
     dsql::with_conn(&state.db, async |c| {
-        dsql::begin(c, async |tx| trigger::db::insert(tx, rows.clone()).await).await
+        let insert = async |tx: &mut dsql::Conn| -> Result<usize, Error> {
+            match trigger::db::insert(tx, rows.clone()).await {
+                Err(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                    _,
+                )) => bail!(AlreadyExists, field = "id", "the id is taken"),
+                kept => Ok(kept?),
+            }
+        };
+        dsql::begin(c, insert).await
     })
     .await?;
     Ok((StatusCode::CREATED, Json(CreateResponse { triggers: rows })))
