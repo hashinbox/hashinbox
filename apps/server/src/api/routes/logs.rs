@@ -2,6 +2,8 @@
 //! and each new one, live (`/v1/logs/stream`), both read by the same
 //! filters: network, job, wallet, transaction, trigger, market, level,
 //! event and time; and every event's message template (`/v1/logs/messages`).
+//! A request reads its organization's entries; the default organization's
+//! also the server's own (`Visibility::for_request`).
 
 use dsql::{Page, Paged as _};
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
@@ -29,7 +31,7 @@ use crate::api::IndexParams;
 use crate::{
     api::AppState,
     events,
-    models::{Log, LogFilter, log},
+    models::{Log, LogFilter, Visibility, log, organization::OrgId},
     usecase::logs::{self, Heard},
 };
 
@@ -93,9 +95,9 @@ struct LogQuery {
 }
 
 impl LogQuery {
-    /// As a filter; a 400 for a level that is none, or a network that is
-    /// not `chain/name`.
-    fn filter(self) -> Result<LogFilter, Error> {
+    /// As a filter of what a request of `org` reads; a 400 for a level that
+    /// is none, or a network that is not `chain/name`.
+    fn filter(self, org: OrgId) -> Result<LogFilter, Error> {
         let level = self
             .level
             .map(|level| level.parse())
@@ -127,6 +129,7 @@ impl LogQuery {
             targets: targets.map(str::to_owned).collect(),
             before: self.before,
             after: self.after,
+            ..LogFilter::of(Visibility::for_request(org))
         })
     }
 }
@@ -160,6 +163,7 @@ fn page(index: Result<Query<IndexParams>, QueryRejection>) -> Result<Page<i64>, 
     tag = "logs"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<LogQuery>, QueryRejection>,
@@ -167,7 +171,7 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
     let Query(query) = query?;
-    let (filter, page) = (query.filter()?, page(index)?);
+    let (filter, page) = (query.filter(org)?, page(index)?);
     let limit = page.limit;
     let logs = dsql::with_conn(&state.db, async |c| {
         log::db::find_page(c, &filter, page).await
@@ -201,11 +205,16 @@ struct TargetsResponse {
     tag = "logs"
 )]
 async fn list_targets(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TargetsResponse>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
-    let targets = dsql::with_conn(&state.db, log::db::find_targets).await?;
+    let visibility = Visibility::for_request(org);
+    let targets = dsql::with_conn(&state.db, async |c| {
+        log::db::find_targets(c, &visibility).await
+    })
+    .await?;
     Ok(Json(TargetsResponse { targets }))
 }
 
@@ -271,6 +280,7 @@ async fn list_messages(session: Session) -> Result<impl IntoResponse, Error> {
     tag = "logs"
 )]
 async fn stream(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<LogQuery>, QueryRejection>,
@@ -278,7 +288,7 @@ async fn stream(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
     let Query(query) = query?;
-    let filter = query.filter()?;
+    let filter = query.filter(org)?;
     let after = cursor.as_deref().map(str::parse).transpose().map_err(|_| {
         Error::invalid_argument("logs cursor is invalid").field("cursor", "invalid")
     })?;

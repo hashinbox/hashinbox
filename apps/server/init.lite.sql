@@ -703,9 +703,15 @@ LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 -- `wallet` field, a `transaction_id` or `txid` field), NULL for none;
 -- trigger_id: the trigger it concerns (a `trigger_id` or `trigger` field),
 -- NULL for none; market: the market it concerns (a `market` field), NULL
--- for none. Written in batches; the prune job keeps debug and trace
--- 24 hours, the rest 30 days, and at most the newest 10 000 of each job,
--- and of each network's (and no network's) entries outside a job.
+-- for none; org_id: the organization whose log shows it (what its users,
+-- wallets, triggers and payments did: `models::log::TENANT`), NULL for the
+-- server's own, which the default organization reads. No foreign key: an
+-- entry never keeps a batch from being written, so what deletes an
+-- organization deletes its entries with it (its id given again would read
+-- them). Written in batches; the
+-- prune job keeps debug and trace 24 hours, the rest 30 days, and at most
+-- the newest 10 000 of each job, and outside a job of each organization's
+-- entries and of each network's (and no network's) of the server's own.
 CREATE TABLE log (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     at             INTEGER NOT NULL,
@@ -720,6 +726,7 @@ CREATE TABLE log (
     transaction_id TEXT,
     trigger_id     TEXT,
     market         TEXT,
+    org_id         TEXT,
     CHECK ((chain IS NULL) = (network IS NULL)),
     FOREIGN KEY (chain, network) REFERENCES network (chain, network) ON DELETE CASCADE
 );
@@ -737,6 +744,9 @@ CREATE INDEX log_transaction ON log (transaction_id, id);
 CREATE INDEX log_trigger ON log (trigger_id, id);
 -- A market's entries, newest first.
 CREATE INDEX log_market ON log (market, id);
+-- An organization's entries, newest first. The server's own (no
+-- organization) are most of the log and never read by organization: left out.
+CREATE INDEX log_org ON log (org_id, id) WHERE org_id IS NOT NULL;
 -- Entries by time: a jump to a moment, and the prune.
 CREATE INDEX log_at ON log (at);
 

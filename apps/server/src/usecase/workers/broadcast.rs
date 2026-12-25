@@ -85,7 +85,7 @@ const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
-        Task as Row, block, int, network_index, task,
+        Task as Row, Visibility, block, int, network_index, task,
         task_job::{Outcome, Progress},
         transaction,
         transaction::{Transaction, TransactionId},
@@ -99,6 +99,15 @@ use crate::{
 
 /// The job kind.
 pub(crate) const KIND: &str = "broadcast";
+
+/// `visibility` as a reader of the queue: a payment's job is this kind's,
+/// and its organization is found by the topic [`Broadcast::topic`] writes.
+pub(crate) const fn reader(visibility: &Visibility) -> task::Reader<'_> {
+    task::Reader {
+        visibility,
+        payments: KIND,
+    }
+}
 
 /// What a caller enqueues: one payment of one asset from one kept wallet,
 /// and nothing else.
@@ -747,7 +756,9 @@ impl Worker for Broadcast {
     type Input = SendIntent;
     type State = Progress;
 
-    /// `chain:network.address`: its sender on its network.
+    /// `chain:network.address`: its sender on its network. The sender's
+    /// wallet id but for its first separator: a read of the queue finds a
+    /// payment's organization by it ([`task::Reader`]).
     fn topic(intent: &SendIntent) -> Option<Topic> {
         Topic::new([
             format!("{}:{}", intent.chain, intent.network),
@@ -756,7 +767,9 @@ impl Worker for Broadcast {
     }
 
     /// One run, in its network's span (inside the executor's job span) and
-    /// its payment's (`wallet`: its sender): see the module.
+    /// its payment's (`wallet`: its sender; `org`: the sender's
+    /// organization, named once the run has read it, [`Self::name_org`]):
+    /// see the module.
     /// A run of a payment already recorded never runs out of attempts: its
     /// transient failure waits for the next check instead (`Again`, attempts
     /// cleared), so a signed payment always reaches its end. Before it is
@@ -766,8 +779,10 @@ impl Worker for Broadcast {
     async fn run(&self, mut task: Context<'_, SendIntent, Progress>) -> Ack {
         let network = task.input().sender().network;
         let span = crate::usecase::network_span(&network);
-        let payment =
-            span.in_scope(|| tracing::info_span!("payment", wallet = %task.input().address));
+        let payment = span.in_scope(|| {
+            let org = tracing::field::Empty;
+            tracing::info_span!("payment", wallet = %task.input().address, org)
+        });
         let run = self.payment(&mut task).instrument(payment).instrument(span);
         let ack = match tokio::time::timeout(RUN, run).await {
             Ok(ack) => ack,
@@ -807,9 +822,28 @@ impl Broadcast {
         timeout
     }
 
+    /// Names the organization keeping the sender's wallet on the payment's
+    /// span (`org`), so the payment's events are that organization's to
+    /// read. Its first step, inside the run [`RUN`] times and never before
+    /// it: a wait for a connection here must not use up the time
+    /// [`Self::cut`] has left before the executor's timeout. A failed read
+    /// names none: the payment runs all the same, and its entries are the
+    /// server's own.
+    async fn name_org(&self, sender: &Address) {
+        let Ok(id) = WalletId::of(sender) else {
+            return;
+        };
+        let found = dsql::with_conn(&self.db, async |c| wallet::db::get_org(c, &id).await);
+        if let Ok(org) = found.await {
+            tracing::Span::current().record("org", org.as_str());
+        }
+    }
+
     /// [`Worker::run`]'s work.
     async fn payment(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
-        let network = task.input().sender().network;
+        let sender = task.input().sender();
+        self.name_org(&sender).await;
+        let network = sender.network;
         let tracking = self.tracking(&network);
         let again = |why: Option<String>| Ack::Again(next_check(tracking.check), why);
 
@@ -999,8 +1033,27 @@ fn refused(error: &TransactionError) -> String {
 #[cfg(test)]
 mod tests {
     use base::{Reason, TransactionError, TransactionErrorKind};
+    use tasks::Worker as _;
 
-    use super::refused;
+    use super::{Broadcast, SendIntent, WalletId, refused};
+
+    /// What a read of the queue leans on to find a payment's organization
+    /// (`task::Reader`).
+    #[test]
+    fn a_payments_topic_is_its_senders_wallet_id_but_for_one_separator() {
+        let intent = SendIntent {
+            chain: "bitcoin".to_owned(),
+            network: "regtest".to_owned(),
+            address: "sender".to_owned(),
+            asset: "native".to_owned(),
+            to: "recipient".to_owned(),
+            amount: "1".to_owned(),
+            fee: base::FeeLevel::Normal,
+        };
+        let topic = Broadcast::topic(&intent).expect("a topic").to_string();
+        let wallet = WalletId::of(&intent.sender()).expect("a wallet id");
+        assert_eq!(topic.replace(':', "."), AsRef::<str>::as_ref(&wallet));
+    }
 
     #[test]
     fn a_refusal_names_its_reason_and_the_nodes_text() {

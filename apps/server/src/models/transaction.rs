@@ -18,7 +18,7 @@ use super::{
     block::BlockId,
     id::typed_id,
     int, leg,
-    organization::OrgId,
+    organization::{OrgId, Visibility},
     schema::{self, transaction_with_legs, transactions},
     uint, wallet_index,
 };
@@ -446,9 +446,30 @@ pub(crate) mod db {
             .await
     }
 
-    /// Of every network: how many transactions are kept mined, how many
-    /// of those reverted, and how many are pending.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64, i64)> {
+    /// The ids of the transactions holding a leg of a wallet of `$org`, to
+    /// look a transaction's id up in. A transaction is shared: an
+    /// organization's are those holding one of its legs, and a count or a
+    /// page of them starts from those legs, never from every transaction
+    /// kept (`EXISTS` per transaction is, on SQLite, a walk of them all).
+    macro_rules! of_legs_of {
+        ($org:expr) => {{
+            use schema::{leg as l, wallet as w, wallet_index as wi};
+            l::table
+                .inner_join(wi::table.on(wi::id.eq(l::wallet_index_id)))
+                .inner_join(w::table.on(w::id.eq(wi::wallet_id)))
+                .filter(w::org_id.eq($org))
+                .select(l::transaction)
+        }};
+    }
+
+    /// Of the transactions of every network `visibility` reads (an
+    /// organization alone, those holding a leg of its wallets; with the
+    /// server's own, every transaction kept): how many are kept mined, how
+    /// many of those reverted, and how many are pending.
+    pub(crate) async fn count(
+        conn: &mut Conn,
+        visibility: &Visibility,
+    ) -> QueryResult<(i64, i64, i64)> {
         use diesel::{
             dsl::{case_when, count, sum},
             sql_types::Integer,
@@ -458,7 +479,14 @@ pub(crate) mod db {
         let reverted = transactions::block
             .is_not_null()
             .and(transactions::state.eq(2));
-        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = transactions::table
+        let read = transactions::table.into_boxed();
+        let read = match visibility {
+            Visibility::OrgAndSystem(_) => read,
+            Visibility::Org(org) => {
+                read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)))
+            }
+        };
+        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = read
             .select((
                 count(transactions::block),
                 sum(case_when(reverted, one())),
@@ -469,12 +497,16 @@ pub(crate) mod db {
         Ok((mined, reverted.unwrap_or(0), pending.unwrap_or(0)))
     }
 
-    /// How many kept transactions of every network are mined in blocks
-    /// stamped in each hour from `since` (Unix seconds) on, as
-    /// (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many kept transactions of every network `visibility` reads
+    /// ([`count`]) are mined in blocks stamped in each hour from `since`
+    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        visibility: &Visibility,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
-        transactions::table
+        let read = transactions::table
             .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
@@ -484,8 +516,14 @@ pub(crate) mod db {
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
             ))
-            .load(conn)
-            .await
+            .into_boxed();
+        let read = match visibility {
+            Visibility::OrgAndSystem(_) => read,
+            Visibility::Org(org) => {
+                read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)))
+            }
+        };
+        read.load(conn).await
     }
 
     /// Whether transaction `transaction_with_legs.id` in hand holds a leg of
@@ -525,7 +563,11 @@ pub(crate) mod db {
     /// At most `page.limit` transactions of `network` with a leg of a wallet
     /// of `org`, pending or mined, each with those legs, newest first:
     /// pending by `broadcasted_at`, then mined by (position, `order`); after
-    /// `page.after` when given. Two reads: see [`own`].
+    /// `page.after` when given. Read from its legs (`of_legs_of!`) on
+    /// `network`'s wallets: the page looks up and sorts every transaction
+    /// listed, so the list holds the organization's of `network`, not the
+    /// network's and not the organization's of every network. A leg's
+    /// wallet is of its transaction's network. Two reads: see [`own`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
         org: &OrgId,
@@ -541,10 +583,13 @@ pub(crate) mod db {
         let mined = coalesce(t::position, i64::MAX);
         let in_block = coalesce(t::order, 0_i64);
         let broadcast = coalesce(t::broadcasted_at, 0_i64);
+        let listed = of_legs_of!(org)
+            .filter(schema::wallet::chain.eq(network.chain.as_str()))
+            .filter(schema::wallet::network.eq(&network.name));
         let mut query = t::table
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
-            .filter(with_leg_of!(org))
+            .filter(t::id.nullable().eq_any(listed))
             .order((
                 mined.desc(),
                 in_block.desc(),
@@ -565,8 +610,10 @@ pub(crate) mod db {
 
     /// At most `page.limit` pending transactions of `network` (its mempool)
     /// with a leg of a wallet of `org`, each with those legs, oldest
-    /// broadcast first; after `page.after` when given. Two reads: see
-    /// [`own`].
+    /// broadcast first; after `page.after` when given. The pending are
+    /// few, each asked for such a leg (`with_leg_of!`): the ids of
+    /// [`find_page`] would be listed whole, at the cost of every leg the
+    /// organization keeps there. Two reads: see [`own`].
     pub(crate) async fn find_pending_page(
         conn: &mut Conn,
         org: &OrgId,

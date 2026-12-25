@@ -1,6 +1,6 @@
-//! `GET /v1/stats`: what the store holds across every network (wallets,
-//! blocks, transactions, triggers, jobs) and the last day hour by hour,
-//! whatever the configuration names.
+//! `GET /v1/stats`: what the store holds of the request's organization
+//! across every network (wallets, blocks, transactions, triggers, jobs) and
+//! the last day hour by hour, whatever the configuration names.
 
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::models::Session;
+use crate::models::{Session, Visibility, organization::OrgId};
 
 use crate::{api::AppState, usecase::stats};
 use error::Error;
@@ -100,11 +100,14 @@ struct StatsResponse {
     tag = "stats"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatsResponse>, Error> {
     scope::require!(session, "com.hashinbox.stats:read");
-    Ok(Json(dsql::with_conn(&state.db, stats::read).await?.into()))
+    let visibility = Visibility::for_request(org);
+    let stats = dsql::with_conn(&state.db, async |c| stats::read(c, &visibility).await);
+    Ok(Json(stats.await?.into()))
 }
 
 impl From<stats::Stats> for StatsResponse {

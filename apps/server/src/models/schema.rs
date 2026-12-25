@@ -279,6 +279,7 @@ diesel::table! {
         transaction_id -> Nullable<Text>,
         trigger_id -> Nullable<Text>,
         market -> Nullable<Text>,
+        org_id -> Nullable<Text>,
     }
 }
 

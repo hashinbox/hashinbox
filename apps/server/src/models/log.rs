@@ -7,7 +7,9 @@
 //! `transaction_id` field, or a `txid` of its network) its transaction, a
 //! trigger's (a `trigger_id` or `trigger` field) its trigger, a market's
 //! (a `market` field, the market job's span) its market; any other names
-//! none.
+//! none. An entry of one of the events an organization's log shows
+//! ([`TENANT`]) is its organization's (an `org` field); every other is the
+//! server's own, whatever span it ran in.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +17,53 @@ use base::{Address, Chain, Network};
 use diesel::prelude::*;
 use serde::Serialize;
 
-use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
+use super::{
+    Json,
+    organization::{OrgId, Visibility},
+    schema::log,
+    transaction::TransactionId,
+    wallet::WalletId,
+};
+use crate::events;
+
+/// The events an organization's log shows: what its users, its wallets, its
+/// triggers and its payments did. Every other event is the server's own,
+/// also one a library sends and one added later: a request's span names its
+/// organization, and the nodes it asks, the errors it meets (`api.error`
+/// carries the cause chain of a failure its client is told only the class
+/// of) and the jobs it wakes are not that organization's to read. A
+/// `reason` among these events' fields is what the API tells the
+/// organization already: why its payment's job waits or failed, why its
+/// trigger was refused.
+pub(crate) const TENANT: [&str; 27] = [
+    events::AUTH_LOGIN_OK,
+    events::AUTH_LOGIN_FAILED,
+    events::AUTH_USER_CREATED,
+    events::AUTH_KEY_CREATED,
+    events::AUTH_KEY_REVOKED,
+    events::AUTH_2FA_ON,
+    events::AUTH_2FA_OFF,
+    events::AUTH_DENIED,
+    events::SETTING_CHANGED,
+    events::SEND_QUEUED,
+    events::SEND_SIGN_SIGNED,
+    events::SEND_SIGN_RETRIED,
+    events::SEND_SIGN_FAILED,
+    events::SEND_BROADCAST_ACCEPTED,
+    events::SEND_BROADCAST_REFUSED,
+    events::SEND_BROADCAST_UNSURE,
+    events::SEND_CANCEL,
+    events::SEND_BUMP,
+    events::SEND_END_FINAL,
+    events::SEND_END_STOPPED,
+    events::SEND_END_FAILED,
+    events::TRIGGER_FIRED,
+    events::TRIGGER_SKIPPED,
+    events::TRIGGER_REFUSED,
+    events::INDEX_LEG,
+    events::INDEX_SETTLE_UNCHANGED,
+    events::INDEX_SETTLE_ADJUSTED,
+];
 
 /// One kept event.
 #[derive(
@@ -64,11 +112,18 @@ pub(crate) struct Log {
     /// The market it concerns (`binance`, …); always present, null: none.
     #[schema(required)]
     pub(crate) market: Option<String>,
+    /// The organization whose log shows it; none: the server's own. Not
+    /// shown.
+    #[serde(skip)]
+    pub(crate) org_id: Option<OrgId>,
 }
 
-/// Which entries a page reads; each filter unset reads all.
-#[derive(Clone, Debug, Default)]
+/// Which entries a page reads: those `visibility` reads, each filter unset
+/// reading all of them. It has no default: a read names whose entries.
+#[derive(Clone, Debug)]
 pub(crate) struct LogFilter {
+    /// Of this organization, and the server's own when it reads them.
+    pub(crate) visibility: Visibility,
     /// Of this network only.
     pub(crate) network: Option<base::Network>,
     /// Of this job only.
@@ -101,7 +156,8 @@ impl Log {
     /// `wallet_id` one or a `wallet` address of its network, its
     /// transaction from a `transaction_id` one or a `txid` of its network,
     /// its trigger from a `trigger_id` or a `trigger` one, its market from
-    /// a `market` one.
+    /// a `market` one, its organization from an `org` one when `target` is
+    /// one of [`TENANT`] (else none, whatever its spans name).
     pub(crate) fn new(
         at: i64,
         level: tracing::Level,
@@ -126,6 +182,10 @@ impl Log {
         let trigger_id = fields.get("trigger_id").or_else(|| fields.get("trigger"));
         let trigger_id = trigger_id.cloned();
         let market = fields.get("market").cloned();
+        let org = fields
+            .get("org")
+            .filter(|_| TENANT.contains(&target.as_str()));
+        let org_id = org.and_then(|org| OrgId::parse(org).ok());
         Self {
             id: 0,
             at,
@@ -140,6 +200,7 @@ impl Log {
             transaction_id: transaction_id.or_else(|| transaction.map(String::from)),
             trigger_id,
             market,
+            org_id,
         }
     }
 }
@@ -154,6 +215,24 @@ const LEVELS: [tracing::Level; 5] = [
 ];
 
 impl LogFilter {
+    /// Every entry `visibility` reads.
+    pub(crate) const fn of(visibility: Visibility) -> Self {
+        Self {
+            visibility,
+            network: None,
+            job_id: None,
+            wallet_id: None,
+            transaction_id: None,
+            trigger_id: None,
+            market: None,
+            level: None,
+            only: false,
+            targets: Vec::new(),
+            before: None,
+            after: None,
+        }
+    }
+
     /// Whether it reads `log`, as [`db::find_page`] would.
     pub(crate) fn matches(&self, log: &Log) -> bool {
         let network = self.network.as_ref().is_none_or(|network| {
@@ -162,7 +241,8 @@ impl LogFilter {
         });
         let level = log.level.parse::<tracing::Level>().ok();
         let level = level.is_some_and(|level| self.levels().contains(&level));
-        network
+        self.visibility.allows(log.org_id.as_ref())
+            && network
             && level
             && self.job_id.is_none_or(|id| log.job_id == Some(id))
             && same(self.wallet_id.as_ref(), log.wallet_id.as_ref())
@@ -212,7 +292,15 @@ impl dsql::Keyed for Log {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::sql_types::{BigInt, Text};
     use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
+
+    /// An event entries are kept of.
+    #[derive(QueryableByName)]
+    struct Kept {
+        #[diesel(sql_type = Text)]
+        target: String,
+    }
 
     /// Stores `logs`, each its own row, in one statement.
     ///
@@ -223,25 +311,59 @@ pub(crate) mod db {
         log::table.insert_all(conn, logs).await.map(drop)
     }
 
-    /// Every event (`target`) an entry is kept of, each once, in order.
-    pub(crate) async fn find_targets(conn: &mut Conn) -> QueryResult<Vec<String>> {
-        log::table
-            .select(log::target)
-            .distinct()
-            .order(log::target.asc())
-            .load(conn)
-            .await
+    /// Every event (`target`) an entry `visibility` reads is kept of, each
+    /// once, in order. An organization's alone: its entries are walked
+    /// (`log_org`). With the server's own, nearly every event has an entry
+    /// it reads: every event kept first (`log_target`, as before
+    /// organizations), then one such entry looked for in each.
+    pub(crate) async fn find_targets(
+        conn: &mut Conn,
+        visibility: &Visibility,
+    ) -> QueryResult<Vec<String>> {
+        let org = match visibility {
+            Visibility::Org(org) => {
+                return log::table
+                    .filter(log::org_id.eq(org))
+                    .select(log::target)
+                    .distinct()
+                    .order(log::target.asc())
+                    .load(conn)
+                    .await;
+            }
+            Visibility::OrgAndSystem(org) => org,
+        };
+        let rows: Vec<Kept> = dsql::sql_query(
+            "SELECT t.target FROM (SELECT DISTINCT target FROM log) t
+            WHERE EXISTS (
+                SELECT 1 FROM log l
+                WHERE l.target = t.target AND COALESCE(l.org_id, ?1) = ?1
+            )
+            ORDER BY t.target",
+        )
+        .bind::<Text, _>(org.as_str())
+        .load(conn)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.target).collect())
     }
 
     /// A page of the entries `filter` reads: newest first, after the
     /// cursor's id; with `filter.after`, oldest first, from its moment and
-    /// past the cursor's id.
+    /// past the cursor's id. An organization's alone are found by
+    /// `log_org`. With the server's own they are nearly every entry, and
+    /// `log_org` holds none of the server's: no index of `org_id` is tried,
+    /// and the primary key backwards gives the page at once.
     pub(crate) async fn find_page(
         conn: &mut Conn,
         filter: &LogFilter,
         page: Page<i64>,
     ) -> QueryResult<Vec<Log>> {
         let mut query = log::table.into_boxed();
+        query = match &filter.visibility {
+            Visibility::Org(org) => query.filter(log::org_id.eq(org.clone())),
+            Visibility::OrgAndSystem(org) => {
+                query.filter(log::org_id.eq(org.clone()).or(log::org_id.is_null()))
+            }
+        };
         if let Some(network) = &filter.network {
             query = query
                 .filter(log::chain.eq(network.chain.to_string()))
@@ -337,14 +459,16 @@ pub(crate) mod db {
                 ON l.job_id = cut.job_id AND l.id < cut.below
             )",
         ))
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
+        .bind::<BigInt, _>(keep.saturating_sub(1))
         .execute(conn)
         .await
     }
 
-    /// Deletes the entries of no job but each network's newest `keep`, and
-    /// no network's newest `keep`; how many. Per network one seek for its
-    /// `keep`th newest such id, then one range of `log_network` below it.
+    /// Deletes the server's own entries of no job but each network's newest
+    /// `keep`, and no network's newest `keep`; how many. Per network one
+    /// seek for its `keep`th newest such id, then one range of
+    /// `log_network` below it. An organization's are not counted in, nor
+    /// deleted: [`delete_jobless_beyond_per_org`].
     pub(crate) async fn delete_jobless_beyond_per_network(
         conn: &mut Conn,
         keep: i64,
@@ -354,6 +478,7 @@ pub(crate) mod db {
                 SELECT n.chain, n.network, (
                     SELECT c.id FROM log c
                     WHERE c.chain IS n.chain AND c.network IS n.network AND c.job_id IS NULL
+                      AND c.org_id IS NULL
                     ORDER BY c.id DESC LIMIT 1 OFFSET ?
                 ) AS below
                 FROM (SELECT DISTINCT chain, network FROM log) n
@@ -361,14 +486,14 @@ pub(crate) mod db {
             DELETE FROM log WHERE id IN (
                 SELECT l.id FROM cut CROSS JOIN log l
                 ON l.chain IS cut.chain AND l.network IS cut.network AND l.id < cut.below
-                WHERE l.job_id IS NULL
+                WHERE l.job_id IS NULL AND l.org_id IS NULL
             )",
             [pg] => "WITH cut AS MATERIALIZED (
                 SELECT n.chain, n.network, (
                     SELECT c.id FROM log c
                     WHERE c.chain IS NOT DISTINCT FROM n.chain
                       AND c.network IS NOT DISTINCT FROM n.network
-                      AND c.job_id IS NULL
+                      AND c.job_id IS NULL AND c.org_id IS NULL
                     ORDER BY c.id DESC LIMIT 1 OFFSET $1
                 ) AS below
                 FROM (SELECT DISTINCT chain, network FROM log) n
@@ -378,11 +503,133 @@ pub(crate) mod db {
                 ON l.chain IS NOT DISTINCT FROM cut.chain
                 AND l.network IS NOT DISTINCT FROM cut.network
                 AND l.id < cut.below
+                WHERE l.job_id IS NULL AND l.org_id IS NULL
+            )",
+        ))
+        .bind::<BigInt, _>(keep.saturating_sub(1))
+        .execute(conn)
+        .await
+    }
+
+    /// Deletes each organization's entries of no job but its newest `keep`,
+    /// whatever their network; how many. One organization's never count
+    /// against another's, nor against the server's own: what it writes
+    /// outside a job is its audit trail (logins, keys, settings). Per
+    /// organization one seek for its `keep`th newest such id, then one
+    /// range of `log_org` below it.
+    pub(crate) async fn delete_jobless_beyond_per_org(
+        conn: &mut Conn,
+        keep: i64,
+    ) -> QueryResult<usize> {
+        diesel::sql_query(dsql::choose!(
+            [sqlite] => "WITH cut AS MATERIALIZED (
+                SELECT o.org_id, (
+                    SELECT c.id FROM log c
+                    WHERE c.org_id = o.org_id AND c.job_id IS NULL
+                    ORDER BY c.id DESC LIMIT 1 OFFSET ?
+                ) AS below
+                FROM (SELECT DISTINCT org_id FROM log WHERE org_id IS NOT NULL) o
+            )
+            DELETE FROM log WHERE id IN (
+                SELECT l.id FROM cut CROSS JOIN log l
+                ON l.org_id = cut.org_id AND l.id < cut.below
+                WHERE l.job_id IS NULL
+            )",
+            [pg] => "WITH cut AS MATERIALIZED (
+                SELECT o.org_id, (
+                    SELECT c.id FROM log c
+                    WHERE c.org_id = o.org_id AND c.job_id IS NULL
+                    ORDER BY c.id DESC LIMIT 1 OFFSET $1
+                ) AS below
+                FROM (SELECT DISTINCT org_id FROM log WHERE org_id IS NOT NULL) o
+            )
+            DELETE FROM log WHERE id IN (
+                SELECT l.id FROM cut JOIN log l
+                ON l.org_id = cut.org_id AND l.id < cut.below
                 WHERE l.job_id IS NULL
             )",
         ))
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
+        .bind::<BigInt, _>(keep.saturating_sub(1))
         .execute(conn)
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Log, LogFilter, OrgId, TENANT, Visibility};
+
+    /// An entry of event `target`; with `org`, one whose event or span
+    /// names that organization.
+    fn entry(target: &str, org: Option<&str>) -> Log {
+        let fields: BTreeMap<String, String> = org
+            .map(|org| ("org".to_owned(), org.to_owned()))
+            .into_iter()
+            .collect();
+        Log::new(1, tracing::Level::INFO, target.to_owned(), None, fields)
+    }
+
+    #[test]
+    fn an_entry_is_an_organizations_only_when_its_event_is_one_of_theirs() {
+        let acme = OrgId::parse("acme").unwrap();
+        for target in TENANT {
+            let named = entry(target, Some("acme"));
+            assert_eq!(named.org_id.as_ref(), Some(&acme), "{target}");
+            assert_eq!(entry(target, None).org_id, None, "{target}: no org named");
+            let unreadable = entry(target, Some("Not A Slug"));
+            assert_eq!(unreadable.org_id, None, "{target}: not an id");
+        }
+        // The server's own, a library's, and a prefix of one of theirs:
+        // never, whatever span they ran in.
+        let others = [
+            "api.error",
+            "rpc.http.failed",
+            "node.demoted",
+            "endpoint.disabled",
+            "market.feed.set",
+            "index.block.matched",
+            "index.found",
+            "trigger.round.acted",
+            "job.run",
+            "hyper_util::client::legacy",
+            "auth.login",
+            "send",
+            "",
+        ];
+        for target in others {
+            let kept = entry(target, Some("acme"));
+            assert_eq!(kept.org_id, None, "{target}");
+            assert_eq!(kept.fields.0["org"], "acme", "{target}: its field stays");
+        }
+    }
+
+    #[test]
+    fn a_filter_reads_an_entry_as_its_visibility_allows() {
+        let (acme, other) = (
+            OrgId::parse("acme").unwrap(),
+            OrgId::parse("other").unwrap(),
+        );
+        let (own, theirs, servers) = (
+            entry("auth.login.ok", Some("acme")),
+            entry("auth.login.ok", Some("other")),
+            entry("app.start", None),
+        );
+        let alone = LogFilter::of(Visibility::Org(acme.clone()));
+        let read = [&own, &theirs, &servers].map(|log| alone.matches(log));
+        assert_eq!(read, [true, false, false], "its own alone");
+        let with_servers = LogFilter::of(Visibility::OrgAndSystem(acme));
+        let read = [&own, &theirs, &servers].map(|log| with_servers.matches(log));
+        assert_eq!(read, [true, false, true], "its own and the server's");
+        let default = Visibility::for_request(OrgId::default_org());
+        assert!(
+            default.allows(None),
+            "the default organization reads the server's"
+        );
+        assert!(
+            !Visibility::for_request(other).allows(None),
+            "no other does"
+        );
     }
 }

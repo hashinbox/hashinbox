@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::events::{self, MESSAGES};
+use crate::{
+    events::{self, MESSAGES},
+    models::log,
+};
 
 /// Every `events` module, as source: its `pub … &str = "code";` lines.
 const SOURCES: [&str; 4] = [
@@ -31,9 +34,12 @@ const HTTP: &[&str] = &[
     "error",
 ];
 /// A payment's fields (`send.*`).
-const PAYMENT: &[&str] = &["txid", "outcome", "versions", "reason", "network", "wallet"];
+const PAYMENT: &[&str] = &[
+    "txid", "outcome", "versions", "reason", "network", "wallet", "org",
+];
 const BLOCK: &[&str] = &["position", "transactions", "matched", "legs"];
 const SETTLE: &[&str] = &[
+    "org",
     "wallet",
     "asset",
     "position",
@@ -80,17 +86,17 @@ const FIELDS: &[(&str, &[&[&str]])] = &[
     (
         "index.leg",
         &[&[
-            "wallet", "asset", "kind", "amount", "txid", "position", "total",
+            "org", "wallet", "asset", "kind", "amount", "txid", "position", "total",
         ]],
     ),
     ("index.found", &[&["txid", "position", "reverted"]]),
     ("index.settle.unchanged", &[SETTLE]),
     ("index.settle.adjusted", &[SETTLE]),
-    ("trigger.refused", &[&["trigger_id", "reason"]]),
-    ("trigger.skipped", &[&["trigger_id", "reason"]]),
+    ("trigger.refused", &[&["org", "trigger_id", "reason"]]),
+    ("trigger.skipped", &[&["org", "trigger_id", "reason"]]),
     (
         "trigger.fired",
-        &[&["trigger_id", "wallet", "asset", "amount", "job_id"]],
+        &[&["org", "trigger_id", "wallet", "asset", "amount", "job_id"]],
     ),
     ("trigger.round.acted", &[ROUND]),
     ("trigger.round.idle", &[ROUND]),
@@ -139,6 +145,45 @@ const FIELDS: &[(&str, &[&[&str]])] = &[
     ("setting.changed", &[&["key", "value"]]),
 ];
 
+/// The events the server keeps to itself: no organization's log shows them
+/// (`log::TENANT` lists those it does). Listed here, so a new event is
+/// given to organizations, or kept from them, on purpose.
+const SYSTEM: [&str; 33] = [
+    "api.error",
+    "app.bootstrap",
+    "app.db.created",
+    "app.start",
+    "app.stop",
+    "endpoint.disable_failed",
+    "endpoint.disabled",
+    "endpoint.enabled",
+    "endpoint.uncounted",
+    "index.block.matched",
+    "index.block.unmatched",
+    "index.found",
+    "index.reorg",
+    "index.step",
+    "job.run",
+    "market.feed.answered",
+    "market.feed.failed",
+    "market.feed.recovered",
+    "market.feed.set",
+    "network.served",
+    "network.unserved",
+    "node.demoted",
+    "node.restored",
+    "rpc.failover",
+    "rpc.http.answered",
+    "rpc.http.broken",
+    "rpc.http.failed",
+    "rpc.http.not_yet",
+    "rpc.retry",
+    "rpc.slow",
+    "rpc.wait",
+    "trigger.round.acted",
+    "trigger.round.idle",
+];
+
 /// Every code the `events` modules declare.
 fn codes() -> BTreeSet<&'static str> {
     let lines = SOURCES.iter().flat_map(|source| source.lines());
@@ -162,6 +207,18 @@ fn every_code_has_a_template_and_every_template_a_code() {
     assert_eq!(FIELDS.len(), tabled.len(), "each code once in FIELDS");
     assert_eq!(codes(), catalog, "the codes are the catalog's");
     assert_eq!(codes(), tabled, "the codes are FIELDS'");
+}
+
+#[test]
+fn every_event_is_an_organizations_or_the_servers_own() {
+    let theirs: BTreeSet<&str> = log::TENANT.into_iter().collect();
+    let servers: BTreeSet<&str> = SYSTEM.into_iter().collect();
+    assert_eq!(theirs.len(), log::TENANT.len(), "each once in TENANT");
+    assert_eq!(servers.len(), SYSTEM.len(), "each once in SYSTEM");
+    let both: Vec<&&str> = theirs.intersection(&servers).collect();
+    assert!(both.is_empty(), "in both lists: {both:?}");
+    let listed: BTreeSet<&str> = theirs.union(&servers).copied().collect();
+    assert_eq!(listed, codes(), "every code is in one list");
 }
 
 #[test]

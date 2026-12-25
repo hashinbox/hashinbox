@@ -95,7 +95,7 @@ pub(crate) use log::{Log, LogFilter};
 pub(crate) use network::{Index, Network, NetworkName};
 pub(crate) use network_asset::NetworkAsset;
 pub(crate) use network_index::NetworkIndex;
-pub(crate) use organization::Organization;
+pub(crate) use organization::{Organization, Visibility};
 pub(crate) use task::Task;
 
 pub(crate) use session::{Client, Session};

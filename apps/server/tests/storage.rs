@@ -528,10 +528,12 @@ async fn pending_transactions_are_kept_until_mined() {
     assert_eq!(rows(&directory, "p").await.0, [None]);
     let counts = async || {
         let mut conn = db.conn().await.unwrap();
-        let transactions = crate::models::transaction::db::count(&mut conn)
+        let org = crate::models::organization::OrgId::default_org();
+        let every = crate::models::Visibility::OrgAndSystem(org.clone());
+        let transactions = crate::models::transaction::db::count(&mut conn, &every)
             .await
             .unwrap();
-        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn)
+        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn, &org)
             .await
             .unwrap();
         (transactions, addresses)
@@ -2318,7 +2320,10 @@ async fn a_reorg_deletes_its_blocks_with_their_facts() {
         amount: Decimal::from(1),
     }];
     index(&storage, &forked).await;
-    let legs = async || dsql::with_conn(&db, crate::models::leg::db::count).await;
+    let legs = async || {
+        let org = crate::models::organization::OrgId::default_org();
+        dsql::with_conn(&db, async |c| crate::models::leg::db::count(c, &org).await).await
+    };
     assert_eq!(legs().await.unwrap(), 2, "r's leg and the reward");
 
     let mut chain = forked[..5].to_vec();
@@ -4287,18 +4292,30 @@ async fn paged_lists_are_served_by_an_index() {
             .await
             .unwrap();
     });
-    served!("a job's log", async |c| {
-        let filter = log::LogFilter {
-            job_id: Some(1),
-            ..Default::default()
-        };
-        log::db::find_page(c, &filter, after(9)).await.unwrap();
-    });
-    served!("a network's log", async |c| {
-        let filter = log::LogFilter {
-            network: Some(network.clone()),
-            ..Default::default()
-        };
+    // The default organization reads the server's own entries too; any
+    // other its own alone.
+    let (ours, theirs) = (
+        organization::Visibility::for_request(organization::OrgId::default_org()),
+        organization::Visibility::for_request(organization::OrgId::parse("acme").unwrap()),
+    );
+    for visibility in [&ours, &theirs] {
+        served!("a job's log", async |c| {
+            let filter = log::LogFilter {
+                job_id: Some(1),
+                ..log::LogFilter::of(visibility.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+        served!("a network's log", async |c| {
+            let filter = log::LogFilter {
+                network: Some(network.clone()),
+                ..log::LogFilter::of(visibility.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+    }
+    served!("an organization's log", async |c| {
+        let filter = log::LogFilter::of(theirs.clone());
         log::db::find_page(c, &filter, after(9)).await.unwrap();
     });
     served!("a node's failures", async |c| {
@@ -4355,4 +4372,69 @@ async fn paged_lists_are_served_by_an_index() {
             .await
             .unwrap();
     });
+}
+
+/// One job is read without listing the wallets its reader's organization
+/// keeps: on every backend its payment's wallet is looked up by id, for an
+/// organization alone and for the one that reads the server's jobs too.
+#[tokio::test]
+async fn a_job_is_read_by_looking_up_its_wallet_alone() {
+    let (_storage, db, _directory) = seeded().await;
+    // Postgres weighs that lookup against one hashed list of the wallets by
+    // what it knows of the table: it is told of an organization keeping many.
+    dsql::pg! {
+        let many = "INSERT INTO wallet (id, org_id, chain, network, address)
+                    SELECT 'bitcoin.regtest.w' || n, 'default', 'bitcoin', 'regtest', 'w' || n
+                    FROM generate_series(1, 5000) n;
+                    ANALYZE wallet";
+        let mut conn = db.conn().await.unwrap();
+        dsql::prelude::SimpleAsyncConnection::batch_execute(&mut conn, many).await.unwrap();
+        drop(conn);
+    }
+    let by_id = dsql::choose!(
+        [sqlite] => "(id=?)",
+        [pg] => "(id = replace(",
+    );
+    for org in [
+        crate::models::organization::OrgId::default_org(),
+        crate::models::organization::OrgId::parse("acme").unwrap(),
+    ] {
+        let visibility = crate::models::organization::Visibility::for_request(org);
+        let reader = crate::usecase::workers::broadcast::reader(&visibility);
+        let steps = plans(&db, async |c| {
+            drop(crate::models::task::db::get_by_id_for(c, reader, 1).await);
+        })
+        .await;
+        assert!(steps.iter().any(|step| step.contains(by_id)), "{steps:#?}");
+    }
+}
+
+dsql::sqlite! {
+    /// An organization's page of a network's transactions is read from its
+    /// legs on that network's wallets: the wallets are found by network and
+    /// organization, and each transaction is looked up by id. Never every
+    /// transaction of the network walked and asked for a leg, which is how
+    /// SQLite runs an `EXISTS`; nor the organization's transactions of
+    /// every network looked up, which a list of all its legs costs.
+    /// Postgres plans by what it knows of the rows: nothing to hold it to.
+    #[tokio::test]
+    async fn an_organizations_transactions_are_read_from_its_legs() {
+        let (_storage, db, _directory) = seeded().await;
+        let org = crate::models::organization::OrgId::parse("acme").unwrap();
+        let page = Page {
+            after: None,
+            limit: 10,
+        };
+        let steps = plans(&db, async |c| {
+            crate::models::transaction::db::find_page(c, &org, &network(), page)
+                .await
+                .unwrap();
+        })
+        .await;
+        let by_id = "sqlite_autoindex_transaction_1 (id=?)";
+        let of_network = "wallet_network (chain=? AND network=? AND org_id=?)";
+        for mark in [by_id, of_network] {
+            assert!(steps.iter().any(|step| step.contains(mark)), "{mark}: {steps:#?}");
+        }
+    }
 }

@@ -61,6 +61,51 @@ impl fmt::Display for OrgId {
     }
 }
 
+/// Which rows a read takes where an organization's rows stand beside rows
+/// that are no organization's: the log (`org_id`, none on the server's own
+/// entries) and, in the stats, the blocks and transactions every
+/// organization shares. Never an `Option` whose `None` reads everything: a
+/// read says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    /// The organization's rows alone.
+    Org(OrgId),
+    /// The organization's rows and the server's own.
+    OrgAndSystem(OrgId),
+}
+
+impl Visibility {
+    /// What a request of `org` reads: the default organization, which runs
+    /// the server, its own rows and the server's; any other, its own alone.
+    #[must_use]
+    pub(crate) fn for_request(org: OrgId) -> Self {
+        if org.is_default() {
+            Self::OrgAndSystem(org)
+        } else {
+            Self::Org(org)
+        }
+    }
+
+    /// The organization reading.
+    #[must_use]
+    pub(crate) const fn org(&self) -> &OrgId {
+        match self {
+            Self::Org(org) | Self::OrgAndSystem(org) => org,
+        }
+    }
+
+    /// Whether it reads a row of `owner` (`None`: the server's own), as the
+    /// statements it filters do.
+    #[must_use]
+    pub(crate) fn allows(&self, owner: Option<&OrgId>) -> bool {
+        match (self, owner) {
+            (Self::Org(org) | Self::OrgAndSystem(org), Some(owner)) => org == owner,
+            (Self::OrgAndSystem(_), None) => true,
+            (Self::Org(_), None) => false,
+        }
+    }
+}
+
 impl FromStr for OrgId {
     type Err = error::Error;
 

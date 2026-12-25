@@ -1,5 +1,7 @@
-//! `/v1/jobs`: the job queue — every job, where it is, why it failed, what
-//! it was given and what its worker has done so far.
+//! `/v1/jobs`: the job queue as the request's organization reads it — its
+//! payments, and for the default organization the server's own jobs too —
+//! where each job is, why it failed, what it was given and what its worker
+//! has done so far.
 
 use std::sync::Arc;
 
@@ -14,12 +16,13 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use error::{Error, ResultExt as _};
 
-use crate::models::Session;
+use crate::models::{Session, Visibility, organization::OrgId};
 
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
     models::{task, task_job},
+    usecase::workers::broadcast,
 };
 use dsql::Paged as _;
 
@@ -196,6 +199,7 @@ struct ListResponse {
     tag = "jobs"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -208,7 +212,9 @@ async fn list(
     let page = index.page("jobs")?;
     let limit = page.limit;
     let network = query.network();
+    let visibility = Visibility::for_request(org);
     let filter = task::Filter {
+        reader: broadcast::reader(&visibility),
         network: network.as_ref(),
         kind: query.kind.as_deref(),
         status: query.state.map(|state| task::status(state.into())),
@@ -261,14 +267,17 @@ impl JobPath {
     tag = "jobs"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<JobPath>,
 ) -> Result<Json<Job>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
     let id = path.id()?;
+    let visibility = Visibility::for_request(org);
+    let reader = broadcast::reader(&visibility);
     let row = dsql::with_conn(&state.db, async |c| {
-        task::db::get_by_id(c, id).await.optional()
+        task::db::get_by_id_for(c, reader, id).await.optional()
     })
     .await?
     .ok_or_else(|| Error::not_found("job does not exist"))?;

@@ -146,12 +146,14 @@ impl Worker for Round {
                 decided.extend(own.into_iter().map(|one| (org.clone(), one)));
             }
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
-            for (_, one) in &decided {
+            // Each trigger's own event names its organization (`org`), whose
+            // log shows it; the round's are the server's.
+            for (org, one) in &decided {
                 let (trigger_id, stats) = (one.trigger.as_str(), one.last.stats);
                 wallets += stats.selected;
                 if let Some(reason) = &one.last.refused {
                     refused += 1;
-                    tracing::warn!(target: crate::events::TRIGGER_REFUSED, trigger_id, reason);
+                    tracing::warn!(target: crate::events::TRIGGER_REFUSED, org = %org, trigger_id, reason);
                     continue;
                 }
                 if one.effects.is_empty() {
@@ -164,7 +166,7 @@ impl Worker for Round {
                     } else {
                         "action queued nothing"
                     };
-                    tracing::debug!(target: crate::events::TRIGGER_SKIPPED, trigger_id, reason);
+                    tracing::debug!(target: crate::events::TRIGGER_SKIPPED, org = %org, trigger_id, reason);
                     continue;
                 }
                 fired += 1;
@@ -180,17 +182,18 @@ impl Worker for Round {
                 };
                 dsql::with_conn(&self.db, save).await?
             };
-            let queued = decided.iter().zip(&jobs).flat_map(|((_, one), ids)| {
+            let queued = decided.iter().zip(&jobs).flat_map(|((org, one), ids)| {
                 let effects = one.effects.iter().zip(ids);
-                effects.map(|(effect, id)| (one.trigger.as_str(), effect, *id))
+                effects.map(move |(effect, id)| (org, one.trigger.as_str(), effect, *id))
             });
-            for (trigger_id, effect, job_id) in queued {
+            for (org, trigger_id, effect, job_id) in queued {
                 let send = serde_json::from_value::<SendIntent>(effect.input.clone()).ok();
                 let (wallet, asset, amount) = send
                     .map(|send| (send.address, send.asset, send.amount))
                     .unwrap_or_default();
                 tracing::info!(
                     target: crate::events::TRIGGER_FIRED,
+                    org = %org,
                     trigger_id,
                     wallet,
                     asset,

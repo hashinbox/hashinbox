@@ -11,7 +11,8 @@ use diesel::{
 };
 
 use super::{
-    Id, IdError, Leg, id::typed_id, int, leg::Legs, schema::block, transaction::Transaction, uint,
+    Id, IdError, Leg, id::typed_id, int, leg::Legs, organization::Visibility, schema::block,
+    transaction::Transaction, uint,
 };
 
 /// A block's id: `{chain}.{network}.{hash in hex}`.
@@ -246,7 +247,19 @@ impl dsql::Keyed for Block {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use crate::models::schema::{leg, wallet, wallet_index};
     use dsql::{Conn, Page, prelude::RunQueryDsl};
+
+    /// The legs of the wallets of `$org`. A block is shared: an
+    /// organization's blocks are those holding one of these.
+    macro_rules! legs_of {
+        ($org:expr) => {
+            leg::table
+                .inner_join(wallet_index::table.on(wallet_index::id.eq(leg::wallet_index_id)))
+                .inner_join(wallet::table.on(wallet::id.eq(wallet_index::wallet_id)))
+                .filter(wallet::org_id.eq($org))
+        };
+    }
 
     /// One `block` row.
     #[derive(Queryable, QueryableByName, Selectable)]
@@ -384,9 +397,19 @@ pub(crate) mod db {
         Ok(Block::from(row))
     }
 
-    /// How many blocks of every network are kept.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
-        block::table.count().get_result(conn).await
+    /// How many blocks of every network `visibility` reads: an
+    /// organization alone, those holding a leg of its wallets; with the
+    /// server's own, every block kept.
+    pub(crate) async fn count(conn: &mut Conn, visibility: &Visibility) -> QueryResult<i64> {
+        match visibility {
+            Visibility::OrgAndSystem(_) => block::table.count().get_result(conn).await,
+            Visibility::Org(org) => {
+                legs_of!(org)
+                    .select(diesel::dsl::count(leg::block).aggregate_distinct())
+                    .get_result(conn)
+                    .await
+            }
+        }
     }
 
     /// The stamp (Unix seconds) of the newest block of any network.
@@ -397,17 +420,39 @@ pub(crate) mod db {
             .await
     }
 
-    /// How many blocks of every network are stamped in each hour from `since`
-    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
-        block::table
+    /// How many blocks of every network `visibility` reads ([`count`]) are
+    /// stamped in each hour from `since` (Unix seconds) on, as (hour,
+    /// count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        visibility: &Visibility,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
+        let org = match visibility {
+            Visibility::OrgAndSystem(_) => {
+                return block::table
+                    .filter(block::timestamp.ge(since))
+                    .group_by(diesel::dsl::sql::<BigInt>("hour"))
+                    .select((
+                        diesel::dsl::sql::<BigInt>("(timestamp - ")
+                            .bind::<BigInt, _>(since)
+                            .sql(") / 3600 AS hour"),
+                        diesel::dsl::count_star(),
+                    ))
+                    .load(conn)
+                    .await;
+            }
+            Visibility::Org(org) => org,
+        };
+        legs_of!(org)
+            .inner_join(block::table.on(block::id.nullable().eq(leg::block)))
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
             .select((
-                diesel::dsl::sql::<BigInt>("(timestamp - ")
+                diesel::dsl::sql::<BigInt>("(block.timestamp - ")
                     .bind::<BigInt, _>(since)
                     .sql(") / 3600 AS hour"),
-                diesel::dsl::count_star(),
+                diesel::dsl::count(leg::block).aggregate_distinct(),
             ))
             .load(conn)
             .await

@@ -595,6 +595,33 @@ pub(crate) mod db {
         Wallet::from(row).into_signer()
     }
 
+    /// The organization keeping wallet `id`; not found unless kept. For what
+    /// is done for a wallet outside a request (a payment's run, an index's
+    /// settle) to name its organization in the log. A wallet's organization
+    /// never changes and no statement deletes a wallet, so it holds
+    /// whenever it is read.
+    pub(crate) async fn get_org(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<OrgId> {
+        wallet::table
+            .find(id.as_ref())
+            .select(wallet::org_id)
+            .first(conn)
+            .await
+    }
+
+    /// The organization keeping each of wallets `ids` that is kept, by
+    /// wallet id ([`get_org`], for many).
+    pub(crate) async fn find_orgs(
+        conn: &mut Conn,
+        ids: &BTreeSet<&str>,
+    ) -> QueryResult<BTreeMap<String, OrgId>> {
+        let kept: Vec<(String, OrgId)> = wallet::table
+            .filter(wallet::id.eq_any(ids))
+            .select((wallet::id, wallet::org_id))
+            .load(conn)
+            .await?;
+        Ok(kept.into_iter().collect())
+    }
+
     /// Whether `org` keeps wallet `id` with its key.
     pub(crate) async fn is_keyed(
         conn: &mut Conn,
@@ -611,9 +638,10 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many wallets of every network keep their key.
-    pub(crate) async fn count_keyed(conn: &mut Conn) -> QueryResult<i64> {
+    /// How many wallets of `org`, of every network, keep their key.
+    pub(crate) async fn count_keyed(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
         wallet::table
+            .filter(wallet::org_id.eq(org))
             .filter(wallet::secret.is_not_null())
             .count()
             .get_result(conn)
@@ -661,9 +689,10 @@ pub(crate) mod db {
         Ok(rows.into_iter().map(|row| row.tag).collect())
     }
 
-    /// How many tags every wallet carries, summed.
-    pub(crate) async fn count_tags(conn: &mut Conn) -> QueryResult<i64> {
+    /// How many tags every wallet of `org` carries, summed.
+    pub(crate) async fn count_tags(conn: &mut Conn, org: &OrgId) -> QueryResult<i64> {
         wallet::table
+            .filter(wallet::org_id.eq(org))
             .select(sql::<BigInt>(dsql::choose!(
                 [sqlite] => "COALESCE(SUM(json_array_length(tags)), 0)",
                 [pg] => "COALESCE(SUM(json_array_length(tags::json)), 0)",

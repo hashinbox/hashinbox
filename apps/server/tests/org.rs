@@ -5,9 +5,12 @@
 //! scopes, its sessions, its logins and its keys each organization's own; a
 //! wallet, with its tags, sends, indexes and legs, its organization's alone,
 //! and of a shared transaction each organization its own legs; a trigger and
-//! its runs, named by a slug that is each organization's own.
+//! its runs, named by a slug that is each organization's own; a log entry
+//! its organization's to read, the server's own the default one's; the
+//! stats what each organization keeps; a payment's job its sender's
+//! organization's, the server's jobs the default one's.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -26,12 +29,12 @@ use tower::ServiceExt as _;
 use super::support::{
     ROOT_EMAIL, ROOT_PASSWORD,
     db::{fresh, seeded},
-    scripted::{Script, container},
+    scripted::{Script, container, network},
 };
 use crate::{
     api::{self, AppState, middleware::OrgMiddleware},
     models::{
-        Client, Json as DbJson, Organization, Session, User,
+        Client, Json as DbJson, Log, LogFilter, Organization, Session, User, Visibility, log,
         organization::{self, CATCH_ALL, OrgId},
         session::{Claimed, SessionId},
         setting, user, user_2fa, user_key, wallet_index,
@@ -1990,6 +1993,8 @@ async fn a_trigger_slug_is_each_organizations_own() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = call(&router, create, a, in_a, batch("again")).await;
     assert_eq!(status, StatusCode::CONFLICT, "its own is taken: {body}");
+    let named = &body["details"]["fields"][0]["field"];
+    assert_eq!(named, "id", "the id, not the organization: {body}");
     for (host, token, index) in [(a, in_a, "of-a"), (b, in_b, "of-b")] {
         let (status, read) = call(&router, (Method::GET, sweep), host, token, None).await;
         assert_eq!((status, &read["selector"]), (StatusCode::OK, &from(index)));
@@ -2191,9 +2196,9 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
         }
         senders
     };
-    let sends = async || -> Vec<String> {
+    let sends = async |host: &str, token: &str| -> Vec<String> {
         let uri = (Method::GET, "/v1/jobs?kind=broadcast");
-        let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
+        let (_, jobs) = call(&router, uri, Some(host), Some(token), None).await;
         let jobs = jobs["jobs"].as_array().expect("jobs");
         let sender = |job: &Value| {
             job["input"]["address"]
@@ -2210,7 +2215,8 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
     // Each queued its own send, once, and shows only its own.
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    assert_eq!(sends().await, ["pa", "pb"]);
+    assert_eq!(sends(A_HOST, &in_a).await, ["pa"]);
+    assert_eq!(sends(B_HOST, &in_b).await, ["pb"]);
     assert_eq!(runs(A_HOST, &in_a).await, [["pa"]]);
     assert_eq!(runs(B_HOST, &in_b).await, [["pb"]]);
 
@@ -2237,7 +2243,8 @@ async fn two_organizations_triggers_of_one_slug_act_in_one_round_each_on_its_own
     tokio::time::sleep(Duration::from_millis(5)).await;
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    assert_eq!(sends().await, ["pa", "pa", "pb"]);
+    assert_eq!(sends(A_HOST, &in_a).await, ["pa", "pa"]);
+    assert_eq!(sends(B_HOST, &in_b).await, ["pb"]);
     assert_eq!(runs(A_HOST, &in_a).await, [["pa"], ["pa"]]);
     assert_eq!(runs(B_HOST, &in_b).await, [["pb"]]);
 }
@@ -2283,21 +2290,24 @@ async fn a_trigger_selects_and_pays_among_its_organizations_wallets_only() {
 
     let job = round(&state).await;
     assert_eq!(job.status, tasks::Status::Done, "{:?}", job.reason);
-    // Each organization's payers paid its own payee, and nobody else's.
-    let uri = (Method::GET, "/v1/jobs?kind=broadcast");
-    let (_, jobs) = call(&router, uri, Some(A_HOST), Some(&in_a), None).await;
-    let text = |job: &Value, field: &str| job["input"][field].as_str().expect(field).to_owned();
-    let jobs = jobs["jobs"].as_array().expect("jobs");
-    let mut sent: Vec<_> = jobs
-        .iter()
-        .map(|job| (text(job, "address"), text(job, "to")))
-        .collect();
-    sent.sort();
+    // Each organization's payers paid its own payee, and nobody else's;
+    // each reads its own payments.
+    let sent = async |host: &str, token: &str| {
+        let uri = (Method::GET, "/v1/jobs?kind=broadcast");
+        let (_, jobs) = call(&router, uri, Some(host), Some(token), None).await;
+        let text = |job: &Value, field: &str| job["input"][field].as_str().expect(field).to_owned();
+        let jobs = jobs["jobs"].as_array().expect("jobs");
+        let pairs = jobs
+            .iter()
+            .map(|job| (text(job, "address"), text(job, "to")));
+        let mut sent: Vec<_> = pairs.collect();
+        sent.sort();
+        sent
+    };
     let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
-    assert_eq!(
-        sent,
-        [pair("pa", "qa"), pair("pa2", "qa"), pair("pb", "qb")]
-    );
+    let of_a = sent(A_HOST, &in_a).await;
+    assert_eq!(of_a, [pair("pa", "qa"), pair("pa2", "qa")]);
+    assert_eq!(sent(B_HOST, &in_b).await, [pair("pb", "qb")]);
     // What each organization's round saw is kept on its own trigger: its own
     // wallets, not the three that carry the tag.
     for (host, token, selected) in [(A_HOST, &in_a, 2), (B_HOST, &in_b, 1)] {
@@ -2305,4 +2315,1056 @@ async fn a_trigger_selects_and_pays_among_its_organizations_wallets_only() {
         let (_, trigger) = call(&router, uri, Some(host), Some(token), None).await;
         assert_eq!(trigger["last_round"]["selected"], selected, "{trigger}");
     }
+}
+
+/// A log entry `id` of event `target` with `fields`; with `org`, an `org`
+/// field too, as a span of that organization's, or its event, sends.
+fn entry(id: i64, target: &str, org: Option<&OrgId>, fields: &[(&str, &str)]) -> Log {
+    let named = org.map(|org| ("org".to_owned(), org.to_string()));
+    let fields = fields
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()));
+    let fields: BTreeMap<String, String> = fields.chain(named).collect();
+    let kept = Log::new(id, tracing::Level::INFO, target.to_owned(), None, fields);
+    Log { id, ..kept }
+}
+
+/// A reader, the ids each of its six filters reads, and the events it may
+/// filter by.
+type Reads<'a> = (Visibility, [&'a [i64]; 6], &'a [&'a str]);
+
+/// The ids of the entries `filter` reads, as its page lists them.
+async fn read(db: &crate::db::Db, filter: &LogFilter) -> Vec<i64> {
+    let page = dsql::Page {
+        after: None,
+        limit: 100,
+    };
+    let logs = dsql::with_conn(db, async |c| log::db::find_page(c, filter, page).await);
+    let logs = logs.await.expect("a page");
+    logs.into_iter().map(|log| log.id).collect()
+}
+
+#[tokio::test]
+async fn an_organization_reads_its_own_log_entries_and_the_default_one_the_servers_too() {
+    let (_router, state, _directory) = app().await;
+    let db = &state.db;
+    let (a, b) = two_orgs(db).await;
+    let default = OrgId::default_org();
+    let regtest = ("network", "bitcoin/regtest");
+    let entries = vec![
+        entry(1, "auth.login.ok", Some(&a), &[]),
+        entry(2, "auth.login.ok", Some(&b), &[]),
+        entry(3, "setting.changed", Some(&default), &[]),
+        // A node failing inside a request of a's: the server's own.
+        entry(4, "rpc.http.failed", Some(&a), &[regtest]),
+        entry(5, "index.leg", Some(&a), &[regtest, ("wallet", "w1")]),
+        entry(6, "index.leg", Some(&b), &[regtest, ("wallet", "w2")]),
+        entry(7, "trigger.fired", Some(&a), &[("trigger_id", "sweep")]),
+        entry(8, "trigger.fired", Some(&b), &[("trigger_id", "sweep")]),
+        entry(9, "app.start", None, &[]),
+        // Its organization was not found when it was logged: the server's own.
+        entry(10, "index.leg", None, &[regtest, ("wallet", "w1")]),
+    ];
+    let kept = entries.clone();
+    dsql::with_conn(db, async |c| log::db::insert_all(c, kept).await)
+        .await
+        .expect("kept");
+
+    // Each filter of one reader: every entry, a trigger's, a wallet's, a
+    // network's, an event's, and all of them oldest first.
+    let filters = |visibility: &Visibility| {
+        let all = || LogFilter::of(visibility.clone());
+        [
+            all(),
+            LogFilter {
+                trigger_id: Some("sweep".to_owned()),
+                ..all()
+            },
+            LogFilter {
+                wallet_id: Some("bitcoin.regtest.w1".to_owned()),
+                ..all()
+            },
+            LogFilter {
+                network: Some(network()),
+                ..all()
+            },
+            LogFilter {
+                targets: vec!["index.leg".to_owned()],
+                ..all()
+            },
+            LogFilter {
+                after: Some(0),
+                ..all()
+            },
+        ]
+    };
+    let readers: [Reads<'_>; 3] = [
+        (
+            Visibility::for_request(a.clone()),
+            [&[7, 5, 1], &[7], &[5], &[5], &[5], &[1, 5, 7]],
+            &["auth.login.ok", "index.leg", "trigger.fired"],
+        ),
+        (
+            Visibility::for_request(b.clone()),
+            [&[8, 6, 2], &[8], &[], &[6], &[6], &[2, 6, 8]],
+            &["auth.login.ok", "index.leg", "trigger.fired"],
+        ),
+        (
+            Visibility::for_request(default),
+            [&[10, 9, 4, 3], &[], &[10], &[10, 4], &[10], &[3, 4, 9, 10]],
+            &[
+                "app.start",
+                "index.leg",
+                "rpc.http.failed",
+                "setting.changed",
+            ],
+        ),
+    ];
+    for (visibility, pages, events) in readers {
+        for (filter, page) in filters(&visibility).iter().zip(pages) {
+            let ids = read(db, filter).await;
+            assert_eq!(ids, page, "{filter:?}");
+            // The live stream's filter reads in memory what the statement reads.
+            for entry in &entries {
+                let (heard, listed) = (filter.matches(entry), ids.contains(&entry.id));
+                assert_eq!(heard, listed, "entry {} by {filter:?}", entry.id);
+            }
+        }
+        let targets = dsql::with_conn(db, async |c| log::db::find_targets(c, &visibility).await);
+        assert_eq!(targets.await.expect("the events"), events, "{visibility:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_organizations_entries_outside_a_job_are_pruned_by_its_own_count() {
+    use tasks::{Admission, Job, Store as _, Topic};
+
+    let (_router, state, _directory) = app().await;
+    let db = &state.db;
+    let (a, b) = two_orgs(db).await;
+    let default = OrgId::default_org();
+    let job = Job::new(Topic::parse("a-send").expect("a topic"), "k", json!({}));
+    let Admission::Queued(job) = state.queue.enqueue(job, false).await.expect("queued") else {
+        panic!("a new job");
+    };
+    let job = job.0.to_string();
+    let (regtest, in_job) = (("network", "bitcoin/regtest"), ("job_id", job.as_str()));
+    let outside = |ids: std::ops::RangeInclusive<i64>, org: Option<&OrgId>| {
+        let event = if org.is_some() {
+            "auth.login.ok"
+        } else {
+            "app.start"
+        };
+        let entries = ids.map(|id| entry(id, event, org, &[]));
+        entries.collect::<Vec<_>>()
+    };
+    // b's few are older than any of a's: a's count never reaches them.
+    let mut entries = outside(1..=3, Some(&b));
+    entries.push(entry(11, "send.sign.signed", Some(&a), &[in_job]));
+    entries.extend(outside(12..=18, Some(&a)));
+    // a's newest are in a job: they are not counted in its entries outside one.
+    entries.push(entry(19, "send.end.final", Some(&a), &[in_job]));
+    entries.push(entry(20, "send.end.final", Some(&a), &[in_job]));
+    entries.extend(outside(21..=26, None));
+    entries.push(entry(31, "node.demoted", None, &[regtest]));
+    entries.push(entry(32, "node.demoted", None, &[regtest]));
+    entries.extend(outside(41..=43, Some(&default)));
+    dsql::with_conn(db, async |c| log::db::insert_all(c, entries).await)
+        .await
+        .expect("kept");
+
+    let pruned = dsql::with_conn(db, async |c| {
+        let servers = log::db::delete_jobless_beyond_per_network(c, 4).await?;
+        let theirs = log::db::delete_jobless_beyond_per_org(c, 4).await?;
+        Ok::<_, error::Error>((servers, theirs))
+    });
+    let pruned = pruned.await.expect("pruned");
+    assert_eq!(
+        pruned,
+        (2, 3),
+        "the server's two oldest of no network, a's three oldest"
+    );
+    let left = |visibility: Visibility| async move {
+        let mut ids = read(db, &LogFilter::of(visibility)).await;
+        ids.reverse();
+        ids
+    };
+    let of_a = left(Visibility::Org(a)).await;
+    assert_eq!(
+        of_a,
+        [11, 15, 16, 17, 18, 19, 20],
+        "its newest four outside a job, and its job's"
+    );
+    assert_eq!(
+        left(Visibility::Org(b)).await,
+        [1, 2, 3],
+        "b's are counted apart"
+    );
+    let ours = left(Visibility::OrgAndSystem(default)).await;
+    assert_eq!(
+        ours,
+        [23, 24, 25, 26, 31, 32, 41, 42, 43],
+        "the server's per network, the default's apart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organizations_log_lists_and_streams_its_own_events_only() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let (_, db, _directory) = seeded().await;
+    let build = |feed: &crate::usecase::logs::Feed| {
+        api::router(Arc::new(AppState {
+            container: container(&db, Arc::new(Script::default())),
+            db: db.clone(),
+            queue: crate::usecase::tasks::queue(db.clone()),
+            actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
+            logs: feed.clone(),
+            candles: Default::default(),
+            chains: Default::default(),
+            root_exists: Default::default(),
+            stream: httpio::sse::SseStream::default().lifetime(Duration::from_millis(300)),
+        }))
+    };
+    let feed = crate::usecase::logs::feed();
+    let router = build(&feed);
+    let dispatch = super::routes::subscriber(&db, feed);
+    let logged = async {
+        let (in_a, in_b) = two_roots(&router, &db).await;
+        member(
+            &db,
+            &OrgId::default_org(),
+            "ops@example.com",
+            "com.hashinbox",
+        )
+        .await;
+        let ours = session(&router, None, "ops@example.com").await;
+        let uri = (Method::PUT, "/v1/settings/instance");
+        let renamed = Some(json!({"value": "A"}));
+        let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), renamed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The server's own, though the span they run in is a request of a's: a
+        // node's failure, a failure's cause chain, a library's line.
+        tracing::info_span!("request", org = "a").in_scope(|| {
+            tracing::warn!(target: "rpc.http.failed", status = "429", "A node failed");
+            tracing::warn!(target: "api.error", error = "the cause chain", "A request failed");
+            tracing::info!(target: "hyper_util::client", "A library's line");
+        });
+        (in_a, in_b, ours)
+    };
+    let (in_a, in_b, ours) = logged.with_subscriber(dispatch.clone()).await;
+    let readers = [(Some(A_HOST), &in_a), (Some(B_HOST), &in_b), (None, &ours)];
+
+    // The events of a reader's entries, newest first, once the last one
+    // logged is stored (one writer stores them in order).
+    let listed = async |host: Option<&str>, token: &str| {
+        let (status, body) =
+            call(&router, (Method::GET, "/v1/logs"), host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let logs = body["logs"].as_array().cloned().unwrap_or_default();
+        let event = |log: &Value| log["target"].as_str().unwrap_or_default().to_owned();
+        logs.iter().map(event).collect::<Vec<String>>()
+    };
+    super::support::until("the entries stored", || async {
+        let events = listed(None, &ours).await;
+        let last = events.iter().any(|event| event == "hyper_util::client");
+        last.then_some(()).ok_or(format!("{events:?}"))
+    })
+    .await;
+    assert_eq!(
+        listed(Some(A_HOST), &in_a).await,
+        ["setting.changed", "auth.login.ok"]
+    );
+    assert_eq!(listed(Some(B_HOST), &in_b).await, ["auth.login.ok"]);
+    let servers = listed(None, &ours).await;
+    for event in [
+        "hyper_util::client",
+        "api.error",
+        "rpc.http.failed",
+        "auth.login.ok",
+    ] {
+        assert!(
+            servers.iter().any(|kept| kept == event),
+            "{event}: {servers:?}"
+        );
+    }
+    let logins = servers
+        .iter()
+        .filter(|event| *event == "auth.login.ok")
+        .count();
+    assert_eq!(logins, 1, "its own login alone: {servers:?}");
+    assert!(
+        !servers.iter().any(|event| event == "setting.changed"),
+        "{servers:?}"
+    );
+
+    // The events a reader may filter by are those of the entries it reads.
+    let events = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/logs/targets");
+        let (_, body) = call(&router, uri, host, Some(token), None).await;
+        let events = body["targets"].as_array().cloned().unwrap_or_default();
+        let events = events
+            .iter()
+            .filter_map(|event| event.as_str().map(str::to_owned));
+        events.collect::<Vec<String>>()
+    };
+    assert_eq!(
+        events(Some(A_HOST), &in_a).await,
+        ["auth.login.ok", "setting.changed"]
+    );
+    assert_eq!(events(Some(B_HOST), &in_b).await, ["auth.login.ok"]);
+    let servers = events(None, &ours).await;
+    assert!(
+        servers.iter().any(|event| event == "api.error"),
+        "{servers:?}"
+    );
+    assert!(
+        !servers.iter().any(|event| event == "setting.changed"),
+        "{servers:?}"
+    );
+
+    // The stream, resumed from before them all: what the feed still holds,
+    // then, on a server started again (a new feed), what the table holds.
+    let window = async |router: &Router, uri: &str, host: Option<&str>, token: &str| {
+        let bearer = format!("Bearer {token}");
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend(host.map(|host| ("host", host)));
+        let (status, sent) = super::routes::events(router, uri, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{sent:?}");
+        let entries = sent.iter().filter(|(event, ..)| event.is_empty());
+        let entries =
+            entries.map(|(_, data, _)| serde_json::from_str::<Value>(data).expect("an entry"));
+        let event = |log: Value| match log["message"].as_str() {
+            Some(message) => message.to_owned(),
+            None => log["target"].as_str().unwrap_or_default().to_owned(),
+        };
+        entries.map(event).collect::<Vec<String>>()
+    };
+    let resumed = "/v1/logs/stream?cursor=0";
+    let again = build(&crate::usecase::logs::feed());
+    for router in [&router, &again] {
+        let heard = window(router, resumed, Some(A_HOST), &in_a).await;
+        assert_eq!(
+            heard,
+            ["auth.login.ok", "setting.changed"],
+            "a's, oldest first"
+        );
+        let heard = window(router, resumed, Some(B_HOST), &in_b).await;
+        assert_eq!(heard, ["auth.login.ok"], "b's");
+    }
+
+    // And live: each window hears its organization's new entries, the
+    // default one's the server's too.
+    let open = readers.map(|(host, token)| {
+        let (router, token) = (router.clone(), token.clone());
+        tokio::spawn(async move { window(&router, "/v1/logs/stream", host, &token).await })
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tracing::dispatcher::with_default(&dispatch, || {
+        let failed = |org: &str, message: &str| {
+            let request = tracing::info_span!("request", org);
+            request.in_scope(|| tracing::info!(target: "auth.login.failed", "{message}"));
+        };
+        failed("a", "a's");
+        failed("b", "b's");
+        tracing::warn!(target: "index.reorg", "the server's");
+    });
+    let [of_a, of_b, of_ours] = open;
+    assert_eq!(of_a.await.expect("a window"), ["a's"]);
+    assert_eq!(of_b.await.expect("a window"), ["b's"]);
+    assert_eq!(of_ours.await.expect("a window"), ["the server's"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
+    use base::{
+        BlockStore, Decimal, Holding, WalletIndexStore,
+        testing::fixtures::{block, payment, run},
+    };
+    use tasks::{Task, testing::claim};
+    use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+    use crate::usecase::workers::broadcast::{self, Broadcast};
+
+    let (stores, db, _directory) = seeded().await;
+    let script = Arc::new(Script::default());
+    // In each organization a payer with its key and a watched payee, each
+    // indexed from block 0. Kept as the store's tests keep one (in the
+    // default organization), then given to its own.
+    let regtest = network();
+    for name in ["pa", "pb"] {
+        super::storage::keep(&db, &script.keys.keyed(name)).await;
+    }
+    for name in ["pa", "qa", "pb", "qb"] {
+        super::storage::watch(&stores, &super::storage::address(&regtest, name), 0).await;
+    }
+    let feed = crate::usecase::logs::feed();
+    let state = Arc::new(AppState {
+        container: container(&db, script),
+        db: db.clone(),
+        queue: crate::usecase::tasks::queue(db.clone()),
+        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
+        logs: feed.clone(),
+        candles: Default::default(),
+        chains: Default::default(),
+        root_exists: Default::default(),
+        stream: Default::default(),
+    });
+    let router = api::router(state.clone());
+    let (in_a, in_b) = two_roots(&router, &db).await;
+    member(
+        &db,
+        &OrgId::default_org(),
+        "ops@example.com",
+        "com.hashinbox",
+    )
+    .await;
+    let ours = session(&router, None, "ops@example.com").await;
+    let mut conn = db.conn().await.expect("a connection");
+    conn.batch_execute(
+        "UPDATE wallet SET org_id = 'a' WHERE address IN ('pa', 'qa');
+         UPDATE wallet SET org_id = 'b' WHERE address IN ('pb', 'qb');",
+    )
+    .await
+    .expect("given");
+    drop(conn);
+    // A node, so a payment's run has one to call (the script's own
+    // broadcaster takes the payment; the node is never asked).
+    super::routes::stored(&state.container, &db, vec!["http://a.invalid/".to_owned()]).await;
+    // Both name a trigger `sweep`, paying from its payer to its payee. a has
+    // one more that picks b's payer, so nothing of a's: skipped. b has one
+    // more that pays from its two wallets to its two wallets: refused.
+    let index = |name: &str| format!("bitcoin.regtest.{name}.native");
+    let both = json!({"ids": [index("pb"), index("qb")]});
+    let of_a = [
+        pays("sweep", &index("pa"), &index("qa")),
+        pays("idle", &index("pb"), &index("qa")),
+    ];
+    let of_b = [
+        pays("sweep", &index("pb"), &index("qb")),
+        pays_by("tangled", &both, &both),
+    ];
+    for (host, token, triggers) in [(A_HOST, &in_a, of_a), (B_HOST, &in_b, of_b)] {
+        let batch = Some(json!({"triggers": triggers}));
+        let create = (Method::POST, "/v1/triggers");
+        let (status, body) = call(&router, create, Some(host), Some(token), batch).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let dispatch = super::routes::subscriber(&db, feed);
+    let worked = async {
+        // The indexer, in its network's span as its job runs it, keeps a
+        // block paying each payer, then settles each payer's index: the
+        // chain holds 5 more than a's legs say, and what b's say.
+        let indexed = async {
+            let paid = vec![
+                payment(&regtest, "ta", "pa", 50, None),
+                payment(&regtest, "tb", "pb", 70, None),
+            ];
+            let blocks = vec![block(&regtest, 0, 0, vec![]), block(&regtest, 1, 0, paid)];
+            let kept = BlockStore::insert(&stores, &run(&regtest, blocks)).await;
+            kept.expect("kept");
+            super::storage::confirm(&db, 1).await;
+            let indexes = WalletIndexStore::find_all(&stores, &regtest).await;
+            let indexes = indexes.expect("the indexes");
+            for (payer, amount) in [("pa", 55_u64), ("pb", 70)] {
+                let index = indexes.iter().find(|index| index.address.value == payer);
+                let held = Holding {
+                    position: 1,
+                    amount: Decimal::from(amount),
+                };
+                let settled = WalletIndexStore::settle(&stores, index.expect("its index"), &held);
+                assert!(settled.await.expect("settled"), "{payer}");
+            }
+        };
+        indexed
+            .instrument(crate::usecase::network_span(&regtest))
+            .await;
+        // One round fires both triggers, each queuing its payment; then each
+        // payment runs once.
+        let round = round(&state).await;
+        assert_eq!(round.status, tasks::Status::Done, "{:?}", round.reason);
+        let worker = Arc::new(Broadcast::new(state.container.clone(), db.clone()));
+        let sends = claim(&state.queue, broadcast::KIND, 2, tasks::now()).await;
+        assert_eq!(sends.len(), 2, "both payments are due");
+        for send in sends {
+            let mut task = Task::new(worker.clone(), send, Arc::new(state.queue.clone()));
+            task.run().await;
+            task.update().await.expect("its run stored");
+        }
+    };
+    worked.with_subscriber(dispatch).await;
+
+    // The entries a reader lists at `uri`, newest first.
+    let listed = async |uri: &str, host: Option<&str>, token: &str| {
+        let (status, body) = call(&router, (Method::GET, uri), host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["logs"].as_array().cloned().unwrap_or_default()
+    };
+    let events = |logs: &[Value]| -> std::collections::BTreeSet<String> {
+        let event = |log: &Value| log["target"].as_str().unwrap_or_default().to_owned();
+        logs.iter().map(event).collect()
+    };
+    // Stored once b's payment, the last one run, has an entry.
+    let of_b = super::support::until("the entries stored", || async {
+        let logs = listed("/v1/logs?limit=100", Some(B_HOST), &in_b).await;
+        let sent = events(&logs).iter().any(|event| event.starts_with("send."));
+        sent.then_some(logs.clone()).ok_or(format!("{logs:?}"))
+    })
+    .await;
+    let of_a = listed("/v1/logs?limit=100", Some(A_HOST), &in_a).await;
+    let servers = listed("/v1/logs?limit=100", None, &ours).await;
+
+    // Each organization reads what was done for its wallets and its trigger:
+    // every entry names it, none another's wallet.
+    for (org, logs, other) in [
+        ("a", &of_a, "bitcoin.regtest.pb"),
+        ("b", &of_b, "bitcoin.regtest.pa"),
+    ] {
+        let kinds = events(logs);
+        for event in ["index.leg", "trigger.fired", "send.sign.signed"] {
+            assert!(kinds.contains(event), "{org} reads its {event}: {kinds:?}");
+        }
+        assert!(
+            kinds
+                .iter()
+                .all(|event| log::TENANT.contains(&event.as_str())),
+            "{kinds:?}"
+        );
+        for log in logs {
+            assert_eq!(log["fields"]["org"], org, "{log}");
+            assert_ne!(log["wallet_id"], other, "{log}");
+        }
+    }
+    let adjusted = |logs: &[Value]| events(logs).contains("index.settle.adjusted");
+    assert!(
+        adjusted(&of_a) && !adjusted(&of_b),
+        "the settle that adjusted a's index is a's"
+    );
+    let unchanged = |logs: &[Value]| events(logs).contains("index.settle.unchanged");
+    assert!(
+        unchanged(&of_b) && !unchanged(&of_a),
+        "the settle that left b's index as it was is b's"
+    );
+    let skipped = |logs: &[Value]| events(logs).contains("trigger.skipped");
+    assert!(
+        skipped(&of_a) && !skipped(&of_b),
+        "a's trigger that picked nothing is a's"
+    );
+    let refused = |logs: &[Value]| events(logs).contains("trigger.refused");
+    assert!(
+        refused(&of_b) && !refused(&of_a),
+        "b's trigger that was refused is b's"
+    );
+    // The default organization reads the server's own: the block, the round;
+    // none of what was done for a or b.
+    let kinds = events(&servers);
+    for event in ["index.block.matched", "trigger.round.acted"] {
+        assert!(kinds.contains(event), "the server's {event}: {kinds:?}");
+    }
+    let theirs: Vec<&String> = kinds
+        .iter()
+        .filter(|event| log::TENANT.contains(&event.as_str()))
+        .collect();
+    assert!(
+        theirs.is_empty(),
+        "the default organization reads {theirs:?}"
+    );
+
+    // One slug, two triggers: each reads its own trigger's entry, which
+    // names its own payment's job; that job's entries are its own too.
+    let fired = async |host: &str, token: &str| {
+        let logs = listed("/v1/logs?trigger_id=sweep", Some(host), token).await;
+        assert_eq!(
+            events(&logs).into_iter().collect::<Vec<_>>(),
+            ["trigger.fired"]
+        );
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        logs[0]["job_id"].as_i64().expect("its payment's job")
+    };
+    let (job_a, job_b) = (fired(A_HOST, &in_a).await, fired(B_HOST, &in_b).await);
+    assert_ne!(job_a, job_b);
+    let none = listed("/v1/logs?trigger_id=sweep", None, &ours).await;
+    assert!(none.is_empty(), "{none:?}");
+    let of_job = format!("/v1/logs?job_id={job_a}");
+    let own = listed(&of_job, Some(A_HOST), &in_a).await;
+    assert!(events(&own).contains("send.sign.signed"), "{own:?}");
+    let foreign = listed(&of_job, Some(B_HOST), &in_b).await;
+    assert!(foreign.is_empty(), "b reads a's payment: {foreign:?}");
+    let of_wallet = "/v1/logs?wallet_id=bitcoin.regtest.pa";
+    let own = listed(of_wallet, Some(A_HOST), &in_a).await;
+    assert!(events(&own).contains("index.leg"), "{own:?}");
+    let foreign = listed(of_wallet, Some(B_HOST), &in_b).await;
+    assert!(foreign.is_empty(), "b reads a's wallet: {foreign:?}");
+}
+
+#[tokio::test]
+async fn the_stats_count_what_an_organization_keeps_and_the_default_one_every_block() {
+    // The newest block's stamp, on the hour: the last day of chain time
+    // ends with its hour.
+    const TIP: i64 = 1_800_000_000;
+    const HOUR: i64 = 3_600;
+
+    let (router, state, _directory) = app().await;
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    let default = OrgId::default_org();
+    member(&state.db, &default, "ops@example.com", "com.hashinbox").await;
+    let ours = session(&router, None, "ops@example.com").await;
+    // a keeps two keys (ka, and na, never indexed) and watches wa; b keeps
+    // kb; the default organization watches wd. Block 0, older than a day,
+    // pays wa. Block 1 holds t1 (ka pays kb, and its fee) and t2 (ka's,
+    // reverted), block 2 t3 (kb's), block 3 t5 (wd's) and a reward of kb's,
+    // block 4, the tip, a transaction with no leg kept. t4 (ka's) is
+    // pending; wa's balance was adjusted once, a leg of no block.
+    let stamps = [
+        TIP - 30 * HOUR,
+        TIP - 2 * HOUR,
+        TIP - 2 * HOUR + 60,
+        TIP - HOUR,
+        TIP,
+    ];
+    let blocks = stamps.iter().enumerate().map(|(position, stamp)| {
+        format!(
+            "('bitcoin.regtest.0{position}','bitcoin','regtest',{position},{position},\
+             x'0{position}',{stamp})"
+        )
+    });
+    let blocks = blocks.collect::<Vec<_>>().join(",");
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&super::support::db::blobs(&format!(
+        "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret, tags) VALUES
+          ('bitcoin.regtest.ka','a','bitcoin','regtest','ka','secp256k1',x'01','[\"cold\",\"hot\"]'),
+          ('bitcoin.regtest.na','a','bitcoin','regtest','na','secp256k1',x'02','[]'),
+          ('bitcoin.regtest.wa','a','bitcoin','regtest','wa',NULL,NULL,'[\"hot\"]'),
+          ('bitcoin.regtest.kb','b','bitcoin','regtest','kb','secp256k1',x'03','[\"hot\"]'),
+          ('bitcoin.regtest.wd','default','bitcoin','regtest','wd',NULL,NULL,'[]');
+         INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday, indexed_at,
+           state) VALUES
+          ('bitcoin.regtest.ka.native','bitcoin.regtest.ka','native',0,0,0,0),
+          ('bitcoin.regtest.ka.tok','bitcoin.regtest.ka','tok',0,0,0,0),
+          ('bitcoin.regtest.wa.native','bitcoin.regtest.wa','native',0,0,0,0),
+          ('bitcoin.regtest.kb.native','bitcoin.regtest.kb','native',0,0,0,0),
+          ('bitcoin.regtest.wd.native','bitcoin.regtest.wd','native',0,0,0,0);
+         INSERT INTO block (id, chain, network, position, height, hash, timestamp) VALUES
+          {blocks};
+         INSERT INTO \"transaction\" (id, block, chain, network, txid, \"order\", state, bytes,
+           broadcasted_at, position) VALUES
+          ('bitcoin.regtest.t0','bitcoin.regtest.00','bitcoin','regtest','t0',0,1,x'00',NULL,0),
+          ('bitcoin.regtest.t1','bitcoin.regtest.01','bitcoin','regtest','t1',0,1,x'00',NULL,1),
+          ('bitcoin.regtest.t2','bitcoin.regtest.01','bitcoin','regtest','t2',1,2,x'00',NULL,1),
+          ('bitcoin.regtest.t3','bitcoin.regtest.02','bitcoin','regtest','t3',0,1,x'00',NULL,2),
+          ('bitcoin.regtest.t5','bitcoin.regtest.03','bitcoin','regtest','t5',0,1,x'00',NULL,3),
+          ('bitcoin.regtest.t6','bitcoin.regtest.04','bitcoin','regtest','t6',0,1,x'00',NULL,4),
+          ('bitcoin.regtest.t4',NULL,'bitcoin','regtest','t4',NULL,0,x'00',1000,NULL);
+         INSERT INTO leg (id, block, \"transaction\", leg_index, kind, address, asset, amount,
+           wallet_index_id, position, seq, total, total_received, total_sent) VALUES
+          ('bitcoin.regtest.t0.0','bitcoin.regtest.00','bitcoin.regtest.t0',0,0,'wa','native',
+            '9','bitcoin.regtest.wa.native',0,1,'9','9','0'),
+          ('bitcoin.regtest.t1.0','bitcoin.regtest.01','bitcoin.regtest.t1',0,1,'ka','native',
+            '5','bitcoin.regtest.ka.native',1,1,'-5','0','5'),
+          ('bitcoin.regtest.t1.1','bitcoin.regtest.01','bitcoin.regtest.t1',1,0,'kb','native',
+            '5','bitcoin.regtest.kb.native',1,1,'5','5','0'),
+          ('bitcoin.regtest.t1.2','bitcoin.regtest.01','bitcoin.regtest.t1',2,4,'ka','native',
+            '1','bitcoin.regtest.ka.native',1,2,'-6','0','6'),
+          ('bitcoin.regtest.t2.0','bitcoin.regtest.01','bitcoin.regtest.t2',0,1,'ka','tok',
+            '2','bitcoin.regtest.ka.tok',1,1,'-2','0','2'),
+          ('bitcoin.regtest.t3.0','bitcoin.regtest.02','bitcoin.regtest.t3',0,0,'kb','native',
+            '1','bitcoin.regtest.kb.native',2,2,'6','6','0'),
+          ('bitcoin.regtest.t5.0','bitcoin.regtest.03','bitcoin.regtest.t5',0,0,'wd','native',
+            '4','bitcoin.regtest.wd.native',3,1,'4','4','0'),
+          ('bitcoin.regtest.t4.0',NULL,'bitcoin.regtest.t4',0,1,'ka','native',
+            '3','bitcoin.regtest.ka.native',NULL,NULL,NULL,NULL,NULL),
+          ('bitcoin.regtest.r3.0','bitcoin.regtest.03',NULL,0,5,'kb','native',
+            '1','bitcoin.regtest.kb.native',3,3,'7','7','0'),
+          ('bitcoin.regtest.wa.a0',NULL,NULL,0,6,'wa','native',
+            '2','bitcoin.regtest.wa.native',0,2,'11','9','0');"
+    )))
+    .await
+    .expect("seeded");
+    drop(conn);
+    // a keeps two triggers, one of them paused; b one, of the same slug. a's
+    // ran twice in the last day and once before it, b's once.
+    let index = |name: &str| format!("bitcoin.regtest.{name}.native");
+    let (of_a, of_b) = (index("ka"), index("kb"));
+    let create = (Method::POST, "/v1/triggers");
+    let two = json!({"triggers": [pays("one", &of_a, &of_a), pays("two", &of_a, &of_a)]});
+    let (status, body) = call(
+        &router,
+        create.clone(),
+        Some(A_HOST),
+        Some(&in_a),
+        Some(two),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let one = json!({"triggers": [pays("one", &of_b, &of_b)]});
+    let (status, body) = call(&router, create, Some(B_HOST), Some(&in_b), Some(one)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut paused = pays("two", &of_a, &of_a);
+    let fields = paused.as_object_mut().expect("an object");
+    fields.remove("id");
+    fields.insert("enabled".to_owned(), json!(false));
+    let uri = (Method::PUT, "/v1/triggers/two");
+    let (status, body) = call(&router, uri, Some(A_HOST), Some(&in_a), Some(paused)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = i64::try_from(tasks::now()).expect("a time");
+    let (lately, long_ago) = (now - 60_000, now - 30 * HOUR * 1_000);
+    let mut conn = state.db.conn().await.expect("a connection");
+    conn.batch_execute(&format!(
+        "INSERT INTO trigger_run (org_id, id, \"trigger\", started_at, jobs, stats) VALUES
+          ('a','one.{now}','one',{now},'[]','{{}}'),
+          ('a','one.{lately}','one',{lately},'[]','{{}}'),
+          ('a','one.{long_ago}','one',{long_ago},'[]','{{}}'),
+          ('b','one.{now}','one',{now},'[]','{{}}')"
+    ))
+    .await
+    .expect("runs");
+    drop(conn);
+
+    let stats = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/stats");
+        let (status, body) = call(&router, uri, host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    // Its counts, in the order named.
+    let counts = |stats: &Value| {
+        let named = [
+            "wallets",
+            "addresses",
+            "tags",
+            "blocks",
+            "transactions",
+            "reverted",
+            "pending",
+            "movements",
+            "triggers",
+            "enabled",
+        ];
+        named.map(|count| stats[count].as_u64().expect("a count"))
+    };
+    // The hours of its last day of chain time that hold anything, as (hours
+    // before the tip's, blocks, transactions).
+    let chain = |stats: &Value| -> Vec<(i64, u64, u64)> {
+        let hours = stats["chain"].as_array().expect("hours");
+        assert_eq!(hours.len(), 24, "{hours:?}");
+        assert_eq!(hours[23]["start"], TIP, "the tip's hour, whoever reads");
+        let held = hours.iter().filter_map(|hour| {
+            let before = (TIP - hour["start"].as_i64()?) / HOUR;
+            let (blocks, transactions) = (hour["blocks"].as_u64()?, hour["transactions"].as_u64()?);
+            (blocks + transactions > 0).then_some((before, blocks, transactions))
+        });
+        held.collect()
+    };
+    // The runs of its last day of this server's time.
+    let runs = |stats: &Value| -> u64 {
+        let hours = stats["server"].as_array().expect("hours");
+        hours.iter().filter_map(|hour| hour["runs"].as_u64()).sum()
+    };
+
+    // a: its two keys, its two indexed addresses (ka's two indexes are one),
+    // its three tags; the two blocks its wallets moved in, of the five; its
+    // three mined transactions (t1 once, whatever its legs), one reverted,
+    // one pending; its six legs, the adjustment one of them; its triggers
+    // and their runs.
+    let of_a = stats(Some(A_HOST), &in_a).await;
+    assert_eq!(counts(&of_a), [2, 2, 3, 2, 3, 1, 1, 6, 2, 1], "{of_a}");
+    assert_eq!(chain(&of_a), [(2, 1, 2)], "{of_a}");
+    assert_eq!(runs(&of_a), 2, "{of_a}");
+    // b: t1 is b's too, by its own leg; block 3 by its reward, a leg of no
+    // transaction.
+    let of_b = stats(Some(B_HOST), &in_b).await;
+    assert_eq!(counts(&of_b), [1, 1, 1, 3, 2, 0, 0, 3, 1, 1], "{of_b}");
+    assert_eq!(chain(&of_b), [(2, 2, 2), (1, 1, 0)], "{of_b}");
+    assert_eq!(runs(&of_b), 1, "{of_b}");
+    // The default organization, which runs the server: every block and
+    // every transaction kept (also the one no wallet has a leg of), and of
+    // the rest what is its own.
+    let of_ours = stats(None, &ours).await;
+    assert_eq!(
+        counts(&of_ours),
+        [0, 1, 0, 5, 6, 1, 1, 1, 0, 0],
+        "{of_ours}"
+    );
+    assert_eq!(
+        chain(&of_ours),
+        [(2, 2, 3), (1, 1, 1), (0, 1, 1)],
+        "{of_ours}"
+    );
+    assert_eq!(runs(&of_ours), 0, "{of_ours}");
+
+    // Read as one organization alone, the default one counts the block and
+    // the transaction its wallet moved in, as any other does.
+    let alone = Visibility::Org(default);
+    let read = dsql::with_conn(&state.db, async |c| {
+        crate::usecase::stats::read(c, &alone).await
+    });
+    let read = read.await.expect("the stats");
+    assert_eq!((read.blocks, read.transactions, read.movements), (1, 1, 1));
+    let blocks: u64 = read.chain.iter().map(|hour| hour.blocks).sum();
+    let transactions: u64 = read.chain.iter().map(|hour| hour.transactions).sum();
+    assert_eq!((blocks, transactions), (1, 1), "each in its hour");
+}
+
+#[tokio::test]
+async fn a_job_is_read_by_its_payments_organization_and_the_servers_by_the_default_one() {
+    let (router, state, _directory) = app().await;
+    let default = OrgId::default_org();
+    member(&state.db, &default, "ops@example.com", "com.hashinbox").await;
+    let ours = session(&router, None, "ops@example.com").await;
+    let now = tasks::now();
+    // A job row: its id, topic, kind and status; every one written now.
+    let job = |id: u64, topic: &str, kind: &str, status: u8| {
+        let address = topic.rsplit('.').next().unwrap_or_default();
+        format!(
+            "({id},'{topic}','{kind}',{status},0,1,\
+             '{{\"chain\":\"bitcoin\",\"network\":\"regtest\",\"address\":\"{address}\"}}',\
+             {now},{now})"
+        )
+    };
+    let queued = async |jobs: &[String]| {
+        let mut conn = state.db.conn().await.expect("a connection");
+        let rows = jobs.join(",");
+        conn.batch_execute(&format!(
+            "INSERT INTO q (id, topic, kind, status, run_at, attempts, input, created_at,
+               updated_at) VALUES {rows}"
+        ))
+        .await
+        .expect("queued");
+    };
+    // The ids a reader lists with `query`, page by page.
+    let listed = async |host: Option<&str>, token: &str, query: &str| -> Vec<u64> {
+        let (mut ids, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let uri = format!("/v1/jobs?{query}{cursor}");
+            let (status, page) = call(&router, (Method::GET, &uri), host, Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            for job in page["jobs"].as_array().expect("jobs") {
+                let id = job["id"].as_str().expect("an id");
+                ids.push(id.parse().expect("a number"));
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return ids,
+            }
+        }
+    };
+    // Its job counts: pending, running, succeeded, failed; and those that
+    // succeeded and failed in its last day, hour by hour, summed.
+    let counted = async |host: Option<&str>, token: &str| {
+        let uri = (Method::GET, "/v1/stats");
+        let (status, stats) = call(&router, uri, host, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{stats}");
+        let jobs = ["pending", "running", "succeeded", "failed"];
+        let jobs = jobs.map(|state| stats["jobs"][state].as_u64().expect("a count"));
+        let hours = stats["server"].as_array().expect("hours");
+        let lately = ["succeeded", "failed"].map(|state| -> u64 {
+            let counts = hours.iter().filter_map(|hour| hour[state].as_u64());
+            counts.sum()
+        });
+        (jobs, lately)
+    };
+
+    // The default organization alone on its server: a payment from its
+    // wallet pd, the server's index job, and a payment from a wallet no one
+    // keeps. It reads every job, as before organizations.
+    state
+        .db
+        .conn()
+        .await
+        .expect("a connection")
+        .batch_execute(
+            "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+              ('bitcoin.regtest.pd','default','bitcoin','regtest','pd')",
+        )
+        .await
+        .expect("a wallet");
+    queued(&[
+        job(904, "bitcoin:regtest.pd", "broadcast", 2),
+        job(905, "bitcoin:regtest", "index", 2),
+        job(907, "bitcoin:regtest.gone", "broadcast", 2),
+    ])
+    .await;
+    assert_eq!(listed(None, &ours, "").await, [907, 905, 904]);
+    assert_eq!(counted(None, &ours).await, ([0, 0, 3, 0], [3, 0]));
+
+    // Two more organizations. a pays from pa (done) and pa2 (failed), b from
+    // pb (pending). One more job of the server's, whose topic names a's
+    // wallet all the same.
+    let (in_a, in_b) = two_roots(&router, &state.db).await;
+    state
+        .db
+        .conn()
+        .await
+        .expect("a connection")
+        .batch_execute(
+            "INSERT INTO wallet (id, org_id, chain, network, address) VALUES
+              ('bitcoin.regtest.pa','a','bitcoin','regtest','pa'),
+              ('bitcoin.regtest.pa2','a','bitcoin','regtest','pa2'),
+              ('bitcoin.regtest.pb','b','bitcoin','regtest','pb')",
+        )
+        .await
+        .expect("wallets");
+    queued(&[
+        job(901, "bitcoin:regtest.pa", "broadcast", 2),
+        job(902, "bitcoin:regtest.pa2", "broadcast", 3),
+        job(903, "bitcoin:regtest.pb", "broadcast", 0),
+        job(906, "bitcoin:regtest.pa", "index", 2),
+    ])
+    .await;
+    let (a, b) = (Some(A_HOST), Some(B_HOST));
+
+    // Each lists its own payments, whatever it filters by; never the
+    // server's jobs.
+    for (query, of_a, of_b) in [
+        ("", &[902, 901][..], &[903][..]),
+        ("limit=1", &[902, 901], &[903]),
+        ("kind=broadcast", &[902, 901], &[903]),
+        ("kind=index", &[], &[]),
+        ("state=failed", &[902], &[]),
+        ("state=pending", &[], &[903]),
+        ("chain=bitcoin&network=regtest", &[902, 901], &[903]),
+    ] {
+        assert_eq!(listed(a, &in_a, query).await, of_a, "a: {query}");
+        assert_eq!(listed(b, &in_b, query).await, of_b, "b: {query}");
+    }
+    // The default organization: the server's jobs and its own payment. No
+    // longer the payment of no one's wallet: it could be another's.
+    assert_eq!(listed(None, &ours, "").await, [906, 905, 904]);
+    assert_eq!(listed(None, &ours, "kind=broadcast").await, [904]);
+
+    // One job: another organization's, the server's, no one's and one that
+    // never was are the same answer.
+    let read = async |host: Option<&str>, token: &str, id: u64| {
+        let uri = format!("/v1/jobs/{id}");
+        call(&router, (Method::GET, &uri), host, Some(token), None).await
+    };
+    let (status, own) = read(a, &in_a, 901).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["input"]["address"], "pa", "{own}");
+    let unknown = read(a, &in_a, 999).await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+    for id in [903, 904, 905, 906, 907] {
+        assert_eq!(read(a, &in_a, id).await, unknown, "job {id} for a");
+    }
+    for id in [901, 902, 904, 905] {
+        assert_eq!(read(b, &in_b, id).await, unknown, "job {id} for b");
+    }
+    for (id, status) in [
+        (904, StatusCode::OK),
+        (905, StatusCode::OK),
+        (906, StatusCode::OK),
+        (901, StatusCode::NOT_FOUND),
+        (903, StatusCode::NOT_FOUND),
+        (907, StatusCode::NOT_FOUND),
+    ] {
+        let (answered, body) = read(None, &ours, id).await;
+        assert_eq!(
+            answered, status,
+            "job {id} for the default organization: {body}"
+        );
+    }
+
+    // The stats count the same jobs.
+    assert_eq!(counted(a, &in_a).await, ([0, 0, 1, 1], [1, 1]));
+    assert_eq!(counted(b, &in_b).await, ([1, 0, 0, 0], [0, 0]));
+    assert_eq!(counted(None, &ours).await, ([0, 0, 3, 0], [3, 0]));
+}
+
+/// The routes no organization is resolved for: they stand outside its
+/// middleware.
+const OUTSIDE: [&str; 2] = ["GET /health", "GET /openapi.json"];
+
+/// The routes that read and write what every organization shares: the
+/// server's networks, nodes, routes, blocks, markets and assets, and the
+/// log's message templates.
+const SHARED: [&str; 19] = [
+    "GET /v1/assets",
+    "GET /v1/logs/messages",
+    "GET /v1/markets",
+    "PATCH /v1/markets/{name}",
+    "GET /v1/markets/{name}/candles",
+    "GET /v1/networks",
+    "POST /v1/networks",
+    "POST /v1/networks/endpoints",
+    "GET /v1/networks/{chain}/{network}/blocks",
+    "GET /v1/networks/{chain}/{network}/blocks/{position}",
+    "GET /v1/networks/{chain}/{network}/endpoints",
+    "POST /v1/networks/{chain}/{network}/endpoints",
+    "PUT /v1/networks/{chain}/{network}/endpoints",
+    "POST /v1/networks/{chain}/{network}/endpoints/test",
+    "DELETE /v1/networks/{chain}/{network}/endpoints/{id}",
+    "GET /v1/networks/{chain}/{network}/endpoints/{id}/failures",
+    "PUT /v1/networks/{chain}/{network}/endpoints/{id}/state",
+    "GET /v1/networks/{chain}/{network}/routes",
+    "PUT /v1/networks/{chain}/{network}/routes",
+];
+
+/// The routes that answer with the request's organization's own: by its id,
+/// or by its session, which is one organization's.
+const OWN: [&str; 44] = [
+    "GET /v1/jobs",
+    "GET /v1/jobs/{id}",
+    "GET /v1/logs",
+    "GET /v1/logs/stream",
+    "GET /v1/logs/targets",
+    "GET /v1/networks/{chain}/{network}/blocks/{position}/transactions",
+    "GET /v1/networks/{chain}/{network}/transactions",
+    "DELETE /v1/session",
+    "GET /v1/session",
+    "POST /v1/session",
+    "GET /v1/settings",
+    "PUT /v1/settings/{key}",
+    "GET /v1/stats",
+    "GET /v1/triggers",
+    "POST /v1/triggers",
+    "DELETE /v1/triggers/{id}",
+    "GET /v1/triggers/{id}",
+    "PUT /v1/triggers/{id}",
+    "GET /v1/triggers/{id}/runs",
+    "GET /v1/user",
+    "PUT /v1/user",
+    "DELETE /v1/user/2fa",
+    "POST /v1/user/2fa",
+    "POST /v1/user/2fa/confirm",
+    "GET /v1/user/keys",
+    "POST /v1/user/keys",
+    "DELETE /v1/user/keys/{id}",
+    "POST /v1/user/keys/{id}/rotate",
+    "GET /v1/users",
+    "POST /v1/users",
+    "PATCH /v1/users/{id}",
+    "GET /v1/version",
+    "GET /v1/wallets",
+    "POST /v1/wallets",
+    "GET /v1/wallets/tags",
+    "GET /v1/wallets/{id}",
+    "POST /v1/wallets/{id}/indexes",
+    "DELETE /v1/wallets/{id}/indexes/{asset}",
+    "PATCH /v1/wallets/{id}/indexes/{asset}",
+    "GET /v1/wallets/{id}/indexes/{asset}/legs",
+    "POST /v1/wallets/{id}/indexes/{asset}/reconcile",
+    "DELETE /v1/wallets/{id}/tags/{tag}",
+    "PUT /v1/wallets/{id}/tags/{tag}",
+    "POST /v1/wallets/{id}/transactions",
+];
+
+/// A new route is put in one of the three lists on purpose, by its method
+/// and path. The lists say where a route belongs; that it reads no more is
+/// each route's own test, above.
+#[test]
+fn every_route_is_outside_shared_or_an_organizations_own() {
+    let document = serde_json::to_value(api::openapi()).expect("the document");
+    let paths = document["paths"].as_object().expect("paths");
+    let mut routes = std::collections::BTreeSet::new();
+    for (path, item) in paths {
+        for method in item.as_object().expect("a path item").keys() {
+            routes.insert(format!("{} {path}", method.to_uppercase()));
+        }
+    }
+    let listed = [&OUTSIDE[..], &SHARED[..], &OWN[..]].concat();
+    let once: std::collections::BTreeSet<String> =
+        listed.iter().map(|route| (*route).to_owned()).collect();
+    assert_eq!(once.len(), listed.len(), "each in one list, once");
+    assert_eq!(once, routes);
 }
