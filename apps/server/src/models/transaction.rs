@@ -479,10 +479,13 @@ pub(crate) mod db {
         let reverted = transactions::block
             .is_not_null()
             .and(transactions::state.eq(2));
-        let mut read = transactions::table.into_boxed();
-        if let Visibility::Org(org) = visibility {
-            read = read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)));
-        }
+        let read = transactions::table.into_boxed();
+        let read = match visibility {
+            Visibility::OrgAndSystem(_) => read,
+            Visibility::Org(org) => {
+                read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)))
+            }
+        };
         let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = read
             .select((
                 count(transactions::block),
@@ -503,7 +506,7 @@ pub(crate) mod db {
         since: i64,
     ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
-        let mut read = transactions::table
+        let read = transactions::table
             .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
@@ -514,9 +517,12 @@ pub(crate) mod db {
                 diesel::dsl::count_star(),
             ))
             .into_boxed();
-        if let Visibility::Org(org) = visibility {
-            read = read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)));
-        }
+        let read = match visibility {
+            Visibility::OrgAndSystem(_) => read,
+            Visibility::Org(org) => {
+                read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)))
+            }
+        };
         read.load(conn).await
     }
 
