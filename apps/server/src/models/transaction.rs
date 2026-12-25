@@ -503,31 +503,21 @@ pub(crate) mod db {
         since: i64,
     ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
-        // One statement, read with or without `$of`, a filter: a grouped
-        // statement cannot be boxed to add one.
-        macro_rules! by_hour {
-            ($($of:expr)?) => {
-                transactions::table
-                    .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
-                    $(.filter($of))?
-                    .filter(block::timestamp.ge(since))
-                    .group_by(diesel::dsl::sql::<BigInt>("hour"))
-                    .select((
-                        diesel::dsl::sql::<BigInt>("(block.timestamp - ")
-                            .bind::<BigInt, _>(since)
-                            .sql(") / 3600 AS hour"),
-                        diesel::dsl::count_star(),
-                    ))
-                    .load(conn)
-                    .await
-            };
+        let mut read = transactions::table
+            .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
+            .filter(block::timestamp.ge(since))
+            .group_by(diesel::dsl::sql::<BigInt>("hour"))
+            .select((
+                diesel::dsl::sql::<BigInt>("(block.timestamp - ")
+                    .bind::<BigInt, _>(since)
+                    .sql(") / 3600 AS hour"),
+                diesel::dsl::count_star(),
+            ))
+            .into_boxed();
+        if let Visibility::Org(org) = visibility {
+            read = read.filter(transactions::id.nullable().eq_any(of_legs_of!(org)));
         }
-        match visibility {
-            Visibility::OrgAndSystem(_) => by_hour!(),
-            Visibility::Org(org) => {
-                by_hour!(transactions::id.nullable().eq_any(of_legs_of!(org)))
-            }
-        }
+        read.load(conn).await
     }
 
     /// Whether transaction `transaction_with_legs.id` in hand holds a leg of
