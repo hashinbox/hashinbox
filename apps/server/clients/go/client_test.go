@@ -65,7 +65,7 @@ func TestDoFillsThePathQueryBodyAndBearer(t *testing.T) {
 		switch r.URL.Path {
 		case "/openapi.json":
 			answer(w, 200, `{"openapi":"3.1.0"}`)
-		case "/v1/wallets":
+		case "/api/org/wallets":
 			answer(w, 200, `{"wallets":[],"next_cursor":null}`)
 		default:
 			answer(w, 201, `{"asset":"native"}`)
@@ -91,8 +91,8 @@ func TestDoFillsThePathQueryBodyAndBearer(t *testing.T) {
 		t.Fatal(string(document.Value), err)
 	}
 	want := []string{
-		`POST /v1/wallets/a%20b%2Fc/indexes {"asset":"native","start":7}`,
-		`GET /v1/wallets?cursor=x%26y&limit=5`,
+		`POST /api/org/wallets/a%20b%2Fc/indexes {"asset":"native","start":7}`,
+		`GET /api/org/wallets?cursor=x%26y&limit=5`,
 		`GET /openapi.json`,
 	}
 	if fmt.Sprint(seen.requests) != fmt.Sprint(want) {
@@ -108,7 +108,7 @@ func TestDoFillsThePathQueryBodyAndBearer(t *testing.T) {
 func TestDoMapsTheErrorBody(t *testing.T) {
 	server, _ := serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
 		if n == 1 {
-			answer(w, 403, `{"kind":"permission_denied","message":"no","reason":"missing_scope","details":{"metadata":{"scope":"com.hashinbox.wallets:read"}}}`)
+			answer(w, 403, `{"kind":"permission_denied","message":"no","reason":"missing_scope","details":{"metadata":{"scope":"com.hashinbox.org.wallets:read"}}}`)
 			return
 		}
 		answer(w, 503, `{"status":"down"}`)
@@ -117,7 +117,7 @@ func TestDoMapsTheErrorBody(t *testing.T) {
 	_, err := WalletsList(context.Background(), client, WalletsListRequest{})
 	var api *APIError
 	if !errors.As(err, &api) || api.Status != 403 || api.Kind != KindPermissionDenied || api.Message != "no" ||
-		api.Details.Metadata["scope"] != "com.hashinbox.wallets:read" || WrapError(err, KindUnknown).Reason != ReasonMissingScope {
+		api.Details.Metadata["scope"] != "com.hashinbox.org.wallets:read" || WrapError(err, KindUnknown).Reason != ReasonMissingScope {
 		t.Fatalf("%#v", err)
 	}
 	_, err = WalletsList(context.Background(), client, WalletsListRequest{})
@@ -429,9 +429,9 @@ func TestLoginSendsNoBearerAndKeepsTheSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		`POST /v1/session {"email":"a@b","password":"p"}`,
-		`POST /v1/session {"email":"a@b","password":"p"}`,
-		`DELETE /v1/session?all=true`,
+		`POST /api/session {"email":"a@b","password":"p"}`,
+		`POST /api/session {"email":"a@b","password":"p"}`,
+		`DELETE /api/session?all=true`,
 	}
 	if fmt.Sprint(seen.requests) != fmt.Sprint(want) || seen.bearers[0] != "" || seen.bearers[1] != "" ||
 		seen.bearers[2] != user.Token {
@@ -543,7 +543,7 @@ func TestALoginsTOTPRequiredAsksTooItsWrongPasswordJustReturns(t *testing.T) {
 		t.Fatal(created, err)
 	}
 	if fmt.Sprint(seen.bearers[:2]) != "[ ]" || fmt.Sprint(seen.totps[:2]) != "[ 123456]" ||
-		seen.requests[1] != `POST /v1/session {"email":"a@b","password":"p"}` {
+		seen.requests[1] != `POST /api/session {"email":"a@b","password":"p"}` {
 		t.Fatal(seen.bearers, seen.totps, seen.requests)
 	}
 	if _, err := SessionCreate(context.Background(), client, login); WrapError(err, KindUnknown).Reason != ReasonWrongCredentials {

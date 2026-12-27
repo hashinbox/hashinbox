@@ -10,17 +10,17 @@ namespace Hashinbox;
  * What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
  */
 const DEPENDS = [
-    'com.hashinbox.networks.endpoints' => ['com.hashinbox.networks:read'],
-    'com.hashinbox.networks.routes' => ['com.hashinbox.networks.endpoints:read'],
-    'com.hashinbox.networks.transactions' => ['com.hashinbox.networks:read'],
-    'com.hashinbox.triggers' => ['com.hashinbox.wallets'],
-    'com.hashinbox.wallets' => ['com.hashinbox.jobs'],
+    'com.hashinbox.org.networks.endpoints' => ['com.hashinbox.org.networks:read'],
+    'com.hashinbox.org.networks.routes' => ['com.hashinbox.org.networks.endpoints:read'],
+    'com.hashinbox.org.networks.transactions' => ['com.hashinbox.org.networks:read'],
+    'com.hashinbox.org.triggers' => ['com.hashinbox.org.wallets'],
+    'com.hashinbox.org.wallets' => ['com.hashinbox.org.jobs'],
 ];
 
 /**
- * `GET /v1/assets`.
+ * `GET /api/org/assets`.
  */
-const ASSETS_LIST = new Operation(id: 'assets_list', method: 'GET', path: '/v1/assets', templates: []);
+const ASSETS_LIST = new Operation(id: 'assets_list', method: 'GET', path: '/api/org/assets', templates: []);
 
 /**
  * The input of `assetsList`.
@@ -49,7 +49,7 @@ final readonly class AssetsListRequest implements Request
 }
 
 /**
- * List every configured asset: `GET /v1/assets`.
+ * List every configured asset: `GET /api/org/assets`.
  *
  * Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.
  */
@@ -59,13 +59,72 @@ function assetsList(Client $client, AssetsListRequest $request = new AssetsListR
 }
 
 /**
- * `DELETE /v1/user/keys/{id}`.
+ * `GET /api/users`.
+ */
+const ALL_USERS_LIST = new Operation(
+    id: 'all_users_list',
+    method: 'GET',
+    path: '/api/users',
+    templates: ['com.hashinbox.users:read'],
+);
+
+/**
+ * The input of `allUsersList`.
+ */
+final readonly class AllUsersListRequest implements Request
+{
+    /**
+     * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
+     * @param ?int $limit Page size, 1 to 500.
+     */
+    public function __construct(public ?string $cursor = null, public ?int $limit = null) {}
+
+    public function operation(): Operation
+    {
+        return ALL_USERS_LIST;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->cursor !== null) {
+            $pairs[] = ['cursor', $this->cursor];
+        }
+        if ($this->limit !== null) {
+            $pairs[] = ['limit', (string) $this->limit];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List every user: `GET /api/users`.
+ *
+ * Every user of every organization, or of none, a page in id order; never a password or a secret.
+ */
+function allUsersList(Client $client, AllUsersListRequest $request = new AllUsersListRequest()): UserList
+{
+    return UserList::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `DELETE /api/org/keys/{id}`.
  */
 const KEY_REVOKE = new Operation(
     id: 'key_revoke',
     method: 'DELETE',
-    path: '/v1/user/keys/{id}',
-    templates: ['com.hashinbox.users.keys'],
+    path: '/api/org/keys/{id}',
+    templates: ['com.hashinbox.org.keys'],
 );
 
 /**
@@ -100,7 +159,7 @@ final readonly class KeyRevokeRequest implements Request
 }
 
 /**
- * Revoke a key: `DELETE /v1/user/keys/{id}`.
+ * Revoke a key: `DELETE /api/org/keys/{id}`.
  *
  * Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
  */
@@ -110,13 +169,13 @@ function keyRevoke(Client $client, KeyRevokeRequest $request): void
 }
 
 /**
- * `POST /v1/user/keys/{id}/rotate`.
+ * `POST /api/org/keys/{id}/rotate`.
  */
 const KEY_ROTATE = new Operation(
     id: 'key_rotate',
     method: 'POST',
-    path: '/v1/user/keys/{id}/rotate',
-    templates: ['com.hashinbox.users.keys'],
+    path: '/api/org/keys/{id}/rotate',
+    templates: ['com.hashinbox.org.keys'],
 );
 
 /**
@@ -151,7 +210,7 @@ final readonly class KeyRotateRequest implements Request
 }
 
 /**
- * Rotate a key's sessions: `POST /v1/user/keys/{id}/rotate`.
+ * Rotate a key's sessions: `POST /api/org/keys/{id}/rotate`.
  *
  * Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.
  */
@@ -161,13 +220,13 @@ function keyRotate(Client $client, KeyRotateRequest $request): UserKey
 }
 
 /**
- * `POST /v1/user/keys`.
+ * `POST /api/org/keys`.
  */
 const KEYS_CREATE = new Operation(
     id: 'keys_create',
     method: 'POST',
-    path: '/v1/user/keys',
-    templates: ['com.hashinbox.users.keys'],
+    path: '/api/org/keys',
+    templates: ['com.hashinbox.org.keys'],
 );
 
 /**
@@ -199,7 +258,7 @@ final readonly class KeysCreateRequest implements Request
 }
 
 /**
- * Create a key: `POST /v1/user/keys`.
+ * Create a key: `POST /api/org/keys`.
  *
  * A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.
  */
@@ -209,13 +268,13 @@ function keysCreate(Client $client, KeysCreateRequest $request): CreatedKey
 }
 
 /**
- * `GET /v1/user/keys`.
+ * `GET /api/org/keys`.
  */
 const KEYS_LIST = new Operation(
     id: 'keys_list',
     method: 'GET',
-    path: '/v1/user/keys',
-    templates: ['com.hashinbox.users.keys:read'],
+    path: '/api/org/keys',
+    templates: ['com.hashinbox.org.keys:read'],
 );
 
 /**
@@ -258,7 +317,7 @@ final readonly class KeysListRequest implements Request
 }
 
 /**
- * List the keys: `GET /v1/user/keys`.
+ * List the keys: `GET /api/org/keys`.
  *
  * The caller's user's keys, revoked ones too, a page in id order; never a secret.
  */
@@ -268,9 +327,52 @@ function keysList(Client $client, KeysListRequest $request = new KeysListRequest
 }
 
 /**
- * `GET /v1/user`.
+ * `GET /api/org`.
  */
-const OWN_USER_GET = new Operation(id: 'own_user_get', method: 'GET', path: '/v1/user', templates: []);
+const ORGANIZATION_GET = new Operation(id: 'organization_get', method: 'GET', path: '/api/org', templates: []);
+
+/**
+ * The input of `organizationGet`.
+ */
+final readonly class OrganizationGetRequest implements Request
+{
+    public function operation(): Operation
+    {
+        return ORGANIZATION_GET;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Read the organization: `GET /api/org`.
+ *
+ * Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).
+ */
+function organizationGet(
+    Client $client,
+    OrganizationGetRequest $request = new OrganizationGetRequest(),
+): OrganizationRead {
+    return OrganizationRead::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/user`.
+ */
+const OWN_USER_GET = new Operation(id: 'own_user_get', method: 'GET', path: '/api/user', templates: []);
 
 /**
  * The input of `ownUserGet`.
@@ -299,9 +401,9 @@ final readonly class OwnUserGetRequest implements Request
 }
 
 /**
- * Read the logged-in user: `GET /v1/user`.
+ * Read the logged-in user: `GET /api/user`.
  *
- * The caller's user, its scopes and its two-factor; the calling key too, when a key calls.
+ * The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.
  */
 function ownUserGet(Client $client, OwnUserGetRequest $request = new OwnUserGetRequest()): UserRead
 {
@@ -309,9 +411,9 @@ function ownUserGet(Client $client, OwnUserGetRequest $request = new OwnUserGetR
 }
 
 /**
- * `PUT /v1/user`.
+ * `PUT /api/user`.
  */
-const OWN_USER_UPDATE = new Operation(id: 'own_user_update', method: 'PUT', path: '/v1/user', templates: []);
+const OWN_USER_UPDATE = new Operation(id: 'own_user_update', method: 'PUT', path: '/api/user', templates: []);
 
 /**
  * The input of `ownUserUpdate`.
@@ -342,9 +444,9 @@ final readonly class OwnUserUpdateRequest implements Request
 }
 
 /**
- * Change the logged-in user's password: `PUT /v1/user`.
+ * Change the logged-in user's password: `PUT /api/user`.
  *
- * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.
+ * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
  */
 function ownUserUpdate(Client $client, OwnUserUpdateRequest $request): IssuedSession
 {
@@ -352,9 +454,100 @@ function ownUserUpdate(Client $client, OwnUserUpdateRequest $request): IssuedSes
 }
 
 /**
- * `POST /v1/session`.
+ * `DELETE /api/user/recovery`.
  */
-const SESSION_CREATE = new Operation(id: 'session_create', method: 'POST', path: '/v1/session', templates: []);
+const RECOVERY_DELETE = new Operation(
+    id: 'recovery_delete',
+    method: 'DELETE',
+    path: '/api/user/recovery',
+    templates: [],
+);
+
+/**
+ * The input of `recoveryDelete`.
+ */
+final readonly class RecoveryDeleteRequest implements Request
+{
+    public function __construct(public RecoveryProof $body) {}
+
+    public function operation(): Operation
+    {
+        return RECOVERY_DELETE;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Remove the logged-in user's recovery passphrase: `DELETE /api/user/recovery`.
+ *
+ * The words log in no more; sessions stay. Asks for the current password or the current words.
+ */
+function recoveryDelete(Client $client, RecoveryDeleteRequest $request): void
+{
+    $client->send($request);
+}
+
+/**
+ * `PUT /api/user/recovery`.
+ */
+const RECOVERY_UPDATE = new Operation(id: 'recovery_update', method: 'PUT', path: '/api/user/recovery', templates: []);
+
+/**
+ * The input of `recoveryUpdate`.
+ */
+final readonly class RecoveryUpdateRequest implements Request
+{
+    public function __construct(public WriteRecoveryRequest $body) {}
+
+    public function operation(): Operation
+    {
+        return RECOVERY_UPDATE;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Set or replace the logged-in user's recovery passphrase: `PUT /api/user/recovery`.
+ *
+ * 12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.
+ */
+function recoveryUpdate(Client $client, RecoveryUpdateRequest $request): IssuedSession
+{
+    return IssuedSession::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `POST /api/session`.
+ */
+const SESSION_CREATE = new Operation(id: 'session_create', method: 'POST', path: '/api/session', templates: []);
 
 /**
  * The input of `sessionCreate`.
@@ -385,9 +578,9 @@ final readonly class SessionCreateRequest implements Request
 }
 
 /**
- * Log in: `POST /v1/session`.
+ * Log in: `POST /api/session`.
  *
- * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
+ * With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
  */
 function sessionCreate(Client $client, SessionCreateRequest $request): IssuedSession
 {
@@ -395,9 +588,9 @@ function sessionCreate(Client $client, SessionCreateRequest $request): IssuedSes
 }
 
 /**
- * `DELETE /v1/session`.
+ * `DELETE /api/session`.
  */
-const SESSION_DELETE = new Operation(id: 'session_delete', method: 'DELETE', path: '/v1/session', templates: []);
+const SESSION_DELETE = new Operation(id: 'session_delete', method: 'DELETE', path: '/api/session', templates: []);
 
 /**
  * The input of `sessionDelete`.
@@ -405,8 +598,7 @@ const SESSION_DELETE = new Operation(id: 'session_delete', method: 'DELETE', pat
 final readonly class SessionDeleteRequest implements Request
 {
     /**
-     * @param ?bool $all Every session the issuer (the user, or the key) issued until now:
-     *     refused.
+     * @param ?bool $all Every session the user and their keys issued until now: refused.
      */
     public function __construct(public ?bool $all = null) {}
 
@@ -436,9 +628,9 @@ final readonly class SessionDeleteRequest implements Request
 }
 
 /**
- * Log out: `DELETE /v1/session`.
+ * Log out: `DELETE /api/session`.
  *
- * Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.
+ * Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.
  */
 function sessionDelete(Client $client, SessionDeleteRequest $request = new SessionDeleteRequest()): void
 {
@@ -446,9 +638,9 @@ function sessionDelete(Client $client, SessionDeleteRequest $request = new Sessi
 }
 
 /**
- * `GET /v1/session`.
+ * `GET /api/session`.
  */
-const SESSION_GET = new Operation(id: 'session_get', method: 'GET', path: '/v1/session', templates: []);
+const SESSION_GET = new Operation(id: 'session_get', method: 'GET', path: '/api/session', templates: []);
 
 /**
  * The input of `sessionGet`.
@@ -477,9 +669,9 @@ final readonly class SessionGetRequest implements Request
 }
 
 /**
- * Read the caller's session: `GET /v1/session`.
+ * Read the caller's session: `GET /api/session`.
  *
- * The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.
+ * The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.
  */
 function sessionGet(Client $client, SessionGetRequest $request = new SessionGetRequest()): SessionRead
 {
@@ -487,12 +679,12 @@ function sessionGet(Client $client, SessionGetRequest $request = new SessionGetR
 }
 
 /**
- * `POST /v1/user/2fa/confirm`.
+ * `POST /api/user/2fa/confirm`.
  */
 const TWO_FACTOR_CONFIRM = new Operation(
     id: 'two_factor_confirm',
     method: 'POST',
-    path: '/v1/user/2fa/confirm',
+    path: '/api/user/2fa/confirm',
     templates: [],
 );
 
@@ -523,7 +715,7 @@ final readonly class TwoFactorConfirmRequest implements Request
 }
 
 /**
- * Confirm two-factor: `POST /v1/user/2fa/confirm`.
+ * Confirm two-factor: `POST /api/user/2fa/confirm`.
  *
  * Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
@@ -533,9 +725,9 @@ function twoFactorConfirm(Client $client, TwoFactorConfirmRequest $request = new
 }
 
 /**
- * `POST /v1/user/2fa`.
+ * `POST /api/user/2fa`.
  */
-const TWO_FACTOR_START = new Operation(id: 'two_factor_start', method: 'POST', path: '/v1/user/2fa', templates: []);
+const TWO_FACTOR_START = new Operation(id: 'two_factor_start', method: 'POST', path: '/api/user/2fa', templates: []);
 
 /**
  * The input of `twoFactorStart`.
@@ -564,9 +756,9 @@ final readonly class TwoFactorStartRequest implements Request
 }
 
 /**
- * Start two-factor: `POST /v1/user/2fa`.
+ * Start two-factor: `POST /api/user/2fa`.
  *
- * A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.
+ * A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.
  */
 function twoFactorStart(Client $client, TwoFactorStartRequest $request = new TwoFactorStartRequest()): TwoFactorStarted
 {
@@ -574,9 +766,9 @@ function twoFactorStart(Client $client, TwoFactorStartRequest $request = new Two
 }
 
 /**
- * `DELETE /v1/user/2fa`.
+ * `DELETE /api/user/2fa`.
  */
-const TWO_FACTOR_STOP = new Operation(id: 'two_factor_stop', method: 'DELETE', path: '/v1/user/2fa', templates: []);
+const TWO_FACTOR_STOP = new Operation(id: 'two_factor_stop', method: 'DELETE', path: '/api/user/2fa', templates: []);
 
 /**
  * The input of `twoFactorStop`.
@@ -605,7 +797,7 @@ final readonly class TwoFactorStopRequest implements Request
 }
 
 /**
- * Turn two-factor off: `DELETE /v1/user/2fa`.
+ * Turn two-factor off: `DELETE /api/user/2fa`.
  *
  * Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
@@ -615,13 +807,13 @@ function twoFactorStop(Client $client, TwoFactorStopRequest $request = new TwoFa
 }
 
 /**
- * `PATCH /v1/users/{id}`.
+ * `PATCH /api/org/users/{id}`.
  */
 const USER_UPDATE = new Operation(
     id: 'user_update',
     method: 'PATCH',
-    path: '/v1/users/{id}',
-    templates: ['com.hashinbox.users'],
+    path: '/api/org/users/{id}',
+    templates: ['com.hashinbox.org.users'],
 );
 
 /**
@@ -656,23 +848,23 @@ final readonly class UserUpdateRequest implements Request
 }
 
 /**
- * Change a user's scopes, or disable it: `PATCH /v1/users/{id}`.
+ * Change a user's scopes in the organization, or disable it there: `PATCH /api/org/users/{id}`.
  *
- * Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.
+ * Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.
  */
-function userUpdate(Client $client, UserUpdateRequest $request): User
+function userUpdate(Client $client, UserUpdateRequest $request): OrgUser
 {
-    return User::fromJson(Json::object($client->send($request)));
+    return OrgUser::fromJson(Json::object($client->send($request)));
 }
 
 /**
- * `POST /v1/users`.
+ * `POST /api/org/users`.
  */
 const USERS_CREATE = new Operation(
     id: 'users_create',
     method: 'POST',
-    path: '/v1/users',
-    templates: ['com.hashinbox.users'],
+    path: '/api/org/users',
+    templates: ['com.hashinbox.org.users'],
 );
 
 /**
@@ -704,9 +896,9 @@ final readonly class UsersCreateRequest implements Request
 }
 
 /**
- * Create a user, or the root user on a fresh install: `POST /v1/users`.
+ * Create a user, or the root user on a fresh install: `POST /api/org/users`.
  *
- * With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.
+ * With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.
  */
 function usersCreate(Client $client, UsersCreateRequest $request): CreatedUser
 {
@@ -714,13 +906,13 @@ function usersCreate(Client $client, UsersCreateRequest $request): CreatedUser
 }
 
 /**
- * `GET /v1/users`.
+ * `GET /api/org/users`.
  */
 const USERS_LIST = new Operation(
     id: 'users_list',
     method: 'GET',
-    path: '/v1/users',
-    templates: ['com.hashinbox.users:read'],
+    path: '/api/org/users',
+    templates: ['com.hashinbox.org.users:read'],
 );
 
 /**
@@ -763,13 +955,13 @@ final readonly class UsersListRequest implements Request
 }
 
 /**
- * List the users: `GET /v1/users`.
+ * List the organization's users: `GET /api/org/users`.
  *
- * Every user, a page in id order; never a password or a secret.
+ * Every user in the organization, a page in id order; never a password or a secret.
  */
-function usersList(Client $client, UsersListRequest $request = new UsersListRequest()): UserList
+function usersList(Client $client, UsersListRequest $request = new UsersListRequest()): OrgUserList
 {
-    return UserList::fromJson(Json::object($client->send($request)));
+    return OrgUserList::fromJson(Json::object($client->send($request)));
 }
 
 /**
@@ -806,7 +998,7 @@ final readonly class HealthGetRequest implements Request
 /**
  * Read readiness and every indexed network's indexing: `GET /health`.
  *
- * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.
+ * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
  */
 function healthGet(Client $client, HealthGetRequest $request = new HealthGetRequest()): Report
 {
@@ -814,9 +1006,9 @@ function healthGet(Client $client, HealthGetRequest $request = new HealthGetRequ
 }
 
 /**
- * `GET /v1/version`.
+ * `GET /api/version`.
  */
-const VERSION_GET = new Operation(id: 'version_get', method: 'GET', path: '/v1/version', templates: []);
+const VERSION_GET = new Operation(id: 'version_get', method: 'GET', path: '/api/version', templates: []);
 
 /**
  * The input of `versionGet`.
@@ -845,9 +1037,9 @@ final readonly class VersionGetRequest implements Request
 }
 
 /**
- * Read the server's version: `GET /v1/version`.
+ * Read the server's version: `GET /api/version`.
  *
- * Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.
+ * Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.
  */
 function versionGet(Client $client, VersionGetRequest $request = new VersionGetRequest()): Version
 {
@@ -855,13 +1047,152 @@ function versionGet(Client $client, VersionGetRequest $request = new VersionGetR
 }
 
 /**
- * `GET /v1/jobs/{id}`.
+ * `GET /api/jobs`.
+ */
+const ALL_JOBS_LIST = new Operation(
+    id: 'all_jobs_list',
+    method: 'GET',
+    path: '/api/jobs',
+    templates: ['com.hashinbox.jobs:read'],
+);
+
+/**
+ * The input of `allJobsList`.
+ */
+final readonly class AllJobsListRequest implements Request
+{
+    /**
+     * @param ?string $org Only this organization's, by its id; `none`: only the server's own,
+     *     no organization's. Absent: every one.
+     * @param ?string $chain Only jobs of this chain; with `network`.
+     * @param ?string $network Only jobs of this network of `chain`.
+     * @param ?string $kind Only this kind (`index`, `triggers`, `broadcast`, `prune`).
+     * @param ?JobState $state Only jobs in this state; absent, every state but `idle`.
+     * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
+     * @param ?int $limit Page size, 1 to 500.
+     */
+    public function __construct(
+        public ?string $org = null,
+        public ?string $chain = null,
+        public ?string $network = null,
+        public ?string $kind = null,
+        public ?JobState $state = null,
+        public ?string $cursor = null,
+        public ?int $limit = null,
+    ) {}
+
+    public function operation(): Operation
+    {
+        return ALL_JOBS_LIST;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->org !== null) {
+            $pairs[] = ['org', $this->org];
+        }
+        if ($this->chain !== null) {
+            $pairs[] = ['chain', $this->chain];
+        }
+        if ($this->network !== null) {
+            $pairs[] = ['network', $this->network];
+        }
+        if ($this->kind !== null) {
+            $pairs[] = ['kind', $this->kind];
+        }
+        if ($this->state !== null) {
+            $pairs[] = ['state', $this->state->value];
+        }
+        if ($this->cursor !== null) {
+            $pairs[] = ['cursor', $this->cursor];
+        }
+        if ($this->limit !== null) {
+            $pairs[] = ['limit', (string) $this->limit];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List every organization's queued jobs: `GET /api/jobs`.
+ *
+ * As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).
+ */
+function allJobsList(Client $client, AllJobsListRequest $request = new AllJobsListRequest()): JobList
+{
+    return JobList::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/jobs/{id}`.
+ */
+const ANY_JOB_GET = new Operation(
+    id: 'any_job_get',
+    method: 'GET',
+    path: '/api/jobs/{id}',
+    templates: ['com.hashinbox.jobs:read'],
+);
+
+/**
+ * The input of `anyJobGet`.
+ */
+final readonly class AnyJobGetRequest implements Request
+{
+    /**
+     * @param string $id The id a send returned.
+     */
+    public function __construct(public string $id) {}
+
+    public function operation(): Operation
+    {
+        return ANY_JOB_GET;
+    }
+
+    public function params(): array
+    {
+        return ['id' => $this->id];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Read a queued job of any organization: `GET /api/jobs/{id}`.
+ *
+ * As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.
+ */
+function anyJobGet(Client $client, AnyJobGetRequest $request): Job
+{
+    return Job::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/org/jobs/{id}`.
  */
 const JOB_GET = new Operation(
     id: 'job_get',
     method: 'GET',
-    path: '/v1/jobs/{id}',
-    templates: ['com.hashinbox.jobs:read'],
+    path: '/api/org/jobs/{id}',
+    templates: ['com.hashinbox.org.jobs:read'],
 );
 
 /**
@@ -896,7 +1227,7 @@ final readonly class JobGetRequest implements Request
 }
 
 /**
- * Read a queued job: `GET /v1/jobs/{id}`.
+ * Read a queued job: `GET /api/org/jobs/{id}`.
  *
  * The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.
  */
@@ -906,13 +1237,13 @@ function jobGet(Client $client, JobGetRequest $request): Job
 }
 
 /**
- * `GET /v1/jobs`.
+ * `GET /api/org/jobs`.
  */
 const JOBS_LIST = new Operation(
     id: 'jobs_list',
     method: 'GET',
-    path: '/v1/jobs',
-    templates: ['com.hashinbox.jobs:read'],
+    path: '/api/org/jobs',
+    templates: ['com.hashinbox.org.jobs:read'],
 );
 
 /**
@@ -978,7 +1309,7 @@ final readonly class JobsListRequest implements Request
 }
 
 /**
- * List queued jobs: `GET /v1/jobs`.
+ * List queued jobs: `GET /api/org/jobs`.
  */
 function jobsList(Client $client, JobsListRequest $request = new JobsListRequest()): JobList
 {
@@ -986,13 +1317,317 @@ function jobsList(Client $client, JobsListRequest $request = new JobsListRequest
 }
 
 /**
- * `GET /v1/logs/messages`.
+ * `GET /api/logs/targets`.
+ */
+const ALL_LOG_TARGETS_LIST = new Operation(
+    id: 'all_log_targets_list',
+    method: 'GET',
+    path: '/api/logs/targets',
+    templates: ['com.hashinbox.logs:read'],
+);
+
+/**
+ * The input of `allLogTargetsList`.
+ */
+final readonly class AllLogTargetsListRequest implements Request
+{
+    /**
+     * @param ?string $org Only this organization's, by its id; `none`: only the server's own,
+     *     no organization's. Absent: every one.
+     */
+    public function __construct(public ?string $org = null) {}
+
+    public function operation(): Operation
+    {
+        return ALL_LOG_TARGETS_LIST;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->org !== null) {
+            $pairs[] = ['org', $this->org];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List the events logged for anyone: `GET /api/logs/targets`.
+ *
+ * As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.
+ */
+function allLogTargetsList(
+    Client $client,
+    AllLogTargetsListRequest $request = new AllLogTargetsListRequest(),
+): LogTargets {
+    return LogTargets::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/logs`.
+ */
+const ALL_LOGS_LIST = new Operation(
+    id: 'all_logs_list',
+    method: 'GET',
+    path: '/api/logs',
+    templates: ['com.hashinbox.logs:read'],
+);
+
+/**
+ * The input of `allLogsList`.
+ */
+final readonly class AllLogsListRequest implements Request
+{
+    /**
+     * @param ?string $org Only this organization's, by its id; `none`: only the server's own,
+     *     no organization's. Absent: every one.
+     * @param ?string $network Only entries of this network, `chain/name` (`bitcoin/regtest`).
+     * @param ?int $jobId Only entries of this job.
+     * @param ?string $walletId Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+     * @param ?string $transactionId Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+     * @param ?string $triggerId Only entries of this trigger, its id.
+     * @param ?string $market Only entries of this market, its name (`binance`).
+     * @param ?string $level Only entries at this level or more severe: `error`, `warn`, `info`,
+     *     `debug` or `trace`.
+     * @param ?bool $only With `level`: only entries at exactly that level.
+     * @param ?string $target Only entries of these events, comma-separated (`rpc.http,index.leg`).
+     * @param ?int $before Only entries from before this Unix ms.
+     * @param ?int $after Only entries from this Unix ms on; a page then lists oldest first.
+     * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
+     * @param ?int $limit Page size, 1 to 500.
+     */
+    public function __construct(
+        public ?string $org = null,
+        public ?string $network = null,
+        public ?int $jobId = null,
+        public ?string $walletId = null,
+        public ?string $transactionId = null,
+        public ?string $triggerId = null,
+        public ?string $market = null,
+        public ?string $level = null,
+        public ?bool $only = null,
+        public ?string $target = null,
+        public ?int $before = null,
+        public ?int $after = null,
+        public ?string $cursor = null,
+        public ?int $limit = null,
+    ) {}
+
+    public function operation(): Operation
+    {
+        return ALL_LOGS_LIST;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->org !== null) {
+            $pairs[] = ['org', $this->org];
+        }
+        if ($this->network !== null) {
+            $pairs[] = ['network', $this->network];
+        }
+        if ($this->jobId !== null) {
+            $pairs[] = ['job_id', (string) $this->jobId];
+        }
+        if ($this->walletId !== null) {
+            $pairs[] = ['wallet_id', $this->walletId];
+        }
+        if ($this->transactionId !== null) {
+            $pairs[] = ['transaction_id', $this->transactionId];
+        }
+        if ($this->triggerId !== null) {
+            $pairs[] = ['trigger_id', $this->triggerId];
+        }
+        if ($this->market !== null) {
+            $pairs[] = ['market', $this->market];
+        }
+        if ($this->level !== null) {
+            $pairs[] = ['level', $this->level];
+        }
+        if ($this->only !== null) {
+            $pairs[] = ['only', $this->only ? 'true' : 'false'];
+        }
+        if ($this->target !== null) {
+            $pairs[] = ['target', $this->target];
+        }
+        if ($this->before !== null) {
+            $pairs[] = ['before', (string) $this->before];
+        }
+        if ($this->after !== null) {
+            $pairs[] = ['after', (string) $this->after];
+        }
+        if ($this->cursor !== null) {
+            $pairs[] = ['cursor', $this->cursor];
+        }
+        if ($this->limit !== null) {
+            $pairs[] = ['limit', (string) $this->limit];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List every organization's kept log entries: `GET /api/logs`.
+ *
+ * As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.
+ */
+function allLogsList(Client $client, AllLogsListRequest $request = new AllLogsListRequest()): LogList
+{
+    return LogList::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/logs/stream`.
+ */
+const ALL_LOGS_STREAM = new Operation(
+    id: 'all_logs_stream',
+    method: 'GET',
+    path: '/api/logs/stream',
+    templates: ['com.hashinbox.logs:read'],
+);
+
+/**
+ * The input of `allLogsStream`.
+ */
+final readonly class AllLogsStreamRequest implements Request
+{
+    /**
+     * @param ?string $org Only this organization's, by its id; `none`: only the server's own,
+     *     no organization's. Absent: every one.
+     * @param ?string $network Only entries of this network, `chain/name` (`bitcoin/regtest`).
+     * @param ?int $jobId Only entries of this job.
+     * @param ?string $walletId Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+     * @param ?string $transactionId Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+     * @param ?string $triggerId Only entries of this trigger, its id.
+     * @param ?string $market Only entries of this market, its name (`binance`).
+     * @param ?string $level Only entries at this level or more severe: `error`, `warn`, `info`,
+     *     `debug` or `trace`.
+     * @param ?bool $only With `level`: only entries at exactly that level.
+     * @param ?string $target Only entries of these events, comma-separated (`rpc.http,index.leg`).
+     * @param ?int $before Only entries from before this Unix ms.
+     * @param ?int $after Only entries from this Unix ms on; a page then lists oldest first.
+     * @param ?string $cursor The last event `id` read: every entry after it first, then the new
+     *     ones; absent, the new ones alone.
+     */
+    public function __construct(
+        public ?string $org = null,
+        public ?string $network = null,
+        public ?int $jobId = null,
+        public ?string $walletId = null,
+        public ?string $transactionId = null,
+        public ?string $triggerId = null,
+        public ?string $market = null,
+        public ?string $level = null,
+        public ?bool $only = null,
+        public ?string $target = null,
+        public ?int $before = null,
+        public ?int $after = null,
+        public ?string $cursor = null,
+    ) {}
+
+    public function operation(): Operation
+    {
+        return ALL_LOGS_STREAM;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->org !== null) {
+            $pairs[] = ['org', $this->org];
+        }
+        if ($this->network !== null) {
+            $pairs[] = ['network', $this->network];
+        }
+        if ($this->jobId !== null) {
+            $pairs[] = ['job_id', (string) $this->jobId];
+        }
+        if ($this->walletId !== null) {
+            $pairs[] = ['wallet_id', $this->walletId];
+        }
+        if ($this->transactionId !== null) {
+            $pairs[] = ['transaction_id', $this->transactionId];
+        }
+        if ($this->triggerId !== null) {
+            $pairs[] = ['trigger_id', $this->triggerId];
+        }
+        if ($this->market !== null) {
+            $pairs[] = ['market', $this->market];
+        }
+        if ($this->level !== null) {
+            $pairs[] = ['level', $this->level];
+        }
+        if ($this->only !== null) {
+            $pairs[] = ['only', $this->only ? 'true' : 'false'];
+        }
+        if ($this->target !== null) {
+            $pairs[] = ['target', $this->target];
+        }
+        if ($this->before !== null) {
+            $pairs[] = ['before', (string) $this->before];
+        }
+        if ($this->after !== null) {
+            $pairs[] = ['after', (string) $this->after];
+        }
+        if ($this->cursor !== null) {
+            $pairs[] = ['cursor', $this->cursor];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Stream every organization's new log entries: `GET /api/logs/stream`.
+ *
+ * As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.
+ *
+ * @return Stream<RawEvent>
+ */
+function allLogsStream(Client $client, AllLogsStreamRequest $request = new AllLogsStreamRequest()): Stream
+{
+    return $client->open($request);
+}
+
+/**
+ * `GET /api/logs/messages`.
  */
 const LOG_MESSAGES_LIST = new Operation(
     id: 'log_messages_list',
     method: 'GET',
-    path: '/v1/logs/messages',
-    templates: ['com.hashinbox.logs:read'],
+    path: '/api/logs/messages',
+    templates: [],
 );
 
 /**
@@ -1022,9 +1657,9 @@ final readonly class LogMessagesListRequest implements Request
 }
 
 /**
- * List the log message templates: `GET /v1/logs/messages`.
+ * List the log message templates: `GET /api/logs/messages`.
  *
- * Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.
+ * Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.
  */
 function logMessagesList(Client $client, LogMessagesListRequest $request = new LogMessagesListRequest()): LogMessages
 {
@@ -1032,13 +1667,13 @@ function logMessagesList(Client $client, LogMessagesListRequest $request = new L
 }
 
 /**
- * `GET /v1/logs/targets`.
+ * `GET /api/org/logs/targets`.
  */
 const LOG_TARGETS_LIST = new Operation(
     id: 'log_targets_list',
     method: 'GET',
-    path: '/v1/logs/targets',
-    templates: ['com.hashinbox.logs:read'],
+    path: '/api/org/logs/targets',
+    templates: ['com.hashinbox.org.logs:read'],
 );
 
 /**
@@ -1068,7 +1703,7 @@ final readonly class LogTargetsListRequest implements Request
 }
 
 /**
- * List the logged events: `GET /v1/logs/targets`.
+ * List the logged events: `GET /api/org/logs/targets`.
  *
  * Every event (`target`) a kept entry has, each once, in order: the values the `target` filter of the log lists and the stream takes.
  */
@@ -1078,13 +1713,13 @@ function logTargetsList(Client $client, LogTargetsListRequest $request = new Log
 }
 
 /**
- * `GET /v1/logs`.
+ * `GET /api/org/logs`.
  */
 const LOGS_LIST = new Operation(
     id: 'logs_list',
     method: 'GET',
-    path: '/v1/logs',
-    templates: ['com.hashinbox.logs:read'],
+    path: '/api/org/logs',
+    templates: ['com.hashinbox.org.logs:read'],
 );
 
 /**
@@ -1186,9 +1821,9 @@ final readonly class LogsListRequest implements Request
 }
 
 /**
- * List the kept log entries: `GET /v1/logs`.
+ * List the kept log entries: `GET /api/org/logs`.
  *
- * The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
+ * The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
  */
 function logsList(Client $client, LogsListRequest $request = new LogsListRequest()): LogList
 {
@@ -1196,13 +1831,13 @@ function logsList(Client $client, LogsListRequest $request = new LogsListRequest
 }
 
 /**
- * `GET /v1/logs/stream`.
+ * `GET /api/org/logs/stream`.
  */
 const LOGS_STREAM = new Operation(
     id: 'logs_stream',
     method: 'GET',
-    path: '/v1/logs/stream',
-    templates: ['com.hashinbox.logs:read'],
+    path: '/api/org/logs/stream',
+    templates: ['com.hashinbox.org.logs:read'],
 );
 
 /**
@@ -1300,7 +1935,7 @@ final readonly class LogsStreamRequest implements Request
 }
 
 /**
- * Stream new log entries: `GET /v1/logs/stream`.
+ * Stream new log entries: `GET /api/org/logs/stream`.
  *
  * `text/event-stream` of every entry kept from now on that the filters read (those of the list): one event per entry, its `data` a `LogEntry`, its `id` the entry's. A reader too slow for the feed gets `event: missed` with `{"missed": n}`, then the entries after. Comments keep the connection alive. After the stream window (15 s) the answer ends with `event: close`: ask again with the last `id` as `cursor` and every entry since is sent first, none twice.
  *
@@ -1312,12 +1947,12 @@ function logsStream(Client $client, LogsStreamRequest $request = new LogsStreamR
 }
 
 /**
- * `GET /v1/markets/{name}/candles`.
+ * `GET /api/markets/{name}/candles`.
  */
 const MARKET_CANDLES_LIST = new Operation(
     id: 'market_candles_list',
     method: 'GET',
-    path: '/v1/markets/{name}/candles',
+    path: '/api/markets/{name}/candles',
     templates: [],
 );
 
@@ -1327,7 +1962,7 @@ const MARKET_CANDLES_LIST = new Operation(
 final readonly class MarketCandlesListRequest implements Request
 {
     /**
-     * @param string $name Its name, as `GET /v1/markets` lists it.
+     * @param string $name Its name, as `GET /api/markets` lists it.
      * @param string $asset The asset's ticker (`BTC`).
      * @param ?int $after Only the hours starting at or after this, Unix seconds; at most the
      *     last 7 days.
@@ -1361,7 +1996,7 @@ final readonly class MarketCandlesListRequest implements Request
 }
 
 /**
- * List a market's hourly candles of an asset: `GET /v1/markets/{name}/candles`.
+ * List a market's hourly candles of an asset: `GET /api/markets/{name}/candles`.
  *
  * The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.
  */
@@ -1371,12 +2006,12 @@ function marketCandlesList(Client $client, MarketCandlesListRequest $request): M
 }
 
 /**
- * `PATCH /v1/markets/{name}`.
+ * `PATCH /api/markets/{name}`.
  */
 const MARKET_UPDATE = new Operation(
     id: 'market_update',
     method: 'PATCH',
-    path: '/v1/markets/{name}',
+    path: '/api/markets/{name}',
     templates: ['com.hashinbox.markets'],
 );
 
@@ -1386,7 +2021,7 @@ const MARKET_UPDATE = new Operation(
 final readonly class MarketUpdateRequest implements Request
 {
     /**
-     * @param string $name Its name, as `GET /v1/markets` lists it.
+     * @param string $name Its name, as `GET /api/markets` lists it.
      */
     public function __construct(public string $name, public SetMarketRequest $body) {}
 
@@ -1412,7 +2047,7 @@ final readonly class MarketUpdateRequest implements Request
 }
 
 /**
- * Turn a market's feed on or off: `PATCH /v1/markets/{name}`.
+ * Turn a market's feed on or off: `PATCH /api/markets/{name}`.
  *
  * Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).
  */
@@ -1422,9 +2057,9 @@ function marketUpdate(Client $client, MarketUpdateRequest $request): MarketListi
 }
 
 /**
- * `GET /v1/markets`.
+ * `GET /api/markets`.
  */
-const MARKETS_LIST = new Operation(id: 'markets_list', method: 'GET', path: '/v1/markets', templates: []);
+const MARKETS_LIST = new Operation(id: 'markets_list', method: 'GET', path: '/api/markets', templates: []);
 
 /**
  * The input of `marketsList`.
@@ -1453,7 +2088,7 @@ final readonly class MarketsListRequest implements Request
 }
 
 /**
- * List the markets and the latest prices: `GET /v1/markets`.
+ * List the markets and the latest prices: `GET /api/markets`.
  *
  * Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.
  */
@@ -1463,13 +2098,13 @@ function marketsList(Client $client, MarketsListRequest $request = new MarketsLi
 }
 
 /**
- * `POST /v1/networks/endpoints`.
+ * `POST /api/org/networks/endpoints`.
  */
 const ENDPOINTS_CREATE = new Operation(
     id: 'endpoints_create',
     method: 'POST',
-    path: '/v1/networks/endpoints',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/endpoints',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -1501,7 +2136,7 @@ final readonly class EndpointsCreateRequest implements Request
 }
 
 /**
- * Add RPC nodes to one or more networks: `POST /v1/networks/endpoints`.
+ * Add RPC nodes to one or more networks: `POST /api/org/networks/endpoints`.
  *
  * Appends each node after its network's current ones, stores every changed list in one write (all or none), then sends every later call of those networks to their new lists. A provider's nodes for several networks are added at once this way.
  */
@@ -1511,13 +2146,13 @@ function endpointsCreate(Client $client, EndpointsCreateRequest $request): Netwo
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks/{position}`.
+ * `GET /api/org/networks/{chain}/{network}/blocks/{position}`.
  */
 const NETWORK_BLOCK_GET = new Operation(
     id: 'network_block_get',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/blocks/{position}',
-    templates: ['com.hashinbox.networks:read'],
+    path: '/api/org/networks/{chain}/{network}/blocks/{position}',
+    templates: ['com.hashinbox.org.networks:read'],
 );
 
 /**
@@ -1526,8 +2161,8 @@ const NETWORK_BLOCK_GET = new Operation(
 final readonly class NetworkBlockGetRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      * @param int $position Native position (height or slot).
      */
     public function __construct(public string $chain, public string $network, public int $position) {}
@@ -1554,7 +2189,7 @@ final readonly class NetworkBlockGetRequest implements Request
 }
 
 /**
- * Read one kept block of a network: `GET /v1/networks/{chain}/{network}/blocks/{position}`.
+ * Read one kept block of a network: `GET /api/org/networks/{chain}/{network}/blocks/{position}`.
  */
 function networkBlockGet(Client $client, NetworkBlockGetRequest $request): Block
 {
@@ -1562,13 +2197,13 @@ function networkBlockGet(Client $client, NetworkBlockGetRequest $request): Block
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`.
+ * `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`.
  */
 const NETWORK_BLOCK_TRANSACTIONS_LIST = new Operation(
     id: 'network_block_transactions_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/blocks/{position}/transactions',
-    templates: ['com.hashinbox.networks.transactions:read'],
+    path: '/api/org/networks/{chain}/{network}/blocks/{position}/transactions',
+    templates: ['com.hashinbox.org.networks.transactions:read'],
 );
 
 /**
@@ -1577,8 +2212,8 @@ const NETWORK_BLOCK_TRANSACTIONS_LIST = new Operation(
 final readonly class NetworkBlockTransactionsListRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      * @param int $position Native position (height or slot).
      * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
      * @param ?int $limit Page size, 1 to 500.
@@ -1620,7 +2255,7 @@ final readonly class NetworkBlockTransactionsListRequest implements Request
 }
 
 /**
- * List a live block's kept transactions: `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`.
+ * List a live block's kept transactions: `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`.
  */
 function networkBlockTransactionsList(Client $client, NetworkBlockTransactionsListRequest $request): BlockTransactions
 {
@@ -1628,13 +2263,13 @@ function networkBlockTransactionsList(Client $client, NetworkBlockTransactionsLi
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks`.
+ * `GET /api/org/networks/{chain}/{network}/blocks`.
  */
 const NETWORK_BLOCKS_LIST = new Operation(
     id: 'network_blocks_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/blocks',
-    templates: ['com.hashinbox.networks:read'],
+    path: '/api/org/networks/{chain}/{network}/blocks',
+    templates: ['com.hashinbox.org.networks:read'],
 );
 
 /**
@@ -1643,8 +2278,8 @@ const NETWORK_BLOCKS_LIST = new Operation(
 final readonly class NetworkBlocksListRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
      * @param ?int $limit Page size, 1 to 500.
      */
@@ -1684,7 +2319,7 @@ final readonly class NetworkBlocksListRequest implements Request
 }
 
 /**
- * List a network's last kept blocks: `GET /v1/networks/{chain}/{network}/blocks`.
+ * List a network's last kept blocks: `GET /api/org/networks/{chain}/{network}/blocks`.
  *
  * Live kept blocks, latest first, a page at a time.
  */
@@ -1694,13 +2329,13 @@ function networkBlocksList(Client $client, NetworkBlocksListRequest $request): B
 }
 
 /**
- * `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+ * `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
  */
 const NETWORK_ENDPOINT_DELETE = new Operation(
     id: 'network_endpoint_delete',
     method: 'DELETE',
-    path: '/v1/networks/{chain}/{network}/endpoints/{id}',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/{chain}/{network}/endpoints/{id}',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -1735,7 +2370,7 @@ final readonly class NetworkEndpointDeleteRequest implements Request
 }
 
 /**
- * Remove one RPC node of a network: `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+ * Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
  *
  * Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
  */
@@ -1745,13 +2380,13 @@ function networkEndpointDelete(Client $client, NetworkEndpointDeleteRequest $req
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+ * `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
  */
 const NETWORK_ENDPOINT_FAILURES_LIST = new Operation(
     id: 'network_endpoint_failures_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/endpoints/{id}/failures',
-    templates: ['com.hashinbox.networks.endpoints:read'],
+    path: '/api/org/networks/{chain}/{network}/endpoints/{id}/failures',
+    templates: ['com.hashinbox.org.networks.endpoints:read'],
 );
 
 /**
@@ -1801,7 +2436,7 @@ final readonly class NetworkEndpointFailuresListRequest implements Request
 }
 
 /**
- * List what disabled or enabled one RPC node: `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+ * List what disabled or enabled one RPC node: `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
  *
  * Every failure of the node it cannot recover from (which disabled it: `http_401`, `http_403`, `http_404`, `wrong_chain`, ...) and every disable or enable by hand (`manual`, `enabled`), newest first, a page at a time: when, the kind and why. The newest is its state. A failure it may recover from (a rate limit, a timeout) is in the logs (`rpc.http`).
  */
@@ -1811,13 +2446,13 @@ function networkEndpointFailuresList(Client $client, NetworkEndpointFailuresList
 }
 
 /**
- * `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+ * `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
  */
 const NETWORK_ENDPOINT_STATE_UPDATE = new Operation(
     id: 'network_endpoint_state_update',
     method: 'PUT',
-    path: '/v1/networks/{chain}/{network}/endpoints/{id}/state',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/{chain}/{network}/endpoints/{id}/state',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -1857,7 +2492,7 @@ final readonly class NetworkEndpointStateUpdateRequest implements Request
 }
 
 /**
- * Enable or disable one RPC node of a network: `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+ * Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
  *
  * Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
  */
@@ -1867,13 +2502,13 @@ function networkEndpointStateUpdate(Client $client, NetworkEndpointStateUpdateRe
 }
 
 /**
- * `POST /v1/networks/{chain}/{network}/endpoints/test`.
+ * `POST /api/org/networks/{chain}/{network}/endpoints/test`.
  */
 const NETWORK_ENDPOINT_TEST = new Operation(
     id: 'network_endpoint_test',
     method: 'POST',
-    path: '/v1/networks/{chain}/{network}/endpoints/test',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/{chain}/{network}/endpoints/test',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -1882,8 +2517,8 @@ const NETWORK_ENDPOINT_TEST = new Operation(
 final readonly class NetworkEndpointTestRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network, public RpcNodeTest $body) {}
 
@@ -1909,7 +2544,7 @@ final readonly class NetworkEndpointTestRequest implements Request
 }
 
 /**
- * Test an RPC node against a network, without adding it: `POST /v1/networks/{chain}/{network}/endpoints/test`.
+ * Test an RPC node against a network, without adding it: `POST /api/org/networks/{chain}/{network}/endpoints/test`.
  *
  * Asks the node its chain and tip once, as adding it would, and answers them; nothing is stored. A node that fails, or serves another chain, is refused with why (its chain id said).
  */
@@ -1919,13 +2554,13 @@ function networkEndpointTest(Client $client, NetworkEndpointTestRequest $request
 }
 
 /**
- * `POST /v1/networks/{chain}/{network}/endpoints`.
+ * `POST /api/org/networks/{chain}/{network}/endpoints`.
  */
 const NETWORK_ENDPOINTS_CREATE = new Operation(
     id: 'network_endpoints_create',
     method: 'POST',
-    path: '/v1/networks/{chain}/{network}/endpoints',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -1934,8 +2569,8 @@ const NETWORK_ENDPOINTS_CREATE = new Operation(
 final readonly class NetworkEndpointsCreateRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network, public RpcNodes $body) {}
 
@@ -1961,7 +2596,7 @@ final readonly class NetworkEndpointsCreateRequest implements Request
 }
 
 /**
- * Add RPC nodes to a network: `POST /v1/networks/{chain}/{network}/endpoints`.
+ * Add RPC nodes to a network: `POST /api/org/networks/{chain}/{network}/endpoints`.
  *
  * Appends the nodes after the network's current ones, stores the list, then sends every later call of the network to it.
  */
@@ -1971,13 +2606,13 @@ function networkEndpointsCreate(Client $client, NetworkEndpointsCreateRequest $r
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/endpoints`.
+ * `GET /api/org/networks/{chain}/{network}/endpoints`.
  */
 const NETWORK_ENDPOINTS_LIST = new Operation(
     id: 'network_endpoints_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/endpoints',
-    templates: ['com.hashinbox.networks.endpoints:read'],
+    path: '/api/org/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.org.networks.endpoints:read'],
 );
 
 /**
@@ -1986,8 +2621,8 @@ const NETWORK_ENDPOINTS_LIST = new Operation(
 final readonly class NetworkEndpointsListRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network) {}
 
@@ -2013,7 +2648,7 @@ final readonly class NetworkEndpointsListRequest implements Request
 }
 
 /**
- * List a network's RPC nodes: `GET /v1/networks/{chain}/{network}/endpoints`.
+ * List a network's RPC nodes: `GET /api/org/networks/{chain}/{network}/endpoints`.
  *
  * Its stored nodes in stored order: each one's id, URL (as `PUT` takes it) and position, its calls (`stats`, each written as it finishes) and, while disabled, the record that disabled it (`disabled`: its kind and why; null: enabled).
  */
@@ -2023,13 +2658,13 @@ function networkEndpointsList(Client $client, NetworkEndpointsListRequest $reque
 }
 
 /**
- * `PUT /v1/networks/{chain}/{network}/endpoints`.
+ * `PUT /api/org/networks/{chain}/{network}/endpoints`.
  */
 const NETWORK_ENDPOINTS_REPLACE = new Operation(
     id: 'network_endpoints_replace',
     method: 'PUT',
-    path: '/v1/networks/{chain}/{network}/endpoints',
-    templates: ['com.hashinbox.networks.endpoints'],
+    path: '/api/org/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.org.networks.endpoints'],
 );
 
 /**
@@ -2038,8 +2673,8 @@ const NETWORK_ENDPOINTS_REPLACE = new Operation(
 final readonly class NetworkEndpointsReplaceRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network, public RpcNodes $body) {}
 
@@ -2065,7 +2700,7 @@ final readonly class NetworkEndpointsReplaceRequest implements Request
 }
 
 /**
- * Replace a network's RPC nodes: `PUT /v1/networks/{chain}/{network}/endpoints`.
+ * Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
  *
  * Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
  */
@@ -2075,13 +2710,13 @@ function networkEndpointsReplace(Client $client, NetworkEndpointsReplaceRequest 
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/routes`.
+ * `GET /api/org/networks/{chain}/{network}/routes`.
  */
 const NETWORK_ROUTES_LIST = new Operation(
     id: 'network_routes_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/routes',
-    templates: ['com.hashinbox.networks.routes:read'],
+    path: '/api/org/networks/{chain}/{network}/routes',
+    templates: ['com.hashinbox.org.networks.routes:read'],
 );
 
 /**
@@ -2090,8 +2725,8 @@ const NETWORK_ROUTES_LIST = new Operation(
 final readonly class NetworkRoutesListRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network) {}
 
@@ -2117,7 +2752,7 @@ final readonly class NetworkRoutesListRequest implements Request
 }
 
 /**
- * List a network's routed methods: `GET /v1/networks/{chain}/{network}/routes`.
+ * List a network's routed methods: `GET /api/org/networks/{chain}/{network}/routes`.
  *
  * Each routed method and the nodes taking turns serving it, round robin. Every other method goes to the network's healthy node with the highest tip.
  */
@@ -2127,13 +2762,13 @@ function networkRoutesList(Client $client, NetworkRoutesListRequest $request): N
 }
 
 /**
- * `PUT /v1/networks/{chain}/{network}/routes`.
+ * `PUT /api/org/networks/{chain}/{network}/routes`.
  */
 const NETWORK_ROUTES_REPLACE = new Operation(
     id: 'network_routes_replace',
     method: 'PUT',
-    path: '/v1/networks/{chain}/{network}/routes',
-    templates: ['com.hashinbox.networks.routes'],
+    path: '/api/org/networks/{chain}/{network}/routes',
+    templates: ['com.hashinbox.org.networks.routes'],
 );
 
 /**
@@ -2142,8 +2777,8 @@ const NETWORK_ROUTES_REPLACE = new Operation(
 final readonly class NetworkRoutesReplaceRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      */
     public function __construct(public string $chain, public string $network, public RpcRoutes $body) {}
 
@@ -2169,7 +2804,7 @@ final readonly class NetworkRoutesReplaceRequest implements Request
 }
 
 /**
- * Replace a network's routed methods: `PUT /v1/networks/{chain}/{network}/routes`.
+ * Replace a network's routed methods: `PUT /api/org/networks/{chain}/{network}/routes`.
  *
  * Stores the routes, then sends each routed method round robin over its nodes, and every other method to the healthy node with the highest tip. A routed call failing retryably moves to the next node, then to the network's other nodes. No node is asked.
  */
@@ -2179,13 +2814,13 @@ function networkRoutesReplace(Client $client, NetworkRoutesReplaceRequest $reque
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/transactions`.
+ * `GET /api/org/networks/{chain}/{network}/transactions`.
  */
 const NETWORK_TRANSACTIONS_LIST = new Operation(
     id: 'network_transactions_list',
     method: 'GET',
-    path: '/v1/networks/{chain}/{network}/transactions',
-    templates: ['com.hashinbox.networks.transactions:read'],
+    path: '/api/org/networks/{chain}/{network}/transactions',
+    templates: ['com.hashinbox.org.networks.transactions:read'],
 );
 
 /**
@@ -2194,8 +2829,8 @@ const NETWORK_TRANSACTIONS_LIST = new Operation(
 final readonly class NetworkTransactionsListRequest implements Request
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/networks` lists it.
-     * @param string $network Network name, as `GET /v1/networks` lists it.
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
      * @param ?bool $pending Only pending ones (true), oldest sent first; otherwise (the default)
      *     pending and mined in live blocks, newest first.
      * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
@@ -2241,7 +2876,7 @@ final readonly class NetworkTransactionsListRequest implements Request
 }
 
 /**
- * List a network's transactions, or only its pending ones: `GET /v1/networks/{chain}/{network}/transactions`.
+ * List a network's transactions, or only its pending ones: `GET /api/org/networks/{chain}/{network}/transactions`.
  */
 function networkTransactionsList(Client $client, NetworkTransactionsListRequest $request): NetworkTransactions
 {
@@ -2249,13 +2884,13 @@ function networkTransactionsList(Client $client, NetworkTransactionsListRequest 
 }
 
 /**
- * `POST /v1/networks`.
+ * `POST /api/org/networks`.
  */
 const NETWORKS_CREATE = new Operation(
     id: 'networks_create',
     method: 'POST',
-    path: '/v1/networks',
-    templates: ['com.hashinbox.networks'],
+    path: '/api/org/networks',
+    templates: ['com.hashinbox.org.networks'],
 );
 
 /**
@@ -2287,9 +2922,9 @@ final readonly class NetworksCreateRequest implements Request
 }
 
 /**
- * Add a network: `POST /v1/networks`.
+ * Add a network: `POST /api/org/networks`.
  *
- * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+ * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
  */
 function networksCreate(Client $client, NetworksCreateRequest $request): ConfiguredNetwork
 {
@@ -2297,13 +2932,13 @@ function networksCreate(Client $client, NetworksCreateRequest $request): Configu
 }
 
 /**
- * `GET /v1/networks`.
+ * `GET /api/org/networks`.
  */
 const NETWORKS_LIST = new Operation(
     id: 'networks_list',
     method: 'GET',
-    path: '/v1/networks',
-    templates: ['com.hashinbox.networks:read'],
+    path: '/api/org/networks',
+    templates: ['com.hashinbox.org.networks:read'],
 );
 
 /**
@@ -2333,7 +2968,7 @@ final readonly class NetworksListRequest implements Request
 }
 
 /**
- * List every network, its assets, its RPC nodes, its indexing and its tip: `GET /v1/networks`.
+ * List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
  *
  * Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
  */
@@ -2384,13 +3019,13 @@ function openapiGet(Client $client, OpenapiGetRequest $request = new OpenapiGetR
 }
 
 /**
- * `PUT /v1/settings/{key}`.
+ * `PUT /api/org/settings/{key}`.
  */
 const SETTING_UPDATE = new Operation(
     id: 'setting_update',
     method: 'PUT',
-    path: '/v1/settings/{key}',
-    templates: ['com.hashinbox.settings', 'com.hashinbox.recovery'],
+    path: '/api/org/settings/{key}',
+    templates: ['com.hashinbox.org.settings'],
 );
 
 /**
@@ -2399,7 +3034,7 @@ const SETTING_UPDATE = new Operation(
 final readonly class SettingUpdateRequest implements Request
 {
     /**
-     * @param string $key Its key, as `GET /v1/settings` lists it.
+     * @param string $key Its key, as `GET /api/org/settings` lists it.
      */
     public function __construct(public string $key, public WriteSettingRequest $body) {}
 
@@ -2425,23 +3060,23 @@ final readonly class SettingUpdateRequest implements Request
 }
 
 /**
- * Write a setting: `PUT /v1/settings/{key}`.
+ * Write a setting: `PUT /api/org/settings/{key}`.
  *
- * Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
+ * Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.
  */
-function settingUpdate(Client $client, SettingUpdateRequest $request): Setting|SecretSetting
+function settingUpdate(Client $client, SettingUpdateRequest $request): Setting
 {
-    return listedFromJson($client->send($request));
+    return Setting::fromJson(Json::object($client->send($request)));
 }
 
 /**
- * `GET /v1/settings`.
+ * `GET /api/org/settings`.
  */
 const SETTINGS_LIST = new Operation(
     id: 'settings_list',
     method: 'GET',
-    path: '/v1/settings',
-    templates: ['com.hashinbox.settings:read'],
+    path: '/api/org/settings',
+    templates: ['com.hashinbox.org.settings:read'],
 );
 
 /**
@@ -2471,9 +3106,9 @@ final readonly class SettingsListRequest implements Request
 }
 
 /**
- * List the settings: `GET /v1/settings`.
+ * List the settings: `GET /api/org/settings`.
  *
- * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
+ * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.
  */
 function settingsList(Client $client, SettingsListRequest $request = new SettingsListRequest()): SettingList
 {
@@ -2481,13 +3116,69 @@ function settingsList(Client $client, SettingsListRequest $request = new Setting
 }
 
 /**
- * `GET /v1/stats`.
+ * `GET /api/stats`.
+ */
+const ALL_STATS_GET = new Operation(
+    id: 'all_stats_get',
+    method: 'GET',
+    path: '/api/stats',
+    templates: ['com.hashinbox.stats:read'],
+);
+
+/**
+ * The input of `allStatsGet`.
+ */
+final readonly class AllStatsGetRequest implements Request
+{
+    /**
+     * @param ?string $org Only this organization's, by its id; `none`: only the server's own,
+     *     no organization's. Absent: every one.
+     */
+    public function __construct(public ?string $org = null) {}
+
+    public function operation(): Operation
+    {
+        return ALL_STATS_GET;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->org !== null) {
+            $pairs[] = ['org', $this->org];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Read what the store holds of every organization: `GET /api/stats`.
+ *
+ * As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).
+ */
+function allStatsGet(Client $client, AllStatsGetRequest $request = new AllStatsGetRequest()): Stats
+{
+    return Stats::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/org/stats`.
  */
 const STATS_GET = new Operation(
     id: 'stats_get',
     method: 'GET',
-    path: '/v1/stats',
-    templates: ['com.hashinbox.stats:read'],
+    path: '/api/org/stats',
+    templates: ['com.hashinbox.org.stats:read'],
 );
 
 /**
@@ -2517,7 +3208,7 @@ final readonly class StatsGetRequest implements Request
 }
 
 /**
- * Read what the store holds and its last day: `GET /v1/stats`.
+ * Read what the store holds and its last day: `GET /api/org/stats`.
  *
  * Counts across every network, and per hour over the last day: blocks and transactions by chain time (up to the newest kept block), jobs and trigger runs by this server's time.
  */
@@ -2527,13 +3218,13 @@ function statsGet(Client $client, StatsGetRequest $request = new StatsGetRequest
 }
 
 /**
- * `POST /v1/wallets/{id}/transactions`.
+ * `POST /api/org/wallets/{id}/transactions`.
  */
 const WALLET_PAYMENT_SEND = new Operation(
     id: 'wallet_payment_send',
     method: 'POST',
-    path: '/v1/wallets/{id}/transactions',
-    templates: ['com.hashinbox.wallets[{id}].transactions'],
+    path: '/api/org/wallets/{id}/transactions',
+    templates: ['com.hashinbox.org.wallets[{id}].transactions'],
 );
 
 /**
@@ -2568,9 +3259,9 @@ final readonly class WalletPaymentSendRequest implements Request
 }
 
 /**
- * Enqueue a payment from a wallet: `POST /v1/wallets/{id}/transactions`.
+ * Enqueue a payment from a wallet: `POST /api/org/wallets/{id}/transactions`.
  *
- * Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
+ * Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
  */
 function walletPaymentSend(Client $client, WalletPaymentSendRequest $request): SendAccepted
 {
@@ -2578,13 +3269,13 @@ function walletPaymentSend(Client $client, WalletPaymentSendRequest $request): S
 }
 
 /**
- * `GET /v1/wallets/tags`.
+ * `GET /api/org/wallets/tags`.
  */
 const TAGS_LIST = new Operation(
     id: 'tags_list',
     method: 'GET',
-    path: '/v1/wallets/tags',
-    templates: ['com.hashinbox.wallets.tags:read'],
+    path: '/api/org/wallets/tags',
+    templates: ['com.hashinbox.org.wallets.tags:read'],
 );
 
 /**
@@ -2627,7 +3318,7 @@ final readonly class TagsListRequest implements Request
 }
 
 /**
- * List the tags in use: `GET /v1/wallets/tags`.
+ * List the tags in use: `GET /api/org/wallets/tags`.
  */
 function tagsList(Client $client, TagsListRequest $request = new TagsListRequest()): TagList
 {
@@ -2635,13 +3326,13 @@ function tagsList(Client $client, TagsListRequest $request = new TagsListRequest
 }
 
 /**
- * `DELETE /v1/triggers/{id}`.
+ * `DELETE /api/org/triggers/{id}`.
  */
 const TRIGGER_DELETE = new Operation(
     id: 'trigger_delete',
     method: 'DELETE',
-    path: '/v1/triggers/{id}',
-    templates: ['com.hashinbox.triggers'],
+    path: '/api/org/triggers/{id}',
+    templates: ['com.hashinbox.org.triggers'],
 );
 
 /**
@@ -2676,7 +3367,7 @@ final readonly class TriggerDeleteRequest implements Request
 }
 
 /**
- * Delete a trigger and its runs: `DELETE /v1/triggers/{id}`.
+ * Delete a trigger and its runs: `DELETE /api/org/triggers/{id}`.
  */
 function triggerDelete(Client $client, TriggerDeleteRequest $request): void
 {
@@ -2684,13 +3375,13 @@ function triggerDelete(Client $client, TriggerDeleteRequest $request): void
 }
 
 /**
- * `GET /v1/triggers/{id}`.
+ * `GET /api/org/triggers/{id}`.
  */
 const TRIGGER_GET = new Operation(
     id: 'trigger_get',
     method: 'GET',
-    path: '/v1/triggers/{id}',
-    templates: ['com.hashinbox.triggers:read'],
+    path: '/api/org/triggers/{id}',
+    templates: ['com.hashinbox.org.triggers:read'],
 );
 
 /**
@@ -2725,7 +3416,7 @@ final readonly class TriggerGetRequest implements Request
 }
 
 /**
- * Read a trigger: `GET /v1/triggers/{id}`.
+ * Read a trigger: `GET /api/org/triggers/{id}`.
  */
 function triggerGet(Client $client, TriggerGetRequest $request): Trigger
 {
@@ -2733,13 +3424,13 @@ function triggerGet(Client $client, TriggerGetRequest $request): Trigger
 }
 
 /**
- * `PUT /v1/triggers/{id}`.
+ * `PUT /api/org/triggers/{id}`.
  */
 const TRIGGER_REPLACE = new Operation(
     id: 'trigger_replace',
     method: 'PUT',
-    path: '/v1/triggers/{id}',
-    templates: ['com.hashinbox.triggers'],
+    path: '/api/org/triggers/{id}',
+    templates: ['com.hashinbox.org.triggers'],
 );
 
 /**
@@ -2774,7 +3465,7 @@ final readonly class TriggerReplaceRequest implements Request
 }
 
 /**
- * Replace a trigger: `PUT /v1/triggers/{id}`.
+ * Replace a trigger: `PUT /api/org/triggers/{id}`.
  *
  * Replaces everything but its id and creation time; a body `id` is refused. Setting `enabled` to false pauses it.
  */
@@ -2784,13 +3475,13 @@ function triggerReplace(Client $client, TriggerReplaceRequest $request): Trigger
 }
 
 /**
- * `GET /v1/triggers/{id}/runs`.
+ * `GET /api/org/triggers/{id}/runs`.
  */
 const TRIGGER_RUNS_LIST = new Operation(
     id: 'trigger_runs_list',
     method: 'GET',
-    path: '/v1/triggers/{id}/runs',
-    templates: ['com.hashinbox.triggers.runs:read'],
+    path: '/api/org/triggers/{id}/runs',
+    templates: ['com.hashinbox.org.triggers.runs:read'],
 );
 
 /**
@@ -2834,7 +3525,7 @@ final readonly class TriggerRunsListRequest implements Request
 }
 
 /**
- * List a trigger's latest runs: `GET /v1/triggers/{id}/runs`.
+ * List a trigger's latest runs: `GET /api/org/triggers/{id}/runs`.
  */
 function triggerRunsList(Client $client, TriggerRunsListRequest $request): TriggerRunList
 {
@@ -2842,13 +3533,13 @@ function triggerRunsList(Client $client, TriggerRunsListRequest $request): Trigg
 }
 
 /**
- * `POST /v1/triggers`.
+ * `POST /api/org/triggers`.
  */
 const TRIGGERS_CREATE = new Operation(
     id: 'triggers_create',
     method: 'POST',
-    path: '/v1/triggers',
-    templates: ['com.hashinbox.triggers'],
+    path: '/api/org/triggers',
+    templates: ['com.hashinbox.org.triggers'],
 );
 
 /**
@@ -2880,7 +3571,7 @@ final readonly class TriggersCreateRequest implements Request
 }
 
 /**
- * Create triggers: `POST /v1/triggers`.
+ * Create triggers: `POST /api/org/triggers`.
  *
  * Stores every trigger or none, all on one configured network, each with an `id` chosen here that never changes: a template of several triggers (gas funding and sweep) never lands half.
  */
@@ -2890,13 +3581,13 @@ function triggersCreate(Client $client, TriggersCreateRequest $request): Trigger
 }
 
 /**
- * `GET /v1/triggers`.
+ * `GET /api/org/triggers`.
  */
 const TRIGGERS_LIST = new Operation(
     id: 'triggers_list',
     method: 'GET',
-    path: '/v1/triggers',
-    templates: ['com.hashinbox.triggers:read'],
+    path: '/api/org/triggers',
+    templates: ['com.hashinbox.org.triggers:read'],
 );
 
 /**
@@ -2939,7 +3630,7 @@ final readonly class TriggersListRequest implements Request
 }
 
 /**
- * List triggers: `GET /v1/triggers`.
+ * List triggers: `GET /api/org/triggers`.
  */
 function triggersList(Client $client, TriggersListRequest $request = new TriggersListRequest()): TriggerList
 {
@@ -2947,13 +3638,13 @@ function triggersList(Client $client, TriggersListRequest $request = new Trigger
 }
 
 /**
- * `PUT /v1/wallets/{id}/tags/{tag}`.
+ * `PUT /api/org/wallets/{id}/tags/{tag}`.
  */
 const WALLET_TAG_ADD = new Operation(
     id: 'wallet_tag_add',
     method: 'PUT',
-    path: '/v1/wallets/{id}/tags/{tag}',
-    templates: ['com.hashinbox.wallets[{id}].tags'],
+    path: '/api/org/wallets/{id}/tags/{tag}',
+    templates: ['com.hashinbox.org.wallets[{id}].tags'],
 );
 
 /**
@@ -2989,7 +3680,7 @@ final readonly class WalletTagAddRequest implements Request
 }
 
 /**
- * Tag a wallet: `PUT /v1/wallets/{id}/tags/{tag}`.
+ * Tag a wallet: `PUT /api/org/wallets/{id}/tags/{tag}`.
  *
  * Tags the wallet, keyed or watch-only; tagging twice keeps one tag.
  */
@@ -2999,13 +3690,13 @@ function walletTagAdd(Client $client, WalletTagAddRequest $request): void
 }
 
 /**
- * `DELETE /v1/wallets/{id}/tags/{tag}`.
+ * `DELETE /api/org/wallets/{id}/tags/{tag}`.
  */
 const WALLET_TAG_REMOVE = new Operation(
     id: 'wallet_tag_remove',
     method: 'DELETE',
-    path: '/v1/wallets/{id}/tags/{tag}',
-    templates: ['com.hashinbox.wallets[{id}].tags'],
+    path: '/api/org/wallets/{id}/tags/{tag}',
+    templates: ['com.hashinbox.org.wallets[{id}].tags'],
 );
 
 /**
@@ -3041,7 +3732,7 @@ final readonly class WalletTagRemoveRequest implements Request
 }
 
 /**
- * Untag a wallet: `DELETE /v1/wallets/{id}/tags/{tag}`.
+ * Untag a wallet: `DELETE /api/org/wallets/{id}/tags/{tag}`.
  *
  * Removes the tag from the wallet.
  */
@@ -3051,13 +3742,13 @@ function walletTagRemove(Client $client, WalletTagRemoveRequest $request): void
 }
 
 /**
- * `GET /v1/wallets/{id}`.
+ * `GET /api/org/wallets/{id}`.
  */
 const WALLET_GET = new Operation(
     id: 'wallet_get',
     method: 'GET',
-    path: '/v1/wallets/{id}',
-    templates: ['com.hashinbox.wallets[{id}]:read'],
+    path: '/api/org/wallets/{id}',
+    templates: ['com.hashinbox.org.wallets[{id}]:read'],
 );
 
 /**
@@ -3092,7 +3783,7 @@ final readonly class WalletGetRequest implements Request
 }
 
 /**
- * Read one wallet's public metadata: `GET /v1/wallets/{id}`.
+ * Read one wallet's public metadata: `GET /api/org/wallets/{id}`.
  *
  * The wallet's network, canonical address, whether it is keyed, the assets it is indexed in and how far each is; never its key.
  */
@@ -3102,13 +3793,13 @@ function walletGet(Client $client, WalletGetRequest $request): Wallet
 }
 
 /**
- * `DELETE /v1/wallets/{id}/indexes/{asset}`.
+ * `DELETE /api/org/wallets/{id}/indexes/{asset}`.
  */
 const WALLET_INDEX_DELETE = new Operation(
     id: 'wallet_index_delete',
     method: 'DELETE',
-    path: '/v1/wallets/{id}/indexes/{asset}',
-    templates: ['com.hashinbox.wallets[{id}].indexes'],
+    path: '/api/org/wallets/{id}/indexes/{asset}',
+    templates: ['com.hashinbox.org.wallets[{id}].indexes'],
 );
 
 /**
@@ -3144,7 +3835,7 @@ final readonly class WalletIndexDeleteRequest implements Request
 }
 
 /**
- * Stop indexing a wallet in an asset: `DELETE /v1/wallets/{id}/indexes/{asset}`.
+ * Stop indexing a wallet in an asset: `DELETE /api/org/wallets/{id}/indexes/{asset}`.
  *
  * Forgets the index and its progress: its balance and history are no longer read. Creating it again starts from its new start.
  */
@@ -3154,13 +3845,13 @@ function walletIndexDelete(Client $client, WalletIndexDeleteRequest $request): v
 }
 
 /**
- * `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+ * `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
  */
 const WALLET_INDEX_LEGS_LIST = new Operation(
     id: 'wallet_index_legs_list',
     method: 'GET',
-    path: '/v1/wallets/{id}/indexes/{asset}/legs',
-    templates: ['com.hashinbox.wallets[{id}].indexes:read'],
+    path: '/api/org/wallets/{id}/indexes/{asset}/legs',
+    templates: ['com.hashinbox.org.wallets[{id}].indexes:read'],
 );
 
 /**
@@ -3210,7 +3901,7 @@ final readonly class WalletIndexLegsListRequest implements Request
 }
 
 /**
- * List an index's mined legs: `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+ * List an index's mined legs: `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
  *
  * The index's legs in live blocks, latest first, each with the balance right after it. Its pending legs are on the index itself.
  */
@@ -3220,13 +3911,13 @@ function walletIndexLegsList(Client $client, WalletIndexLegsListRequest $request
 }
 
 /**
- * `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+ * `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
  */
 const WALLET_INDEX_RECONCILE = new Operation(
     id: 'wallet_index_reconcile',
     method: 'POST',
-    path: '/v1/wallets/{id}/indexes/{asset}/reconcile',
-    templates: ['com.hashinbox.wallets[{id}].indexes'],
+    path: '/api/org/wallets/{id}/indexes/{asset}/reconcile',
+    templates: ['com.hashinbox.org.wallets[{id}].indexes'],
 );
 
 /**
@@ -3262,7 +3953,7 @@ final readonly class WalletIndexReconcileRequest implements Request
 }
 
 /**
- * Reconcile a wallet's index with the chain's balance: `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+ * Reconcile a wallet's index with the chain's balance: `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
  *
  * Deletes the index's mined legs above the chain's final block and unsets its progress: its balances read null until the next indexing step reads the chain's balance at a final block, appends one `adjustment` leg of the difference and reads on from there. Pending legs stay. Corrects what indexing cannot see, such as ether a contract sent. Only on chains that read balances (Solana, Ethereum).
  */
@@ -3272,13 +3963,13 @@ function walletIndexReconcile(Client $client, WalletIndexReconcileRequest $reque
 }
 
 /**
- * `PATCH /v1/wallets/{id}/indexes/{asset}`.
+ * `PATCH /api/org/wallets/{id}/indexes/{asset}`.
  */
 const WALLET_INDEX_UPDATE = new Operation(
     id: 'wallet_index_update',
     method: 'PATCH',
-    path: '/v1/wallets/{id}/indexes/{asset}',
-    templates: ['com.hashinbox.wallets[{id}].indexes'],
+    path: '/api/org/wallets/{id}/indexes/{asset}',
+    templates: ['com.hashinbox.org.wallets[{id}].indexes'],
 );
 
 /**
@@ -3314,7 +4005,7 @@ final readonly class WalletIndexUpdateRequest implements Request
 }
 
 /**
- * Pause or resume a wallet's index: `PATCH /v1/wallets/{id}/indexes/{asset}`.
+ * Pause or resume a wallet's index: `PATCH /api/org/wallets/{id}/indexes/{asset}`.
  *
  * `paused`: skipped, no facts kept for blocks while paused; what is kept stays. `indexing`: from `paused` or `no_data` (clearing its reason), it continues from its last indexed block, backfilling what it missed. On a chain that reads balances (Solana, Ethereum) one left behind the chain's final block is not read back: its balance is read there and one `adjustment` leg closes the gap.
  */
@@ -3324,13 +4015,13 @@ function walletIndexUpdate(Client $client, WalletIndexUpdateRequest $request): W
 }
 
 /**
- * `POST /v1/wallets/{id}/indexes`.
+ * `POST /api/org/wallets/{id}/indexes`.
  */
 const WALLET_INDEXES_CREATE = new Operation(
     id: 'wallet_indexes_create',
     method: 'POST',
-    path: '/v1/wallets/{id}/indexes',
-    templates: ['com.hashinbox.wallets[{id}].indexes'],
+    path: '/api/org/wallets/{id}/indexes',
+    templates: ['com.hashinbox.org.wallets[{id}].indexes'],
 );
 
 /**
@@ -3365,7 +4056,7 @@ final readonly class WalletIndexesCreateRequest implements Request
 }
 
 /**
- * Index a wallet in an asset: `POST /v1/wallets/{id}/indexes`.
+ * Index a wallet in an asset: `POST /api/org/wallets/{id}/indexes`.
  *
  * Indexes the wallet in `asset` from `start` (absent: the chain's tip), at once (the network's next indexing step picks it). An asset already indexed keeps its first start (200). A `start` above the chain's tip, or below it less the network's `max_depth`, is refused (400). On a chain that reads balances (Solana, Ethereum) the index starts at the chain's final block whatever `start` says (kept as `requested_from`): its balances are null until the chain's balance read there opens it with an `adjustment` leg. A start the node no longer serves moves forward to the first block it serves before indexing begins.
  */
@@ -3375,13 +4066,13 @@ function walletIndexesCreate(Client $client, WalletIndexesCreateRequest $request
 }
 
 /**
- * `POST /v1/wallets`.
+ * `POST /api/org/wallets`.
  */
 const WALLETS_CREATE = new Operation(
     id: 'wallets_create',
     method: 'POST',
-    path: '/v1/wallets',
-    templates: ['com.hashinbox.wallets'],
+    path: '/api/org/wallets',
+    templates: ['com.hashinbox.org.wallets'],
 );
 
 /**
@@ -3413,9 +4104,9 @@ final readonly class WalletsCreateRequest implements Request
 }
 
 /**
- * Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /v1/wallets`.
+ * Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /api/org/wallets`.
  *
- * With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
+ * With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
  */
 function walletsCreate(Client $client, WalletsCreateRequest $request): Wallet
 {
@@ -3423,13 +4114,13 @@ function walletsCreate(Client $client, WalletsCreateRequest $request): Wallet
 }
 
 /**
- * `GET /v1/wallets`.
+ * `GET /api/org/wallets`.
  */
 const WALLETS_LIST = new Operation(
     id: 'wallets_list',
     method: 'GET',
-    path: '/v1/wallets',
-    templates: ['com.hashinbox.wallets:read'],
+    path: '/api/org/wallets',
+    templates: ['com.hashinbox.org.wallets:read'],
 );
 
 /**
@@ -3472,7 +4163,7 @@ final readonly class WalletsListRequest implements Request
 }
 
 /**
- * List the wallets: `GET /v1/wallets`.
+ * List the wallets: `GET /api/org/wallets`.
  *
  * Keyed wallets and watched addresses, a page in wallet ID order, each with its tags and its indexes: their balances (exact atomic units), progress and legs. A caller granted only some wallets reads each by its ID.
  */

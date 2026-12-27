@@ -190,6 +190,14 @@ fn login() -> SessionCreateRequest {
     SessionCreateRequest { body }
 }
 
+/// The user a login answers.
+fn user() -> serde_json::Value {
+    json!({
+        "id": "u", "email": "u@example.com", "name": "U", "login": true, "recovery": false,
+        "scopes": {}, "created_at": 0,
+    })
+}
+
 #[tokio::test]
 async fn it_sends_the_path_query_body_and_bearer() {
     let (url, log) = server(|n, _| match n {
@@ -216,16 +224,16 @@ async fn it_sends_the_path_query_body_and_bearer() {
         .await
         .unwrap();
     let seen = log.lock().unwrap().clone();
-    assert_eq!(seen[0].line, "GET /v1/wallets/a%2Fb%20c HTTP/1.1");
+    assert_eq!(seen[0].line, "GET /api/org/wallets/a%2Fb%20c HTTP/1.1");
     assert_eq!(seen[0].header("accept"), Some("application/json"));
-    assert_eq!(seen[1].line, "POST /v1/wallets HTTP/1.1");
+    assert_eq!(seen[1].line, "POST /api/org/wallets HTTP/1.1");
     assert_eq!(seen[1].header("content-type"), Some("application/json"));
     let sent: Value = serde_json::from_str(&seen[1].body).unwrap();
     assert_eq!(
         sent,
         json!({"chain": "ethereum", "network": "mainnet", "external_id": "c-1"})
     );
-    assert_eq!(seen[2].line, "DELETE /v1/session?all=true HTTP/1.1");
+    assert_eq!(seen[2].line, "DELETE /api/session?all=true HTTP/1.1");
     let token = held.token.to_lowercase();
     assert!(seen.iter().all(|seen| seen.bearer() == Some(&token)));
 }
@@ -307,8 +315,8 @@ async fn any_other_401_for_the_session_logs_out_unasked() {
 
 #[tokio::test]
 async fn login_sends_no_bearer_its_401_keeps_the_session_the_caller_keeps_the_new_one() {
-    let issued = session("com.hashinbox.wallets");
-    let body = json!({"token": issued.token, "expires_at": 0, "scopes": {}});
+    let issued = session("com.hashinbox.org.wallets");
+    let body = json!({"token": issued.token, "expires_at": 0, "user": user()});
     let (url, log) = server(move |n, _| match n {
         0 => unauthenticated(reason::TOTP_REQUIRED),
         1 => (201, head("application/json"), body.to_string()),
@@ -329,17 +337,17 @@ async fn login_sends_no_bearer_its_401_keeps_the_session_the_caller_keeps_the_ne
         .unwrap();
     let seen = log.lock().unwrap().clone();
     assert_eq!((seen[0].bearer(), seen[1].bearer()), (None, None));
-    assert_eq!(seen[1].line, "POST /v1/session HTTP/1.1");
+    assert_eq!(seen[1].line, "POST /api/session HTTP/1.1");
     let sent: Value = serde_json::from_str(&seen[1].body).unwrap();
     assert_eq!(sent, json!({"email": "a@b", "password": "pw"}));
-    assert_eq!(seen[2].line, "DELETE /v1/session?all=true HTTP/1.1");
+    assert_eq!(seen[2].line, "DELETE /api/session?all=true HTTP/1.1");
     let token = issued.token.to_lowercase();
     assert_eq!(seen[2].bearer(), Some(token.as_str()));
 }
 
 #[tokio::test]
 async fn an_answers_x_session_becomes_the_stores_session() {
-    let renewed = session("com.hashinbox.wallets").token;
+    let renewed = session("com.hashinbox.org.wallets").token;
     let line = format!("{}: {renewed}\r\n", header::SESSION);
     let (url, log) = server(move |n, _| match n {
         0 => (200, head("application/json") + &line, wallet().to_string()),
@@ -420,7 +428,7 @@ async fn a_cancelled_code_returns_the_401_and_keeps_the_session() {
 #[tokio::test]
 async fn a_logins_totp_required_asks_too_its_wrong_password_just_fails() {
     let issued = session("com.hashinbox").token;
-    let body = json!({"token": issued, "expires_at": 0, "scopes": {}});
+    let body = json!({"token": issued, "expires_at": 0, "user": user()});
     let (url, log) = server(move |n, _| match n {
         0 => unauthenticated(reason::TOTP_REQUIRED),
         1 => ok(body.clone()),
@@ -560,7 +568,7 @@ async fn a_stream_yields_its_events() {
         ]
     );
     let seen = log.lock().unwrap().clone();
-    assert_eq!(seen[0].line, "GET /v1/logs/stream?level=info HTTP/1.1");
+    assert_eq!(seen[0].line, "GET /api/org/logs/stream?level=info HTTP/1.1");
     assert!(seen[0].head.contains("accept: text/event-stream"));
 }
 

@@ -18,7 +18,7 @@ use base::{
 use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
 use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
 
-use crate::{api::AppState, usecase, usecase::workers};
+use crate::{api::AppState, models::organization::OrgId, usecase, usecase::workers};
 use tasks::Executor;
 
 pub(crate) use api::{Api, ROOT_EMAIL, ROOT_PASSWORD, Wallet, as_root};
@@ -44,7 +44,7 @@ impl Mounted for chain_ethereum::testing::Ethereum {
     type Factory = chain_ethereum::Factory;
 }
 
-/// The server over a mock chain, on its own SQLite file.
+/// The server over a mock chain, on its own database.
 pub(crate) struct App {
     pub(crate) api: Api,
     db: crate::db::Db,
@@ -70,6 +70,7 @@ impl App {
         clear(&db).await;
         let container = Container::new(usecase::sdk::Stores::storage(
             db.clone(),
+            OrgId::default_org(),
             Default::default(),
         ));
         for (network, nodes) in networks {
@@ -81,33 +82,31 @@ impl App {
             container.register::<T::Factory>(network, transport);
         }
         let state = Arc::new(AppState {
-            container: Arc::new(container),
+            containers: scripted::running(&db, &Arc::new(container)),
             queue: usecase::tasks::queue(db.clone()),
-            actions: Arc::new(usecase::workers::trigger::actions::registry()),
             logs: crate::usecase::logs::feed(),
             db: db.clone(),
             candles: Default::default(),
-            chains: Default::default(),
+            multitenant: None,
             root_exists: Default::default(),
             stream: Default::default(),
         });
-        let (container, queue, actions) = (&state.container, &state.queue, &state.actions);
+        let (containers, queue) = (&state.containers, &state.queue);
         let jobs = Executor::new(queue.clone(), TICK)
             .add(workers::index::Index::new(
-                container.clone(),
+                containers.clone(),
                 db.clone(),
                 queue.clone(),
             ))
-            .add(workers::prune::Prune::new(db.clone(), container.clone()))
+            .add(workers::prune::Prune::new(db.clone(), containers.clone()))
             .add(workers::broadcast::Broadcast::new(
-                container.clone(),
+                containers.clone(),
                 db.clone(),
             ))
             .add(workers::trigger::Round::new(
-                container.clone(),
+                containers.clone(),
                 db.clone(),
                 queue.clone(),
-                actions.clone(),
             ))
             .run();
         let router = as_root(crate::api::router(state)).await;
@@ -122,7 +121,7 @@ impl App {
 
 impl App {
     /// Runs `sql` on the server's file: a fault planted under the API
-    /// (a SQLite trigger refusing a write).
+    /// (a SQL trigger refusing a write).
     pub(crate) async fn sql(&self, sql: &'static str) {
         let mut conn = self.db.conn().await.expect("a connection");
         conn.batch_execute(sql).await.expect("the statement runs");
@@ -148,9 +147,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::begin(&mut conn, async |tx| {
         let (chain, name) = (network.network.chain.to_string(), network.network.name);
-        dsql::sql_query(
-            "INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms, \
-             confirmations, settings) VALUES (?, ?, ?, ?, TRUE, ?, ?, ?)",
+        diesel::sql_query(
+            "INSERT INTO network (org_id, chain, network, chain_id, testnet, enabled, \
+             block_time_ms, confirmations, settings) VALUES ('default', $1, $2, $3, $4, TRUE, $5, $6, $7)",
         )
         .bind::<Text, _>(&chain)
         .bind::<Text, _>(&name)
@@ -168,9 +167,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
                 base::AssetKind::Native => "native",
                 base::AssetKind::Contract => "contract",
             };
-            dsql::sql_query(
-                "INSERT INTO network_asset (chain, network, asset, kind, contract, ticker, \
-                 decimals) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            diesel::sql_query(
+                "INSERT INTO network_asset (org_id, chain, network, asset, kind, contract, \
+                 ticker, decimals) VALUES ('default', $1, $2, $3, $4, $5, $6, $7)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)
@@ -183,8 +182,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .await?;
         }
         for (position, url) in urls.iter().enumerate() {
-            dsql::sql_query(
-                "INSERT INTO network_endpoint (chain, network, url, position) VALUES (?, ?, ?, ?)",
+            diesel::sql_query(
+                "INSERT INTO network_endpoint (org_id, chain, network, url, position) \
+                 VALUES ('default', $1, $2, $3, $4)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)

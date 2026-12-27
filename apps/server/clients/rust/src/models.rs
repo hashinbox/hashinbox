@@ -56,7 +56,7 @@ pub struct Asset {
     pub ticker: Option<String>,
 }
 
-/// `GET /v1/assets`: every configured asset.
+/// `GET /api/org/assets`: every configured asset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssetList {
     /// Assets in network, then id, order.
@@ -89,7 +89,7 @@ pub struct Block {
     pub timestamp: Option<i64>,
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks`: a page of blocks.
+/// `GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockList {
     /// Live kept blocks, latest first.
@@ -99,7 +99,7 @@ pub struct BlockList {
     pub next_cursor: Option<String>,
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+/// `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
 /// page of a block's transactions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockTransactions {
@@ -163,7 +163,7 @@ pub struct ConfiguredNetwork {
     pub tip: LiveTip,
 }
 
-/// `POST /v1/user/keys` body.
+/// `POST /api/org/keys` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateKeyRequest {
     /// Unix ms it stops working; never when absent.
@@ -171,29 +171,29 @@ pub struct CreateKeyRequest {
     pub expires_at: Option<i64>,
     /// What it is for, 1 to 128 characters: `shop backend`.
     pub name: String,
-    /// Its scopes, packed, covered by the caller's; the caller's when
-    /// absent.
+    /// Its scopes, packed, `com.hashinbox.org` or below, covered by the
+    /// caller's; the caller's in the organization when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<BTreeMap<String, ScopeGroup>>,
 }
 
-/// `POST /v1/session` body: `email` and `password` or `passphrase` (and
+/// `POST /api/session` body: `email` and `password` or `passphrase` (and
 /// the `X-Totp` header) log in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     /// A login: the user's email.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// A login: the recovery passphrase (12 words, any spacing or case),
-    /// for any user; or `password`, not both.
+    /// A login: the user's recovery passphrase (12 words, any spacing or
+    /// case); or `password`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<String>,
     /// A login: the user's password; or `passphrase`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Fewer scopes than the user's, packed
-    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-    /// absent.
+    /// Fewer scopes than the user's, everywhere or in any organization,
+    /// packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+    /// they change, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<BTreeMap<String, ScopeGroup>>,
     /// Seconds it lasts, 1 or more; 43200 when absent.
@@ -201,7 +201,7 @@ pub struct CreateSessionRequest {
     pub ttl: Option<i64>,
 }
 
-/// `POST /v1/users` body.
+/// `POST /api/org/users` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateUserRequest {
     /// Its login, unique.
@@ -212,13 +212,14 @@ pub struct CreateUserRequest {
     /// (the root user needs one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Its scopes, packed, covered by the creator's; none when absent.
-    /// The root user holds every scope.
+    /// Its scopes in the organization, packed, `com.hashinbox.org` or below,
+    /// covered by the creator's; none when absent. The root user holds every
+    /// scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<BTreeMap<String, ScopeGroup>>,
 }
 
-/// `POST /v1/wallets/{id}/indexes` body.
+/// `POST /api/org/wallets/{id}/indexes` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateWalletIndexRequest {
     /// The asset id to index the wallet in.
@@ -231,7 +232,7 @@ pub struct CreateWalletIndexRequest {
     pub start: Option<i64>,
 }
 
-/// `POST /v1/wallets` body: a wallet in one network, created without
+/// `POST /api/org/wallets` body: a wallet in one network, created without
 /// indexes. With `secret`, its key is imported and kept; else with
 /// `address`, the address is watched without a key; with neither, a new key
 /// is generated and kept.
@@ -241,13 +242,13 @@ pub struct CreateWalletRequest {
     /// address the key must derive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// Chain name, as `GET /v1/assets` lists it.
+    /// Chain name, as `GET /api/org/assets` lists it.
     pub chain: String,
     /// Your own reference for the wallet (e.g. your customer id), 1 to 128
     /// characters once trimmed; not unique.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
-    /// Network name, as `GET /v1/assets` lists it.
+    /// Network name, as `GET /api/org/assets` lists it.
     pub network: String,
     /// A raw private key in the chain's import format: Ethereum hex, Solana
     /// Base58 secret or keypair, Bitcoin WIF.
@@ -276,8 +277,8 @@ pub struct CreatedUser {
     /// `Authorization: Bearer …`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    /// The user.
-    pub user: User,
+    /// The user, in the organization.
+    pub user: OrgUser,
 }
 
 /// What a client needs past the reason: the fields that failed their check
@@ -389,42 +390,14 @@ impl fmt::Display for IndexState {
 pub struct IssuedSession {
     /// Unix seconds it expires.
     pub expires_at: i64,
-    /// What it may do, packed.
-    pub scopes: BTreeMap<String, ScopeGroup>,
+    /// The fewer scopes it asked for, packed; absent: all the user's, as they
+    /// change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<BTreeMap<String, ScopeGroup>>,
     /// The JWT: send it as `Authorization: Bearer …`.
     pub token: String,
-    /// The logged-in user (a login only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<User>,
-}
-
-/// Who issued a session.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Issuer {
-    #[serde(rename = "user")]
-    User,
-    #[serde(rename = "key")]
-    Key,
-    /// A value this client does not know.
-    #[serde(untagged)]
-    Unknown(String),
-}
-
-impl Issuer {
-    /// Its value on the wire.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::User => "user",
-            Self::Key => "key",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl fmt::Display for Issuer {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(self.as_str())
-    }
+    /// The logged-in user.
+    pub user: User,
 }
 
 /// One job of the queue.
@@ -471,7 +444,7 @@ pub struct JobCounts {
     pub succeeded: i64,
 }
 
-/// `GET /v1/jobs`: a page of jobs.
+/// `GET /api/org/jobs`: a page of jobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobList {
     /// The jobs last written, latest first.
@@ -522,7 +495,7 @@ impl fmt::Display for JobState {
     }
 }
 
-/// `GET /v1/user/keys`: a page of keys.
+/// `GET /api/org/keys`: a page of keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeyList {
     /// The caller's user's keys, in id order.
@@ -687,7 +660,7 @@ pub struct Leg {
     pub wallet_index_id: String,
 }
 
-/// `GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
+/// `GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LegPage {
     /// Live mined legs, latest first, each with the balance after it
@@ -696,15 +669,6 @@ pub struct LegPage {
     /// Pass as `cursor` for the next page; null on the last page. Always
     /// present.
     pub next_cursor: Option<String>,
-}
-
-/// A setting as listed: its value, or for a secret one only whether it is
-/// set.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Listed {
-    Setting(Setting),
-    SecretSetting(SecretSetting),
 }
 
 /// One configured asset: its id, where its wallets live, and what they hold.
@@ -738,7 +702,7 @@ pub struct LogEntry {
     /// Its fields and its spans' (`network`, `node`, …), as text.
     pub fields: BTreeMap<String, String>,
     /// Its id, newest highest: given as it is kept, so the same on the live
-    /// stream (`/v1/logs/stream`) as stored.
+    /// stream (`/api/org/logs/stream`) as stored.
     pub id: i64,
     /// The job it ran in; always present, null: none.
     pub job_id: Option<i64>,
@@ -752,7 +716,7 @@ pub struct LogEntry {
     /// Its network's name; always present, null: no network's.
     pub network: Option<String>,
     /// The event's code: `rpc.http.failed`, `index.step`, … Its message is
-    /// its template (`GET /v1/logs/messages`) filled from `fields`.
+    /// its template (`GET /api/logs/messages`) filled from `fields`.
     pub target: String,
     /// The transaction it concerns (`{chain}.{network}.{txid}`); always
     /// present, null: none.
@@ -810,14 +774,14 @@ pub struct MarketCandle1h {
     pub updated_at: i64,
 }
 
-/// `GET /v1/markets/{name}/candles`.
+/// `GET /api/markets/{name}/candles`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketCandles {
     /// The market's hourly candles of the asset, oldest first.
     pub candles: Vec<MarketCandle1h>,
 }
 
-/// `GET /v1/markets`.
+/// `GET /api/markets`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketList {
     /// Every market, by name.
@@ -1034,7 +998,7 @@ pub struct NetworkIndexing {
 /// Every stored network.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkList {
-    /// Every chain this server runs, which `POST /v1/networks` takes.
+    /// Every chain this server runs, which `POST /api/org/networks` takes.
     pub chains: Vec<String>,
     /// Networks in chain, then name, order.
     pub networks: Vec<ConfiguredNetwork>,
@@ -1057,7 +1021,7 @@ pub struct NetworkRoutes {
     pub routes: Vec<RpcRoute>,
 }
 
-/// `GET /v1/networks/{chain}/{network}/transactions`: a page of transactions.
+/// `GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkTransactions {
     /// Pass as `cursor` for the next page; null on the last page. Always
@@ -1067,12 +1031,12 @@ pub struct NetworkTransactions {
     pub transactions: Vec<Transaction>,
 }
 
-/// `POST /v1/networks` body.
+/// `POST /api/org/networks` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NewNetwork {
     /// The chain's block (slot) time, in milliseconds.
     pub block_time_ms: i64,
-    /// A chain of `GET /v1/networks`' `chains`.
+    /// A chain of `GET /api/org/networks`' `chains`.
     pub chain: String,
     /// The chain's own id of the network, as its nodes report it: the EVM
     /// chain id, the Solana or Tron genesis hash; null or empty for
@@ -1090,6 +1054,63 @@ pub struct NewNetwork {
     pub testnet: bool,
 }
 
+/// A user as their organization lists them: the person, and what they may do there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrgUser {
+    /// Unix ms they were added.
+    pub created_at: i64,
+    /// Unix ms they were disabled in this organization: they and their keys
+    /// refused there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at: Option<i64>,
+    /// Their login, unique.
+    pub email: String,
+    /// The user's id, a uuid v7.
+    pub id: String,
+    /// Whether they have a password.
+    pub login: bool,
+    /// Their name, as shown.
+    pub name: String,
+    /// What they may do in this organization, packed in JSON
+    /// (`{"com.hashinbox": "org.wallets:read"}`); `com.hashinbox.org` or
+    /// below.
+    pub scopes: BTreeMap<String, ScopeGroup>,
+}
+
+/// `GET /api/org/users`: a page of the organization's users.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrgUserList {
+    /// Pass as `cursor` for the next page; null on the last page. Always
+    /// present.
+    pub next_cursor: Option<String>,
+    /// Users in id order, each with the scopes it holds there.
+    pub users: Vec<OrgUser>,
+}
+
+/// The request's organization.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrganizationRead {
+    /// Its id, also its subdomain.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// Every public setting's value (its default when never written), by
+    /// key: `{"instance": "hashinbox"}`.
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+
+/// Who asks to change the recovery passphrase, proved again: the current
+/// password or the current words, exactly one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryProof {
+    /// The current 12 words; or `current_password`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_passphrase: Option<String>,
+    /// The current password; or `current_passphrase`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+}
+
 /// The health of every indexed network.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -1099,7 +1120,7 @@ pub struct Report {
     pub ready: bool,
 }
 
-/// `POST /v1/networks/endpoints` body.
+/// `POST /api/org/networks/endpoints` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcAdditions {
     /// Nodes to append, each after its network's current ones, in order.
@@ -1138,7 +1159,7 @@ pub struct RpcNodeFailure {
     pub message: String,
 }
 
-/// `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+/// `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
 /// what disabled or enabled a node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcNodeFailureList {
@@ -1202,14 +1223,14 @@ pub struct RpcNodeStats {
     pub updated_at: i64,
 }
 
-/// `POST /v1/networks/{chain}/{network}/endpoints/test` body.
+/// `POST /api/org/networks/{chain}/{network}/endpoints/test` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcNodeTest {
     /// The node's URL, written as `endpoints` writes one.
     pub url: String,
 }
 
-/// `POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body.
+/// `POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcNodes {
     /// One to 16 distinct node URLs, in failover order. A URL carries everything:
@@ -1229,7 +1250,7 @@ pub struct RpcRoute {
     pub method: String,
 }
 
-/// `PUT /v1/networks/{chain}/{network}/routes` body.
+/// `PUT /api/org/networks/{chain}/{network}/routes` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcRoutes {
     /// Every route of the network; empty: none. A method appears once, over
@@ -1240,7 +1261,7 @@ pub struct RpcRoutes {
 /// One send job of a run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunJob {
-    /// The job id: `GET /v1/jobs/{id}` reads it.
+    /// The job id: `GET /api/org/jobs/{id}` reads it.
     pub id: String,
     /// Why it failed, or why its last attempt is being retried; always
     /// present.
@@ -1292,21 +1313,7 @@ pub enum ScopeGroup {
     List(Vec<String>),
 }
 
-/// A secret setting as listed: never its value or default.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SecretSetting {
-    /// What it is for: its declaration's doc comment.
-    pub description: String,
-    /// Its name: `recovery_passphrase`.
-    pub key: String,
-    /// Whether it has been set.
-    pub set: bool,
-    /// When it was last set (Unix ms); absent when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-}
-
-/// `POST /v1/wallets/{id}/transactions` body: one payment from the path's
+/// `POST /api/org/wallets/{id}/transactions` body: one payment from the path's
 /// wallet in one asset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Send {
@@ -1326,7 +1333,7 @@ pub struct Send {
 /// An enqueued send.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendAccepted {
-    /// The send job; `GET /v1/jobs/{id}` reports it.
+    /// The send job; `GET /api/org/jobs/{id}` reports it.
     pub job: String,
 }
 
@@ -1346,34 +1353,26 @@ pub struct ServerHour {
 /// The caller's session, decoded and checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionRead {
-    /// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-    /// empty for a key's.
+    /// How its login proved who it is (`pwd` or `passphrase`, then `otp`).
     pub amr: Vec<Amr>,
     /// Unix seconds.
     pub expires_at: i64,
     /// Unix seconds.
     pub issued_at: i64,
-    /// Its key, when a key issued it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<UserKey>,
-    /// Who issued it.
-    pub kind: Issuer,
-    /// What it may do, packed.
+    /// What it may do above organizations, packed.
     pub scopes: BTreeMap<String, ScopeGroup>,
-    /// Who it is for; always present, null: not said.
-    pub sub: Option<String>,
     /// Its user.
     pub user: User,
 }
 
-/// `PATCH /v1/markets/{name}` body.
+/// `PATCH /api/markets/{name}` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetMarketRequest {
     /// Whether it is asked for quotes.
     pub feed: bool,
 }
 
-/// `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body.
+/// `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetRpcNodeState {
     /// Why, kept in its records (`failures`); none: `by hand`.
@@ -1402,15 +1401,14 @@ pub struct Setting {
     pub value: serde_json::Value,
 }
 
-/// `GET /v1/settings`.
+/// `GET /api/org/settings`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingList {
-    /// Every setting, in declaration order: a secret one as `{key, set,
-    /// description}` only.
-    pub settings: Vec<Listed>,
+    /// Every setting, in declaration order.
+    pub settings: Vec<Setting>,
 }
 
-/// `GET /v1/stats`.
+/// `GET /api/org/stats`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     /// Distinct addresses indexed, keyed or watch-only.
@@ -1485,20 +1483,20 @@ pub struct StoredNetwork {
     pub testnet: bool,
 }
 
-/// `GET /v1/wallets/tags`: a page of tags.
+/// `GET /api/org/wallets/tags`: a page of tags.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TagList {
     /// Pass as `cursor` for the next page; null on the last page. Always
     /// present.
     pub next_cursor: Option<String>,
     /// Tags in use on any wallet, sorted, each once. A wallet's own tags are
-    /// on it (`GET /v1/wallets`).
+    /// on it (`GET /api/org/wallets`).
     pub tags: Vec<String>,
 }
 
 /// A kept transaction: its `transaction` row and its kept legs. The API
-/// shows it as is. Read in one query: its legs come as a JSON array SQLite
-/// builds (`legs`).
+/// shows it as is. Read in one query: its legs come as a JSON array the
+/// database builds (`legs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// Its block; null while pending.
@@ -1537,7 +1535,7 @@ pub struct Trigger {
     /// What it does: `{"name": "send", "input": {"source": target, "asset":
     /// id, "destination": target, "amount": amount}}`.
     pub action: serde_json::Value,
-    /// Chain name, as `GET /v1/assets` lists it.
+    /// Chain name, as `GET /api/org/assets` lists it.
     pub chain: String,
     /// When it acts: `{"since": {"seconds": …}}` and compares under
     /// `all`/`any`/`not`.
@@ -1555,7 +1553,7 @@ pub struct Trigger {
     /// Its slug: 1 to 64 of `[a-z0-9-]`.
     pub id: String,
     pub last_round: Option<LastRound>,
-    /// Network name, as `GET /v1/assets` lists it.
+    /// Network name, as `GET /api/org/assets` lists it.
     pub network: String,
     /// Which wallet indexes it acts on: `{"ids": […]}`, `{"asset": "…"}`,
     /// `{"tag": "…"}`, `{"untagged": {}}`, `{"all": […]}`, `{"any": […]}`, `{"not": …}`.
@@ -1564,14 +1562,14 @@ pub struct Trigger {
     pub updated_at: i64,
 }
 
-/// `POST /v1/triggers` body: triggers of one network stored together, all or none.
+/// `POST /api/org/triggers` body: triggers of one network stored together, all or none.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerBatch {
     /// One to 16 triggers, each with its `id`.
     pub triggers: Vec<TriggerDefinition>,
 }
 
-/// `POST /v1/triggers`: the triggers created.
+/// `POST /api/org/triggers`: the triggers created.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerBatchCreated {
     /// The batch's triggers, in its order.
@@ -1596,7 +1594,7 @@ pub struct TriggerDefinition {
     pub selector: serde_json::Value,
 }
 
-/// `GET /v1/triggers`: a page of triggers.
+/// `GET /api/org/triggers`: a page of triggers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerList {
     /// Pass as `cursor` for the next page; null on the last page. Always
@@ -1620,7 +1618,7 @@ pub struct TriggerRun {
     pub stats: TriggerStats,
 }
 
-/// `GET /v1/triggers/{id}/runs`: a page of runs.
+/// `GET /api/org/triggers/{id}/runs`: a page of runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerRunList {
     /// Pass as `cursor` for the next page; null on the last page. Always
@@ -1655,14 +1653,14 @@ pub struct TwoFactor {
     pub created_at: i64,
 }
 
-/// `POST /v1/user/2fa`.
+/// `POST /api/user/2fa`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TwoFactorStarted {
     /// The `otpauth://` URI for an authenticator app (its QR code).
     pub uri: String,
 }
 
-/// `PUT /v1/user` body: what changes.
+/// `PUT /api/user` body: what changes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateOwnUserRequest {
     /// The new password, 8 characters at least; the current one is not
@@ -1670,18 +1668,20 @@ pub struct UpdateOwnUserRequest {
     pub password: String,
 }
 
-/// `PATCH /v1/users/{id}` body: what changes.
+/// `PATCH /api/org/users/{id}` body: what changes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateUserRequest {
-    /// Disabled (it, its keys and every session refused), or enabled again.
+    /// Disabled in the organization (as if not in it, its keys refused), or
+    /// enabled again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
-    /// Its new scopes, packed, covered by the caller's.
+    /// Its new scopes in the organization, packed, `com.hashinbox.org` or
+    /// below, covered by the caller's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<BTreeMap<String, ScopeGroup>>,
 }
 
-/// `PATCH /v1/wallets/{id}/indexes/{asset}` body.
+/// `PATCH /api/org/wallets/{id}/indexes/{asset}` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateWalletIndexRequest {
     /// `paused`: skipped, no facts kept for blocks while paused; `indexing`:
@@ -1690,8 +1690,8 @@ pub struct UpdateWalletIndexRequest {
     pub index_state: IndexState,
 }
 
-/// One `user` row. Its JSON shows neither the password hash (only whether
-/// it has one, `login`) nor the session secret.
+/// One `user` row. Its JSON shows no hash (only whether it has one: `login`,
+/// `recovery`) nor the session secret.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct User {
     /// Unix ms.
@@ -1706,13 +1706,17 @@ pub struct User {
     /// Unix ms; every session issued in its second or before is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_at: Option<i64>,
-    /// The argon2id hash of its password; `None`: no dashboard login. In
+    /// The argon2id hash of its password; `None`: no password login. In
     /// JSON, `login`: whether it has one.
     pub login: bool,
     /// Its name, as shown.
     pub name: String,
-    /// The widest scopes it may issue, packed in JSON
-    /// (`{"com.hashinbox": ["wallets:read"]}`).
+    /// The argon2id hash of its recovery passphrase's words. In JSON,
+    /// `recovery`: whether it has one.
+    pub recovery: bool,
+    /// What it may do everywhere, packed in JSON
+    /// (`{"com.hashinbox": "logs:read"}`); in one organization, that one's
+    /// scopes besides.
     pub scopes: BTreeMap<String, ScopeGroup>,
 }
 
@@ -1738,42 +1742,51 @@ pub struct UserKey {
     /// Unix ms it was revoked: it and its sessions refused for good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
-    /// What it may do, covered by its user's; packed in JSON.
+    /// What it may do in its organization, packed in JSON; never more than
+    /// its user may there.
     pub scopes: BTreeMap<String, ScopeGroup>,
     /// The user that issued it.
     pub user_id: String,
 }
 
-/// `GET /v1/users`: a page of users.
+/// `GET /api/users`: a page of users.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserList {
     /// Pass as `cursor` for the next page; null on the last page. Always
     /// present.
     pub next_cursor: Option<String>,
-    /// Users in id (creation) order.
+    /// Users in id order, each with the scopes it holds everywhere.
     pub users: Vec<User>,
 }
 
-/// `GET /v1/user`.
+/// An organization a user is in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserOrganization {
+    /// The organization's id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// What the user may do there besides their own scopes, packed.
+    pub scopes: BTreeMap<String, ScopeGroup>,
+}
+
+/// `GET /api/user`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserRead {
-    /// The calling key, when a key calls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<UserKey>,
+    /// The organizations it is in, by id, and what it may do in each besides
+    /// its own scopes.
+    pub organizations: Vec<UserOrganization>,
     pub two_factor: Option<TwoFactor>,
     /// The caller's user.
     pub user: User,
 }
 
-/// The server's version, and its public settings.
+/// The server's version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Version {
     /// True on a fresh install (no user yet); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_root: Option<bool>,
-    /// Every public setting's value (its default when never written), by
-    /// key: `{"instance": "hashinbox"}`.
-    pub settings: BTreeMap<String, serde_json::Value>,
     /// The build's version: its git tag description, or the crate version.
     pub version: String,
 }
@@ -1869,7 +1882,7 @@ pub struct WalletIndex {
     pub wallet_id: String,
 }
 
-/// `GET /v1/wallets`: a page of wallets.
+/// `GET /api/org/wallets`: a page of wallets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WalletList {
     /// Pass as `cursor` for the next page; null on the last page. Always
@@ -1879,7 +1892,20 @@ pub struct WalletList {
     pub wallets: Vec<Wallet>,
 }
 
-/// `PUT /v1/settings/{key}` body.
+/// `PUT /api/user/recovery` body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WriteRecoveryRequest {
+    /// The current 12 words; or `current_password`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_passphrase: Option<String>,
+    /// The current password; or `current_passphrase`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+    /// The new words: 12 BIP39 words, any case and spacing.
+    pub passphrase: String,
+}
+
+/// `PUT /api/org/settings/{key}` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WriteSettingRequest {
     /// Its new value: JSON of the setting's type; `null`, where the type

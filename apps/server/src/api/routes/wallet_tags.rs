@@ -1,4 +1,4 @@
-//! `/v1/wallets/tags` and `/v1/wallets/{id}/tags/{tag}`: the labels on
+//! `/api/org/wallets/tags` and `/api/org/wallets/{id}/tags/{tag}`: the labels on
 //! wallets (kept on the wallet row) that trigger selectors pick by
 //! (`{"tag": "…"}`).
 
@@ -12,7 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, ensure};
 
@@ -20,23 +20,30 @@ use crate::models::Session;
 
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
-    models::wallet::{self, WalletId},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{
+        organization::OrgId,
+        wallet::{self, WalletId},
+    },
     usecase::wallets,
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list))
-        .routes(routes!(add, remove))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+        r.routes(routes!(add, remove));
+    });
 }
 
-/// `GET /v1/wallets/tags`: a page of tags.
+/// `GET /api/org/wallets/tags`: a page of tags.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = TagList)]
 struct ListResponse {
     /// Tags in use on any wallet, sorted, each once. A wallet's own tags are
-    /// on it (`GET /v1/wallets`).
+    /// on it (`GET /api/org/wallets`).
     tags: Vec<String>,
     /// Pass as `cursor` for the next page; null on the last page. Always
     /// present.
@@ -46,7 +53,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/wallets/tags",
+    path = "/api/org/wallets/tags",
     operation_id = "tags_list",
     summary = "List the tags in use",
     params(IndexParams),
@@ -60,16 +67,17 @@ struct ListResponse {
     tag = "triggers"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.wallets.tags:read");
+    scope::require!(session, "com.hashinbox.org.wallets.tags:read");
     let Query(index) = index?;
     let page = index.page("tags")?;
     let limit = page.limit;
     let tags = dsql::with_conn(&state.db, async |c| {
-        wallet::db::find_tags_page(c, page).await
+        wallet::db::find_tags_page(c, &org, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -104,7 +112,7 @@ impl TagPath {
 
 #[scope::utoipa(
     put,
-    path = "/v1/wallets/{id}/tags/{tag}",
+    path = "/api/org/wallets/{id}/tags/{tag}",
     operation_id = "wallet_tag_add",
     summary = "Tag a wallet",
     description = "Tags the wallet, keyed or watch-only; tagging twice keeps one tag.",
@@ -121,15 +129,21 @@ impl TagPath {
     tag = "triggers"
 )]
 async fn add(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].tags",
+        id = path.id
+    );
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
+    let container = state.containers.get(&org).await?;
     dsql::with_conn(&state.db, async |c| {
-        wallets::set_tag(&state.container, c, &id, path.tag, true).await
+        wallets::set_tag(&container, c, &org, &id, path.tag, true).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -137,7 +151,7 @@ async fn add(
 
 #[scope::utoipa(
     delete,
-    path = "/v1/wallets/{id}/tags/{tag}",
+    path = "/api/org/wallets/{id}/tags/{tag}",
     operation_id = "wallet_tag_remove",
     summary = "Untag a wallet",
     description = "Removes the tag from the wallet.",
@@ -154,15 +168,21 @@ async fn add(
     tag = "triggers"
 )]
 async fn remove(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].tags",
+        id = path.id
+    );
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
+    let container = state.containers.get(&org).await?;
     dsql::with_conn(&state.db, async |c| {
-        wallets::set_tag(&state.container, c, &id, path.tag, false).await
+        wallets::set_tag(&container, c, &org, &id, path.tag, false).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

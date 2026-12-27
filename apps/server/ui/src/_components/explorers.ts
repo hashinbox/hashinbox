@@ -1,4 +1,4 @@
-// Block explorer links, per network, as `GET /v1/networks` gives them; the
+// Block explorer links, per network, as `GET /api/org/networks` gives them; the
 // layout provides them, `Address` and `Transaction` read them.
 import { createContext, useContext } from 'react';
 

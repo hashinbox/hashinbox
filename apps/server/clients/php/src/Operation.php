@@ -11,8 +11,8 @@ namespace Hashinbox;
 final readonly class Operation
 {
     /**
-     * @param string $path The path template: `/v1/wallets/{id}`.
-     * @param list<string> $templates The scope templates: `com.hashinbox.wallets[{id}]:read`.
+     * @param string $path The path template: `/api/org/wallets/{id}`.
+     * @param list<string> $templates The scope templates: `com.hashinbox.org.wallets[{id}]:read`.
      */
     public function __construct(
         public string $id,

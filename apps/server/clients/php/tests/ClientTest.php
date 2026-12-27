@@ -44,6 +44,12 @@ use function Hashinbox\walletsCreate;
  */
 final class ClientTest extends TestCase
 {
+    /** The user a login answers. */
+    private const ISSUED_TO = [
+        'id' => 'u', 'email' => 'u@example.com', 'name' => 'U', 'login' => true,
+        'recovery' => false, 'scopes' => [], 'created_at' => 0,
+    ];
+
     private const WALLET = '{"id": "ethereum.mainnet.0xabc", "chain": "ethereum", "network": "mainnet", "address": "0xabc",'
         . ' "external_id": null, "indexes": {}, "keyed": true, "tags": []}';
 
@@ -119,13 +125,13 @@ final class ClientTest extends TestCase
         $api->send(new WalletsListRequest(limit: 5));
         keyRevoke($api, new KeyRevokeRequest('hip/a b'));
         [$post, $get, $delete] = $fake->sent;
-        self::assertSame('http://hashinbox.test/v1/wallets', $post['url']);
+        self::assertSame('http://hashinbox.test/api/org/wallets', $post['url']);
         self::assertSame('{"chain":"ethereum","network":"mainnet"}', $post['body']);
         self::assertSame('application/json', $post['headers']['Content-Type']);
         self::assertSame("Bearer {$user->token}", $post['headers']['Authorization']);
-        self::assertSame('http://hashinbox.test/v1/wallets?limit=5', $get['url']);
+        self::assertSame('http://hashinbox.test/api/org/wallets?limit=5', $get['url']);
         self::assertNull($get['body']);
-        self::assertSame(['DELETE', 'http://hashinbox.test/v1/user/keys/hip%2Fa%20b'], [$delete['method'], $delete['url']]);
+        self::assertSame(['DELETE', 'http://hashinbox.test/api/org/keys/hip%2Fa%20b'], [$delete['method'], $delete['url']]);
     }
 
     public function testAnErrorIsAnApiErrorAndAny401ForTheSessionDropsIt(): void
@@ -166,7 +172,7 @@ final class ClientTest extends TestCase
         $user = Json::object(Golden::load('session.json')['user']);
         $fake = self::fake(
             self::unauthenticated('totp_required'),
-            [201, Json::dump(['token' => $user['token'], 'expires_at' => $user['exp'], 'scopes' => (object) []])],
+            [201, Json::dump(['token' => $user['token'], 'expires_at' => $user['exp'], 'user' => self::ISSUED_TO])],
             [204, ''],
         );
         $kept = self::user();
@@ -184,7 +190,7 @@ final class ClientTest extends TestCase
         sessionDelete($api, new SessionDeleteRequest(all: true));
         self::assertSame([[null, null], [null, null], ['Bearer ' . Json::string($user['token']), null]], self::auth($fake));
         self::assertSame('{"email":"a@b.c","password":"pw"}', $fake->sent[1]['body']);
-        self::assertSame('/v1/session?all=true', $fake->sent[2]['url']);
+        self::assertSame('/api/session?all=true', $fake->sent[2]['url']);
     }
 
     public function testAnAnswersXSessionBecomesTheStoresSession(): void
@@ -243,7 +249,7 @@ final class ClientTest extends TestCase
         $user = Json::object(Golden::load('session.json')['user']);
         $fake = self::fake(
             self::unauthenticated('totp_required'),
-            [201, Json::dump(['token' => $user['token'], 'expires_at' => $user['exp'], 'scopes' => (object) []])],
+            [201, Json::dump(['token' => $user['token'], 'expires_at' => $user['exp'], 'user' => self::ISSUED_TO])],
             self::unauthenticated('wrong_credentials'),
         );
         $asked = 0;

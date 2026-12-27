@@ -1,6 +1,6 @@
-//! `GET /v1/networks`: every stored network (its row, assets, nodes and
+//! `GET /api/org/networks`: every stored network (its row, assets, nodes and
 //! index), its tip as last told, and the chains this server runs;
-//! `POST /v1/networks`: a new network, registered at once.
+//! `POST /api/org/networks`: a new network, registered at once.
 
 use std::sync::Arc;
 
@@ -11,15 +11,24 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::models::{NetworkAsset, Session, network_asset::NetworkAssetKind};
 
-use crate::{api::AppState, models::Network, usecase::networks};
+use crate::{
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{Network, organization::OrgId},
+    usecase::networks,
+};
 use error::Error;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(list, create))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, create));
+    });
 }
 
 /// The network's tip as its nodes last told it.
@@ -57,13 +66,13 @@ impl From<(Network, Option<u64>)> for NetworkResponse {
 struct ListResponse {
     /// Networks in chain, then name, order.
     networks: Vec<NetworkResponse>,
-    /// Every chain this server runs, which `POST /v1/networks` takes.
+    /// Every chain this server runs, which `POST /api/org/networks` takes.
     chains: Vec<String>,
 }
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks",
+    path = "/api/org/networks",
     operation_id = "networks_list",
     summary = "List every network, its assets, its RPC nodes, its indexing and its tip",
     description = "Every stored network: its row, its assets, its routes, its nodes (each \
@@ -80,16 +89,18 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks:read");
+    scope::require!(session, "com.hashinbox.org.networks:read");
+    let container = state.containers.get(&org).await?;
     let networks = dsql::with_conn(&state.db, async |c| {
-        networks::overview(&state.container, c).await
+        networks::overview(&container, c, &org).await
     })
     .await?;
     let networks = networks.into_iter().map(Into::into).collect();
-    let chains = state.chains.names();
+    let chains = state.containers.chains();
     Ok(Json(ListResponse { networks, chains }))
 }
 
@@ -103,12 +114,12 @@ struct NativeAsset {
     decimals: u32,
 }
 
-/// `POST /v1/networks` body.
+/// `POST /api/org/networks` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = NewNetwork)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
-    /// A chain of `GET /v1/networks`' `chains`.
+    /// A chain of `GET /api/org/networks`' `chains`.
     chain: String,
     /// The network's name: 1 to 64 of `a-z`, `0-9` and `-` (`my-devnet`).
     /// Bitcoin's names its network (`mainnet`, `testnet`, `signet`,
@@ -160,12 +171,12 @@ impl From<CreateRequest> for Network {
 
 #[scope::utoipa(
     post,
-    path = "/v1/networks",
+    path = "/api/org/networks",
     operation_id = "networks_create",
     summary = "Add a network",
     description = "Stores a network and its native currency in one write, checked by its \
         chain as a start reads it, then registers it at once, with no node: add its nodes \
-        with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
+        with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
     request_body = CreateRequest,
     responses(
         (status = 201, description = "Stored and registered", body = NetworkResponse),
@@ -179,19 +190,16 @@ impl From<CreateRequest> for Network {
     tag = "networks"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<NetworkResponse>), Error> {
-    scope::require!(session, "com.hashinbox.networks");
+    scope::require!(session, "com.hashinbox.org.networks");
     let Json(request) = request?;
     let network = Network::from(request);
     network.validate()?;
-    let (container, db, chains) = (&state.container, &state.db, &state.chains);
-    let network = dsql::with_conn(db, async |c| {
-        networks::create(container, c, db, chains, network).await
-    })
-    .await?;
+    let network = networks::create(&state.containers, &org, network).await?;
     Ok((StatusCode::CREATED, Json((network, None).into())))
 }
 
@@ -199,9 +207,9 @@ async fn create(
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Path)]
 pub(super) struct NetworkPath {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     network: String,
 }
 

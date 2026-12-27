@@ -1,4 +1,4 @@
-//! `/v1/wallets/{id}/indexes/{asset}/legs`: an index's mined legs, latest
+//! `/api/org/wallets/{id}/indexes/{asset}/legs`: an index's mined legs, latest
 //! first, a page at a time (its pending legs are on the index itself).
 
 use dsql::Paged as _;
@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
 };
 use serde::Serialize;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::Error;
 
@@ -18,16 +18,24 @@ use crate::models::Session;
 use super::wallet_indexes::IndexPath;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
-    models::leg::{self, Movement},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{
+        leg::{self, Movement},
+        organization::OrgId,
+    },
     usecase::wallets,
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(legs))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(legs));
+    });
 }
 
-/// `GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
+/// `GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = LegPage)]
 struct LegsResponse {
@@ -42,7 +50,7 @@ struct LegsResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/wallets/{id}/indexes/{asset}/legs",
+    path = "/api/org/wallets/{id}/indexes/{asset}/legs",
     operation_id = "wallet_index_legs_list",
     summary = "List an index's mined legs",
     description = "The index's legs in live blocks, latest first, each with the balance right \
@@ -59,6 +67,7 @@ struct LegsResponse {
     tag = "wallets"
 )]
 async fn legs(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
@@ -66,15 +75,16 @@ async fn legs(
 ) -> Result<Json<LegsResponse>, Error> {
     scope::require!(
         session,
-        "com.hashinbox.wallets[{id}].indexes:read",
+        "com.hashinbox.org.wallets[{id}].indexes:read",
         id = path.id
     );
     let Query(index) = index?;
     let page = index.page("legs")?;
     let limit = page.limit;
-    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let container = state.containers.get(&org).await?;
+    let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     let legs = dsql::with_conn(&state.db, async |c| {
-        leg::db::find_page(c, &index, page).await
+        leg::db::find_page(c, &org, &index, page).await
     })
     .await?;
     Ok(Json(LegsResponse {

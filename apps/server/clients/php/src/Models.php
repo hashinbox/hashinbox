@@ -71,7 +71,7 @@ final readonly class Asset
 }
 
 /**
- * `GET /v1/assets`: every configured asset.
+ * `GET /api/org/assets`: every configured asset.
  */
 final readonly class AssetList
 {
@@ -175,7 +175,7 @@ final readonly class Block
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks`: a page of blocks.
+ * `GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks.
  */
 final readonly class BlockList
 {
@@ -213,7 +213,7 @@ final readonly class BlockList
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+ * `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
  * page of a block's transactions.
  */
 final readonly class BlockTransactions
@@ -394,15 +394,15 @@ final readonly class ConfiguredNetwork
 }
 
 /**
- * `POST /v1/user/keys` body.
+ * `POST /api/org/keys` body.
  */
 final readonly class CreateKeyRequest
 {
     /**
      * @param string $name What it is for, 1 to 128 characters: `shop backend`.
      * @param ?int $expiresAt Unix ms it stops working; never when absent.
-     * @param array<string, string|list<string>>|null $scopes Its scopes, packed, covered by the caller's; the caller's when
-     *     absent.
+     * @param array<string, string|list<string>>|null $scopes Its scopes, packed, `com.hashinbox.org` or below, covered by the
+     *     caller's; the caller's in the organization when absent.
      */
     public function __construct(public string $name, public ?int $expiresAt = null, public ?array $scopes = null) {}
 
@@ -435,19 +435,19 @@ final readonly class CreateKeyRequest
 }
 
 /**
- * `POST /v1/session` body: `email` and `password` or `passphrase` (and
+ * `POST /api/session` body: `email` and `password` or `passphrase` (and
  * the `X-Totp` header) log in.
  */
 final readonly class CreateSessionRequest
 {
     /**
      * @param ?string $email A login: the user's email.
-     * @param ?string $passphrase A login: the recovery passphrase (12 words, any spacing or case),
-     *     for any user; or `password`, not both.
+     * @param ?string $passphrase A login: the user's recovery passphrase (12 words, any spacing or
+     *     case); or `password`, not both.
      * @param ?string $password A login: the user's password; or `passphrase`, not both.
-     * @param array<string, string|list<string>>|null $scopes Fewer scopes than the user's, packed
-     *     (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-     *     absent.
+     * @param array<string, string|list<string>>|null $scopes Fewer scopes than the user's, everywhere or in any organization,
+     *     packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+     *     they change, when absent.
      * @param ?int $ttl Seconds it lasts, 1 or more; 43200 when absent.
      */
     public function __construct(
@@ -498,7 +498,7 @@ final readonly class CreateSessionRequest
 }
 
 /**
- * `POST /v1/users` body.
+ * `POST /api/org/users` body.
  */
 final readonly class CreateUserRequest
 {
@@ -507,8 +507,9 @@ final readonly class CreateUserRequest
      * @param string $name Its name, 1 to 128 characters.
      * @param ?string $password Its password, 8 characters at least; absent: no dashboard login
      *     (the root user needs one).
-     * @param array<string, string|list<string>>|null $scopes Its scopes, packed, covered by the creator's; none when absent.
-     *     The root user holds every scope.
+     * @param array<string, string|list<string>>|null $scopes Its scopes in the organization, packed, `com.hashinbox.org` or below,
+     *     covered by the creator's; none when absent. The root user holds every
+     *     scope.
      */
     public function __construct(
         public string $email,
@@ -547,7 +548,7 @@ final readonly class CreateUserRequest
 }
 
 /**
- * `POST /v1/wallets/{id}/indexes` body.
+ * `POST /api/org/wallets/{id}/indexes` body.
  */
 final readonly class CreateWalletIndexRequest
 {
@@ -585,7 +586,7 @@ final readonly class CreateWalletIndexRequest
 }
 
 /**
- * `POST /v1/wallets` body: a wallet in one network, created without
+ * `POST /api/org/wallets` body: a wallet in one network, created without
  * indexes. With `secret`, its key is imported and kept; else with
  * `address`, the address is watched without a key; with neither, a new key
  * is generated and kept.
@@ -593,8 +594,8 @@ final readonly class CreateWalletIndexRequest
 final readonly class CreateWalletRequest
 {
     /**
-     * @param string $chain Chain name, as `GET /v1/assets` lists it.
-     * @param string $network Network name, as `GET /v1/assets` lists it.
+     * @param string $chain Chain name, as `GET /api/org/assets` lists it.
+     * @param string $network Network name, as `GET /api/org/assets` lists it.
      * @param ?string $address Address text in any form the chain accepts; with `secret`, the
      *     address the key must derive.
      * @param ?string $externalId Your own reference for the wallet (e.g. your customer id), 1 to 128
@@ -682,12 +683,12 @@ final readonly class CreatedKey
 final readonly class CreatedUser
 {
     /**
-     * @param User $user The user.
+     * @param OrgUser $user The user, in the organization.
      * @param ?int $expiresAt Unix seconds that session expires.
      * @param ?string $token The root user's session (a fresh install only): send it as
      *     `Authorization: Bearer …`.
      */
-    public function __construct(public User $user, public ?int $expiresAt = null, public ?string $token = null) {}
+    public function __construct(public OrgUser $user, public ?int $expiresAt = null, public ?string $token = null) {}
 
     /**
      * @param array<string, mixed> $data
@@ -697,7 +698,7 @@ final readonly class CreatedUser
         return new self(
             expiresAt: isset($data['expires_at']) ? Json::int($data['expires_at']) : null,
             token: isset($data['token']) ? Json::string($data['token']) : null,
-            user: User::fromJson(Json::object(Json::field($data, 'user'))),
+            user: OrgUser::fromJson(Json::object(Json::field($data, 'user'))),
         );
     }
 
@@ -868,15 +869,16 @@ final readonly class IssuedSession
 {
     /**
      * @param int $expiresAt Unix seconds it expires.
-     * @param array<string, string|list<string>> $scopes What it may do, packed.
      * @param string $token The JWT: send it as `Authorization: Bearer …`.
-     * @param ?User $user The logged-in user (a login only).
+     * @param User $user The logged-in user.
+     * @param array<string, string|list<string>>|null $scopes The fewer scopes it asked for, packed; absent: all the user's, as they
+     *     change.
      */
     public function __construct(
         public int $expiresAt,
-        public array $scopes,
         public string $token,
-        public ?User $user = null,
+        public User $user,
+        public ?array $scopes = null,
     ) {}
 
     /**
@@ -886,9 +888,9 @@ final readonly class IssuedSession
     {
         return new self(
             expiresAt: Json::int(Json::field($data, 'expires_at')),
-            scopes: Json::map(Json::field($data, 'scopes'), scopeGroupFromJson(...)),
+            scopes: isset($data['scopes']) ? Json::map($data['scopes'], scopeGroupFromJson(...)) : null,
             token: Json::string(Json::field($data, 'token')),
-            user: isset($data['user']) ? User::fromJson(Json::object($data['user'])) : null,
+            user: User::fromJson(Json::object(Json::field($data, 'user'))),
         );
     }
 
@@ -897,25 +899,12 @@ final readonly class IssuedSession
      */
     public function toJson(): array
     {
-        $data = [
-            'expires_at' => $this->expiresAt,
-            'scopes' => (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes),
-            'token' => $this->token,
-        ];
-        if ($this->user !== null) {
-            $data['user'] = (object) $this->user->toJson();
+        $data = ['expires_at' => $this->expiresAt, 'token' => $this->token, 'user' => (object) $this->user->toJson()];
+        if ($this->scopes !== null) {
+            $data['scopes'] = (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes);
         }
         return $data;
     }
-}
-
-/**
- * Who issued a session.
- */
-enum Issuer: string
-{
-    case User = 'user';
-    case Key = 'key';
 }
 
 /**
@@ -1040,7 +1029,7 @@ final readonly class JobCounts
 }
 
 /**
- * `GET /v1/jobs`: a page of jobs.
+ * `GET /api/org/jobs`: a page of jobs.
  */
 final readonly class JobList
 {
@@ -1088,7 +1077,7 @@ enum JobState: string
 }
 
 /**
- * `GET /v1/user/keys`: a page of keys.
+ * `GET /api/org/keys`: a page of keys.
  */
 final readonly class KeyList
 {
@@ -1346,7 +1335,7 @@ final readonly class Leg
 }
 
 /**
- * `GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
+ * `GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
  */
 final readonly class LegPage
 {
@@ -1382,19 +1371,6 @@ final readonly class LegPage
             'next_cursor' => $this->nextCursor,
         ];
     }
-}
-
-/**
- * A setting as listed: its value, or for a secret one only whether it is
- * set: the first of its variants `$data` decodes as.
- */
-function listedFromJson(mixed $data): Setting|SecretSetting
-{
-    return Json::first(
-        $data,
-        static fn(mixed $v): Setting => Setting::fromJson(Json::object($v)),
-        static fn(mixed $v): SecretSetting => SecretSetting::fromJson(Json::object($v)),
-    );
 }
 
 /**
@@ -1474,7 +1450,7 @@ final readonly class LogEntry
      * @param ?string $chain Its network's chain; always present, null: no network's.
      * @param array<string, string> $fields Its fields and its spans' (`network`, `node`, …), as text.
      * @param int $id Its id, newest highest: given as it is kept, so the same on the live
-     *     stream (`/v1/logs/stream`) as stored.
+     *     stream (`/api/org/logs/stream`) as stored.
      * @param ?int $jobId The job it ran in; always present, null: none.
      * @param string $level `error`, `warn`, `info`, `debug` or `trace`.
      * @param ?string $market The market it concerns (`binance`, …); always present, null: none.
@@ -1482,7 +1458,7 @@ final readonly class LogEntry
      *     null: none, the template's.
      * @param ?string $network Its network's name; always present, null: no network's.
      * @param string $target The event's code: `rpc.http.failed`, `index.step`, … Its message is
-     *     its template (`GET /v1/logs/messages`) filled from `fields`.
+     *     its template (`GET /api/logs/messages`) filled from `fields`.
      * @param ?string $transactionId The transaction it concerns (`{chain}.{network}.{txid}`); always
      *     present, null: none.
      * @param ?string $triggerId The trigger it concerns; always present, null: none.
@@ -1705,7 +1681,7 @@ final readonly class MarketCandle1h
 }
 
 /**
- * `GET /v1/markets/{name}/candles`.
+ * `GET /api/markets/{name}/candles`.
  */
 final readonly class MarketCandles
 {
@@ -1737,7 +1713,7 @@ final readonly class MarketCandles
 }
 
 /**
- * `GET /v1/markets`.
+ * `GET /api/markets`.
  */
 final readonly class MarketList
 {
@@ -2279,7 +2255,7 @@ final readonly class NetworkIndexing
 final readonly class NetworkList
 {
     /**
-     * @param list<string> $chains Every chain this server runs, which `POST /v1/networks` takes.
+     * @param list<string> $chains Every chain this server runs, which `POST /api/org/networks` takes.
      * @param list<ConfiguredNetwork> $networks Networks in chain, then name, order.
      */
     public function __construct(public array $chains, public array $networks) {}
@@ -2378,7 +2354,7 @@ final readonly class NetworkRoutes
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/transactions`: a page of transactions.
+ * `GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions.
  */
 final readonly class NetworkTransactions
 {
@@ -2416,13 +2392,13 @@ final readonly class NetworkTransactions
 }
 
 /**
- * `POST /v1/networks` body.
+ * `POST /api/org/networks` body.
  */
 final readonly class NewNetwork
 {
     /**
      * @param int $blockTimeMs The chain's block (slot) time, in milliseconds.
-     * @param string $chain A chain of `GET /v1/networks`' `chains`.
+     * @param string $chain A chain of `GET /api/org/networks`' `chains`.
      * @param int $confirmations Positions below the tip before a block counts as confirmed.
      * @param string $network The network's name: 1 to 64 of `a-z`, `0-9` and `-` (`my-devnet`).
      *     Bitcoin's names its network (`mainnet`, `testnet`, `signet`,
@@ -2479,6 +2455,180 @@ final readonly class NewNetwork
 }
 
 /**
+ * A user as their organization lists them: the person, and what they may do there.
+ */
+final readonly class OrgUser
+{
+    /**
+     * @param int $createdAt Unix ms they were added.
+     * @param string $email Their login, unique.
+     * @param string $id The user's id, a uuid v7.
+     * @param bool $login Whether they have a password.
+     * @param string $name Their name, as shown.
+     * @param array<string, string|list<string>> $scopes What they may do in this organization, packed in JSON
+     *     (`{"com.hashinbox": "org.wallets:read"}`); `com.hashinbox.org` or
+     *     below.
+     * @param ?int $disabledAt Unix ms they were disabled in this organization: they and their keys
+     *     refused there.
+     */
+    public function __construct(
+        public int $createdAt,
+        public string $email,
+        public string $id,
+        public bool $login,
+        public string $name,
+        public array $scopes,
+        public ?int $disabledAt = null,
+    ) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            createdAt: Json::int(Json::field($data, 'created_at')),
+            disabledAt: isset($data['disabled_at']) ? Json::int($data['disabled_at']) : null,
+            email: Json::string(Json::field($data, 'email')),
+            id: Json::string(Json::field($data, 'id')),
+            login: Json::bool(Json::field($data, 'login')),
+            name: Json::string(Json::field($data, 'name')),
+            scopes: Json::map(Json::field($data, 'scopes'), scopeGroupFromJson(...)),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        $data = [
+            'created_at' => $this->createdAt,
+            'email' => $this->email,
+            'id' => $this->id,
+            'login' => $this->login,
+            'name' => $this->name,
+            'scopes' => (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes),
+        ];
+        if ($this->disabledAt !== null) {
+            $data['disabled_at'] = $this->disabledAt;
+        }
+        return $data;
+    }
+}
+
+/**
+ * `GET /api/org/users`: a page of the organization's users.
+ */
+final readonly class OrgUserList
+{
+    /**
+     * @param ?string $nextCursor Pass as `cursor` for the next page; null on the last page. Always
+     *     present.
+     * @param list<OrgUser> $users Users in id order, each with the scopes it holds there.
+     */
+    public function __construct(public ?string $nextCursor, public array $users) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            nextCursor: isset($data['next_cursor']) ? Json::string($data['next_cursor']) : null,
+            users: Json::list(
+                Json::field($data, 'users'),
+                static fn(mixed $v): OrgUser => OrgUser::fromJson(Json::object($v)),
+            ),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        return [
+            'next_cursor' => $this->nextCursor,
+            'users' => array_map(static fn(OrgUser $v): mixed => (object) $v->toJson(), $this->users),
+        ];
+    }
+}
+
+/**
+ * The request's organization.
+ */
+final readonly class OrganizationRead
+{
+    /**
+     * @param string $id Its id, also its subdomain.
+     * @param string $name Its name.
+     * @param array<string, mixed> $settings Every public setting's value (its default when never written), by
+     *     key: `{"instance": "hashinbox"}`.
+     */
+    public function __construct(public string $id, public string $name, public array $settings) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            id: Json::string(Json::field($data, 'id')),
+            name: Json::string(Json::field($data, 'name')),
+            settings: Json::map(Json::field($data, 'settings'), static fn(mixed $v): mixed => $v),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        return ['id' => $this->id, 'name' => $this->name, 'settings' => (object) $this->settings];
+    }
+}
+
+/**
+ * Who asks to change the recovery passphrase, proved again: the current
+ * password or the current words, exactly one.
+ */
+final readonly class RecoveryProof
+{
+    /**
+     * @param ?string $currentPassphrase The current 12 words; or `current_password`, not both.
+     * @param ?string $currentPassword The current password; or `current_passphrase`, not both.
+     */
+    public function __construct(public ?string $currentPassphrase = null, public ?string $currentPassword = null) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            currentPassphrase: isset($data['current_passphrase']) ? Json::string($data['current_passphrase']) : null,
+            currentPassword: isset($data['current_password']) ? Json::string($data['current_password']) : null,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        $data = [];
+        if ($this->currentPassphrase !== null) {
+            $data['current_passphrase'] = $this->currentPassphrase;
+        }
+        if ($this->currentPassword !== null) {
+            $data['current_password'] = $this->currentPassword;
+        }
+        return $data;
+    }
+}
+
+/**
  * The health of every indexed network.
  */
 final readonly class Report
@@ -2516,7 +2666,7 @@ final readonly class Report
 }
 
 /**
- * `POST /v1/networks/endpoints` body.
+ * `POST /api/org/networks/endpoints` body.
  */
 final readonly class RpcAdditions
 {
@@ -2648,7 +2798,7 @@ final readonly class RpcNodeFailure
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+ * `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
  * what disabled or enabled a node.
  */
 final readonly class RpcNodeFailureList
@@ -2774,7 +2924,7 @@ final readonly class RpcNodeStats
 }
 
 /**
- * `POST /v1/networks/{chain}/{network}/endpoints/test` body.
+ * `POST /api/org/networks/{chain}/{network}/endpoints/test` body.
  */
 final readonly class RpcNodeTest
 {
@@ -2801,7 +2951,7 @@ final readonly class RpcNodeTest
 }
 
 /**
- * `POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body.
+ * `POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body.
  */
 final readonly class RpcNodes
 {
@@ -2863,7 +3013,7 @@ final readonly class RpcRoute
 }
 
 /**
- * `PUT /v1/networks/{chain}/{network}/routes` body.
+ * `PUT /api/org/networks/{chain}/{network}/routes` body.
  */
 final readonly class RpcRoutes
 {
@@ -2901,7 +3051,7 @@ final readonly class RpcRoutes
 final readonly class RunJob
 {
     /**
-     * @param string $id The job id: `GET /v1/jobs/{id}` reads it.
+     * @param string $id The job id: `GET /api/org/jobs/{id}` reads it.
      * @param ?string $reason Why it failed, or why its last attempt is being retried; always
      *     present.
      */
@@ -2951,51 +3101,7 @@ function scopeGroupFromJson(mixed $data): string|array
 }
 
 /**
- * A secret setting as listed: never its value or default.
- */
-final readonly class SecretSetting
-{
-    /**
-     * @param string $description What it is for: its declaration's doc comment.
-     * @param string $key Its name: `recovery_passphrase`.
-     * @param bool $set Whether it has been set.
-     * @param ?int $updatedAt When it was last set (Unix ms); absent when not set.
-     */
-    public function __construct(
-        public string $description,
-        public string $key,
-        public bool $set,
-        public ?int $updatedAt = null,
-    ) {}
-
-    /**
-     * @param array<string, mixed> $data
-     */
-    public static function fromJson(array $data): self
-    {
-        return new self(
-            description: Json::string(Json::field($data, 'description')),
-            key: Json::string(Json::field($data, 'key')),
-            set: Json::bool(Json::field($data, 'set')),
-            updatedAt: isset($data['updated_at']) ? Json::int($data['updated_at']) : null,
-        );
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function toJson(): array
-    {
-        $data = ['description' => $this->description, 'key' => $this->key, 'set' => $this->set];
-        if ($this->updatedAt !== null) {
-            $data['updated_at'] = $this->updatedAt;
-        }
-        return $data;
-    }
-}
-
-/**
- * `POST /v1/wallets/{id}/transactions` body: one payment from the path's
+ * `POST /api/org/wallets/{id}/transactions` body: one payment from the path's
  * wallet in one asset.
  */
 final readonly class Send
@@ -3049,7 +3155,7 @@ final readonly class Send
 final readonly class SendAccepted
 {
     /**
-     * @param string $job The send job; `GET /v1/jobs/{id}` reports it.
+     * @param string $job The send job; `GET /api/org/jobs/{id}` reports it.
      */
     public function __construct(public string $job) {}
 
@@ -3116,25 +3222,18 @@ final readonly class ServerHour
 final readonly class SessionRead
 {
     /**
-     * @param list<Amr> $amr How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-     *     empty for a key's.
+     * @param list<Amr> $amr How its login proved who it is (`pwd` or `passphrase`, then `otp`).
      * @param int $expiresAt Unix seconds.
      * @param int $issuedAt Unix seconds.
-     * @param Issuer $kind Who issued it.
-     * @param array<string, string|list<string>> $scopes What it may do, packed.
-     * @param ?string $sub Who it is for; always present, null: not said.
+     * @param array<string, string|list<string>> $scopes What it may do above organizations, packed.
      * @param User $user Its user.
-     * @param ?UserKey $key Its key, when a key issued it.
      */
     public function __construct(
         public array $amr,
         public int $expiresAt,
         public int $issuedAt,
-        public Issuer $kind,
         public array $scopes,
-        public ?string $sub,
         public User $user,
-        public ?UserKey $key = null,
     ) {}
 
     /**
@@ -3146,10 +3245,7 @@ final readonly class SessionRead
             amr: Json::list(Json::field($data, 'amr'), static fn(mixed $v): Amr => Amr::from(Json::string($v))),
             expiresAt: Json::int(Json::field($data, 'expires_at')),
             issuedAt: Json::int(Json::field($data, 'issued_at')),
-            key: isset($data['key']) ? UserKey::fromJson(Json::object($data['key'])) : null,
-            kind: Issuer::from(Json::string(Json::field($data, 'kind'))),
             scopes: Json::map(Json::field($data, 'scopes'), scopeGroupFromJson(...)),
-            sub: isset($data['sub']) ? Json::string($data['sub']) : null,
             user: User::fromJson(Json::object(Json::field($data, 'user'))),
         );
     }
@@ -3159,24 +3255,18 @@ final readonly class SessionRead
      */
     public function toJson(): array
     {
-        $data = [
+        return [
             'amr' => array_map(static fn(Amr $v): mixed => $v->value, $this->amr),
             'expires_at' => $this->expiresAt,
             'issued_at' => $this->issuedAt,
-            'kind' => $this->kind->value,
             'scopes' => (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes),
-            'sub' => $this->sub,
             'user' => (object) $this->user->toJson(),
         ];
-        if ($this->key !== null) {
-            $data['key'] = (object) $this->key->toJson();
-        }
-        return $data;
     }
 }
 
 /**
- * `PATCH /v1/markets/{name}` body.
+ * `PATCH /api/markets/{name}` body.
  */
 final readonly class SetMarketRequest
 {
@@ -3203,7 +3293,7 @@ final readonly class SetMarketRequest
 }
 
 /**
- * `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body.
+ * `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body.
  */
 final readonly class SetRpcNodeState
 {
@@ -3293,13 +3383,12 @@ final readonly class Setting
 }
 
 /**
- * `GET /v1/settings`.
+ * `GET /api/org/settings`.
  */
 final readonly class SettingList
 {
     /**
-     * @param list<Setting|SecretSetting> $settings Every setting, in declaration order: a secret one as `{key, set,
-     *     description}` only.
+     * @param list<Setting> $settings Every setting, in declaration order.
      */
     public function __construct(public array $settings) {}
 
@@ -3308,7 +3397,12 @@ final readonly class SettingList
      */
     public static function fromJson(array $data): self
     {
-        return new self(settings: Json::list(Json::field($data, 'settings'), listedFromJson(...)));
+        return new self(
+            settings: Json::list(
+                Json::field($data, 'settings'),
+                static fn(mixed $v): Setting => Setting::fromJson(Json::object($v)),
+            ),
+        );
     }
 
     /**
@@ -3316,14 +3410,12 @@ final readonly class SettingList
      */
     public function toJson(): array
     {
-        return [
-            'settings' => array_map(static fn(Setting|SecretSetting $v): mixed => Json::encode($v), $this->settings),
-        ];
+        return ['settings' => array_map(static fn(Setting $v): mixed => (object) $v->toJson(), $this->settings)];
     }
 }
 
 /**
- * `GET /v1/stats`.
+ * `GET /api/org/stats`.
  */
 final readonly class Stats
 {
@@ -3519,7 +3611,7 @@ final readonly class StoredNetwork
 }
 
 /**
- * `GET /v1/wallets/tags`: a page of tags.
+ * `GET /api/org/wallets/tags`: a page of tags.
  */
 final readonly class TagList
 {
@@ -3527,7 +3619,7 @@ final readonly class TagList
      * @param ?string $nextCursor Pass as `cursor` for the next page; null on the last page. Always
      *     present.
      * @param list<string> $tags Tags in use on any wallet, sorted, each once. A wallet's own tags are
-     *     on it (`GET /v1/wallets`).
+     *     on it (`GET /api/org/wallets`).
      */
     public function __construct(public ?string $nextCursor, public array $tags) {}
 
@@ -3553,8 +3645,8 @@ final readonly class TagList
 
 /**
  * A kept transaction: its `transaction` row and its kept legs. The API
- * shows it as is. Read in one query: its legs come as a JSON array SQLite
- * builds (`legs`).
+ * shows it as is. Read in one query: its legs come as a JSON array the
+ * database builds (`legs`).
  */
 final readonly class Transaction
 {
@@ -3646,14 +3738,14 @@ final readonly class Trigger
     /**
      * @param mixed $action What it does: `{"name": "send", "input": {"source": target, "asset":
      *     id, "destination": target, "amount": amount}}`.
-     * @param string $chain Chain name, as `GET /v1/assets` lists it.
+     * @param string $chain Chain name, as `GET /api/org/assets` lists it.
      * @param mixed $check When it acts: `{"since": {"seconds": …}}` and compares under
      *     `all`/`any`/`not`.
      * @param int $createdAt Unix ms.
      * @param bool $enabled Whether it runs.
      * @param string $group The batch it was created in: every trigger of one create shares it.
      * @param string $id Its slug: 1 to 64 of `[a-z0-9-]`.
-     * @param string $network Network name, as `GET /v1/assets` lists it.
+     * @param string $network Network name, as `GET /api/org/assets` lists it.
      * @param mixed $selector Which wallet indexes it acts on: `{"ids": […]}`, `{"asset": "…"}`,
      *     `{"tag": "…"}`, `{"untagged": {}}`, `{"all": […]}`, `{"any": […]}`, `{"not": …}`.
      * @param int $updatedAt Unix ms.
@@ -3722,7 +3814,7 @@ final readonly class Trigger
 }
 
 /**
- * `POST /v1/triggers` body: triggers of one network stored together, all or none.
+ * `POST /api/org/triggers` body: triggers of one network stored together, all or none.
  */
 final readonly class TriggerBatch
 {
@@ -3756,7 +3848,7 @@ final readonly class TriggerBatch
 }
 
 /**
- * `POST /v1/triggers`: the triggers created.
+ * `POST /api/org/triggers`: the triggers created.
  */
 final readonly class TriggerBatchCreated
 {
@@ -3850,7 +3942,7 @@ final readonly class TriggerDefinition
 }
 
 /**
- * `GET /v1/triggers`: a page of triggers.
+ * `GET /api/org/triggers`: a page of triggers.
  */
 final readonly class TriggerList
 {
@@ -3937,7 +4029,7 @@ final readonly class TriggerRun
 }
 
 /**
- * `GET /v1/triggers/{id}/runs`: a page of runs.
+ * `GET /api/org/triggers/{id}/runs`: a page of runs.
  */
 final readonly class TriggerRunList
 {
@@ -4049,7 +4141,7 @@ final readonly class TwoFactor
 }
 
 /**
- * `POST /v1/user/2fa`.
+ * `POST /api/user/2fa`.
  */
 final readonly class TwoFactorStarted
 {
@@ -4076,7 +4168,7 @@ final readonly class TwoFactorStarted
 }
 
 /**
- * `PUT /v1/user` body: what changes.
+ * `PUT /api/user` body: what changes.
  */
 final readonly class UpdateOwnUserRequest
 {
@@ -4104,13 +4196,15 @@ final readonly class UpdateOwnUserRequest
 }
 
 /**
- * `PATCH /v1/users/{id}` body: what changes.
+ * `PATCH /api/org/users/{id}` body: what changes.
  */
 final readonly class UpdateUserRequest
 {
     /**
-     * @param ?bool $disabled Disabled (it, its keys and every session refused), or enabled again.
-     * @param array<string, string|list<string>>|null $scopes Its new scopes, packed, covered by the caller's.
+     * @param ?bool $disabled Disabled in the organization (as if not in it, its keys refused), or
+     *     enabled again.
+     * @param array<string, string|list<string>>|null $scopes Its new scopes in the organization, packed, `com.hashinbox.org` or
+     *     below, covered by the caller's.
      */
     public function __construct(public ?bool $disabled = null, public ?array $scopes = null) {}
 
@@ -4142,7 +4236,7 @@ final readonly class UpdateUserRequest
 }
 
 /**
- * `PATCH /v1/wallets/{id}/indexes/{asset}` body.
+ * `PATCH /api/org/wallets/{id}/indexes/{asset}` body.
  */
 final readonly class UpdateWalletIndexRequest
 {
@@ -4171,8 +4265,8 @@ final readonly class UpdateWalletIndexRequest
 }
 
 /**
- * One `user` row. Its JSON shows neither the password hash (only whether
- * it has one, `login`) nor the session secret.
+ * One `user` row. Its JSON shows no hash (only whether it has one: `login`,
+ * `recovery`) nor the session secret.
  */
 final readonly class User
 {
@@ -4180,11 +4274,14 @@ final readonly class User
      * @param int $createdAt Unix ms.
      * @param string $email Its login, unique.
      * @param string $id A uuid v7.
-     * @param bool $login The argon2id hash of its password; `None`: no dashboard login. In
+     * @param bool $login The argon2id hash of its password; `None`: no password login. In
      *     JSON, `login`: whether it has one.
      * @param string $name Its name, as shown.
-     * @param array<string, string|list<string>> $scopes The widest scopes it may issue, packed in JSON
-     *     (`{"com.hashinbox": ["wallets:read"]}`).
+     * @param bool $recovery The argon2id hash of its recovery passphrase's words. In JSON,
+     *     `recovery`: whether it has one.
+     * @param array<string, string|list<string>> $scopes What it may do everywhere, packed in JSON
+     *     (`{"com.hashinbox": "logs:read"}`); in one organization, that one's
+     *     scopes besides.
      * @param ?int $disabledAt Unix ms it was disabled: it, its keys and every session refused.
      * @param ?int $invalidatedAt Unix ms; every session issued in its second or before is refused.
      */
@@ -4194,6 +4291,7 @@ final readonly class User
         public string $id,
         public bool $login,
         public string $name,
+        public bool $recovery,
         public array $scopes,
         public ?int $disabledAt = null,
         public ?int $invalidatedAt = null,
@@ -4212,6 +4310,7 @@ final readonly class User
             invalidatedAt: isset($data['invalidated_at']) ? Json::int($data['invalidated_at']) : null,
             login: Json::bool(Json::field($data, 'login')),
             name: Json::string(Json::field($data, 'name')),
+            recovery: Json::bool(Json::field($data, 'recovery')),
             scopes: Json::map(Json::field($data, 'scopes'), scopeGroupFromJson(...)),
         );
     }
@@ -4227,6 +4326,7 @@ final readonly class User
             'id' => $this->id,
             'login' => $this->login,
             'name' => $this->name,
+            'recovery' => $this->recovery,
             'scopes' => (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes),
         ];
         if ($this->disabledAt !== null) {
@@ -4248,7 +4348,8 @@ final readonly class UserKey
      * @param int $createdAt Unix ms.
      * @param string $id `hip/…`: its public client id, a session's `kid` and `iss`.
      * @param string $name What it is for: `shop backend`.
-     * @param array<string, string|list<string>> $scopes What it may do, covered by its user's; packed in JSON.
+     * @param array<string, string|list<string>> $scopes What it may do in its organization, packed in JSON; never more than
+     *     its user may there.
      * @param string $userId The user that issued it.
      * @param ?int $expiresAt Unix ms it stops working; `None`: never.
      * @param ?int $invalidatedAt Unix ms; every session it issued in that second or before is
@@ -4315,14 +4416,14 @@ final readonly class UserKey
 }
 
 /**
- * `GET /v1/users`: a page of users.
+ * `GET /api/users`: a page of users.
  */
 final readonly class UserList
 {
     /**
      * @param ?string $nextCursor Pass as `cursor` for the next page; null on the last page. Always
      *     present.
-     * @param list<User> $users Users in id (creation) order.
+     * @param list<User> $users Users in id order, each with the scopes it holds everywhere.
      */
     public function __construct(public ?string $nextCursor, public array $users) {}
 
@@ -4353,15 +4454,16 @@ final readonly class UserList
 }
 
 /**
- * `GET /v1/user`.
+ * An organization a user is in.
  */
-final readonly class UserRead
+final readonly class UserOrganization
 {
     /**
-     * @param User $user The caller's user.
-     * @param ?UserKey $key The calling key, when a key calls.
+     * @param string $id The organization's id.
+     * @param string $name Its name.
+     * @param array<string, string|list<string>> $scopes What the user may do there besides their own scopes, packed.
      */
-    public function __construct(public ?TwoFactor $twoFactor, public User $user, public ?UserKey $key = null) {}
+    public function __construct(public string $id, public string $name, public array $scopes) {}
 
     /**
      * @param array<string, mixed> $data
@@ -4369,7 +4471,47 @@ final readonly class UserRead
     public static function fromJson(array $data): self
     {
         return new self(
-            key: isset($data['key']) ? UserKey::fromJson(Json::object($data['key'])) : null,
+            id: Json::string(Json::field($data, 'id')),
+            name: Json::string(Json::field($data, 'name')),
+            scopes: Json::map(Json::field($data, 'scopes'), scopeGroupFromJson(...)),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'scopes' => (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes),
+        ];
+    }
+}
+
+/**
+ * `GET /api/user`.
+ */
+final readonly class UserRead
+{
+    /**
+     * @param list<UserOrganization> $organizations The organizations it is in, by id, and what it may do in each besides
+     *     its own scopes.
+     * @param User $user The caller's user.
+     */
+    public function __construct(public array $organizations, public ?TwoFactor $twoFactor, public User $user) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            organizations: Json::list(
+                Json::field($data, 'organizations'),
+                static fn(mixed $v): UserOrganization => UserOrganization::fromJson(Json::object($v)),
+            ),
             twoFactor: isset($data['two_factor']) ? TwoFactor::fromJson(Json::object($data['two_factor'])) : null,
             user: User::fromJson(Json::object(Json::field($data, 'user'))),
         );
@@ -4380,29 +4522,27 @@ final readonly class UserRead
      */
     public function toJson(): array
     {
-        $data = [
+        return [
+            'organizations' => array_map(
+                static fn(UserOrganization $v): mixed => (object) $v->toJson(),
+                $this->organizations,
+            ),
             'two_factor' => $this->twoFactor === null ? null : (object) $this->twoFactor->toJson(),
             'user' => (object) $this->user->toJson(),
         ];
-        if ($this->key !== null) {
-            $data['key'] = (object) $this->key->toJson();
-        }
-        return $data;
     }
 }
 
 /**
- * The server's version, and its public settings.
+ * The server's version.
  */
 final readonly class Version
 {
     /**
-     * @param array<string, mixed> $settings Every public setting's value (its default when never written), by
-     *     key: `{"instance": "hashinbox"}`.
      * @param string $version The build's version: its git tag description, or the crate version.
      * @param ?bool $missingRoot True on a fresh install (no user yet); absent otherwise.
      */
-    public function __construct(public array $settings, public string $version, public ?bool $missingRoot = null) {}
+    public function __construct(public string $version, public ?bool $missingRoot = null) {}
 
     /**
      * @param array<string, mixed> $data
@@ -4411,7 +4551,6 @@ final readonly class Version
     {
         return new self(
             missingRoot: isset($data['missing_root']) ? Json::bool($data['missing_root']) : null,
-            settings: Json::map(Json::field($data, 'settings'), static fn(mixed $v): mixed => $v),
             version: Json::string(Json::field($data, 'version')),
         );
     }
@@ -4421,7 +4560,7 @@ final readonly class Version
      */
     public function toJson(): array
     {
-        $data = ['settings' => (object) $this->settings, 'version' => $this->version];
+        $data = ['version' => $this->version];
         if ($this->missingRoot !== null) {
             $data['missing_root'] = $this->missingRoot;
         }
@@ -4644,7 +4783,7 @@ final readonly class WalletIndex
 }
 
 /**
- * `GET /v1/wallets`: a page of wallets.
+ * `GET /api/org/wallets`: a page of wallets.
  */
 final readonly class WalletList
 {
@@ -4682,7 +4821,51 @@ final readonly class WalletList
 }
 
 /**
- * `PUT /v1/settings/{key}` body.
+ * `PUT /api/user/recovery` body.
+ */
+final readonly class WriteRecoveryRequest
+{
+    /**
+     * @param string $passphrase The new words: 12 BIP39 words, any case and spacing.
+     * @param ?string $currentPassphrase The current 12 words; or `current_password`, not both.
+     * @param ?string $currentPassword The current password; or `current_passphrase`, not both.
+     */
+    public function __construct(
+        public string $passphrase,
+        public ?string $currentPassphrase = null,
+        public ?string $currentPassword = null,
+    ) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            currentPassphrase: isset($data['current_passphrase']) ? Json::string($data['current_passphrase']) : null,
+            currentPassword: isset($data['current_password']) ? Json::string($data['current_password']) : null,
+            passphrase: Json::string(Json::field($data, 'passphrase')),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        $data = ['passphrase' => $this->passphrase];
+        if ($this->currentPassphrase !== null) {
+            $data['current_passphrase'] = $this->currentPassphrase;
+        }
+        if ($this->currentPassword !== null) {
+            $data['current_password'] = $this->currentPassword;
+        }
+        return $data;
+    }
+}
+
+/**
+ * `PUT /api/org/settings/{key}` body.
  */
 final readonly class WriteSettingRequest
 {

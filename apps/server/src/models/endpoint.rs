@@ -2,7 +2,7 @@
 //! order (seeded by `init.*.sql`), changed by verified edits. A node with its
 //! counts and state is read with its network (`network`).
 
-use super::{EndpointFailure, EndpointStats, schema::network_endpoint};
+use super::{EndpointFailure, EndpointStats, organization::OrgId, schema::network_endpoint};
 use base::Network;
 use diesel::{prelude::*, upsert::excluded};
 use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
@@ -107,21 +107,23 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    /// Makes `endpoints` the stored ones of `network`, in their order: a URL
+    /// Makes `endpoints` the stored ones of `org`'s `network`, in their order: a URL
     /// already stored keeps its id (and routes), one no longer listed is
-    /// deleted with its routes. Upserts, one statement each (SQLite takes no
-    /// batch upsert from diesel), in the caller's transaction.
+    /// deleted with its routes. Upserts, one statement each, in the caller's
+    /// transaction.
     ///
     /// # Errors
     ///
     /// When a write fails.
     pub(crate) async fn upsert(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         endpoints: &RpcEndpoints,
     ) -> error::Result<()> {
-        let of_network = network_endpoint::chain
-            .eq(network.chain.as_str())
+        let of_network = network_endpoint::org_id
+            .eq(org)
+            .and(network_endpoint::chain.eq(network.chain.as_str()))
             .and(network_endpoint::network.eq(&network.name));
         let urls: Vec<&str> = endpoints.0.iter().map(|e| e.url.as_str()).collect();
         diesel::delete(network_endpoint::table)
@@ -132,6 +134,7 @@ pub(crate) mod db {
         for (position, url) in urls.iter().enumerate() {
             diesel::insert_into(network_endpoint::table)
                 .values((
+                    network_endpoint::org_id.eq(org),
                     network_endpoint::chain.eq(network.chain.as_str()),
                     network_endpoint::network.eq(&network.name),
                     network_endpoint::url.eq(url),
@@ -139,6 +142,7 @@ pub(crate) mod db {
                         .eq(i64::try_from(position).wrap(error::Kind::Internal)?),
                 ))
                 .on_conflict((
+                    network_endpoint::org_id,
                     network_endpoint::chain,
                     network_endpoint::network,
                     network_endpoint::url,

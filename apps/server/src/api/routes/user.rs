@@ -1,6 +1,7 @@
-//! `/v1/user`: the logged-in user (always the caller, like `/v1/session`),
-//! its password (`PUT`) and its two-factor (TOTP). Any session reads it;
-//! only the user's own sessions change it, never a key.
+//! `/api/user`: the logged-in user (always the caller, like `/api/session`)
+//! and the organizations they are in, their password (`PUT`), their recovery
+//! passphrase and their two-factor (TOTP). A key works in its organization
+//! alone, so none gets here.
 
 use std::sync::Arc;
 
@@ -8,44 +9,43 @@ use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crypto::{random, totp};
 use error::{Error, ResultExt as _, bail, ensure};
 
 use super::session::{CreateResponse as IssuedSession, totp_of};
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, session},
+    },
     events,
-    models::{Session, User, User2fa, UserKey, user, user_2fa},
+    models::{
+        Session, User, User2fa,
+        organization_user::{self, UserOrganization},
+        user, user_2fa,
+    },
     usecase::{
         now,
-        sessions::{self, TOTP_REQUIRED, reason},
-        users,
+        sessions::{self, Credential, TOTP_REQUIRED, reason},
+        users::{self, Change},
     },
 };
 
 /// The issuer an authenticator app shows for a user's two-factor.
 const TOTP_ISSUER: &str = "hashinbox";
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(read, update))
-        .routes(routes!(start_two_factor, stop_two_factor))
-        .routes(routes!(confirm_two_factor))
-}
-
-/// The caller's own user, or 403 for a key: a password or a two-factor is
-/// the user's alone.
-fn own_user(session: &Session) -> Result<&User, Error> {
-    ensure!(
-        session.key.is_none(),
-        PermissionDenied,
-        "a key may not change its user"
-    );
-    Ok(&session.user)
+pub(super) fn routes(r: &mut Router) {
+    r.group([session], |r| {
+        r.routes(routes!(read, update));
+        r.routes(routes!(start_two_factor, stop_two_factor));
+        r.routes(routes!(confirm_two_factor));
+        r.routes(routes!(write_recovery, delete_recovery));
+    });
 }
 
 /// A user's two-factor.
@@ -59,16 +59,15 @@ struct TwoFactor {
     confirmed_at: Option<i64>,
 }
 
-/// `GET /v1/user`.
+/// `GET /api/user`.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = UserRead)]
 struct ReadResponse {
     /// The caller's user.
     user: User,
-    /// The calling key, when a key calls.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    key: Option<UserKey>,
+    /// The organizations it is in, by id, and what it may do in each besides
+    /// its own scopes.
+    organizations: Vec<UserOrganization>,
     /// Its two-factor; always present, null: off.
     #[schema(required)]
     two_factor: Option<TwoFactor>,
@@ -76,11 +75,11 @@ struct ReadResponse {
 
 #[utoipa::path(
     get,
-    path = "/v1/user",
+    path = "/api/user",
     operation_id = "own_user_get",
     summary = "Read the logged-in user",
-    description = "The caller's user, its scopes and its two-factor; the calling key too, \
-        when a key calls.",
+    description = "The caller's user, the scopes it holds everywhere, the organizations it \
+        is in and its two-factor.",
     security(("bearer" = [])),
     responses(
         (status = 200, description = "The user", body = ReadResponse),
@@ -93,13 +92,15 @@ async fn read(
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
-    let two_factor = dsql::with_conn(&state.db, async |c| {
-        user_2fa::db::get(c, &session.user.id).await.optional()
+    let id = &session.user.id;
+    let (organizations, two_factor) = dsql::with_conn(&state.db, async |c| {
+        let organizations = organization_user::db::find_by_user(c, id).await?;
+        Ok::<_, Error>((organizations, user_2fa::db::get(c, id).await.optional()?))
     })
     .await?;
     Ok(Json(ReadResponse {
         user: session.user,
-        key: session.key,
+        organizations,
         two_factor: two_factor.map(|row| TwoFactor {
             created_at: row.created_at,
             confirmed_at: row.confirmed_at,
@@ -107,7 +108,7 @@ async fn read(
     }))
 }
 
-/// `PUT /v1/user` body: what changes.
+/// `PUT /api/user` body: what changes.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = UpdateOwnUserRequest)]
 #[serde(deny_unknown_fields)]
@@ -127,19 +128,19 @@ impl UpdateRequest {
 
 #[utoipa::path(
     put,
-    path = "/v1/user",
+    path = "/api/user",
     operation_id = "own_user_update",
     summary = "Change the logged-in user's password",
     description = "Sets a new password, checked as at signup; the current one is not asked, so \
         any session of the user (a passphrase login too) may. Every other session it and its \
-        keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.",
+        keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, \
+        the cookie too.",
     request_body = UpdateRequest,
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Changed: a fresh session", body = IssuedSession),
         (status = 400, description = "Malformed body, or a password too short", body = Error),
         (status = 401, description = "Missing or invalid bearer token", body = Error),
-        (status = 403, description = "A key calls", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
     tag = "auth"
@@ -148,32 +149,161 @@ async fn update(
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<UpdateRequest>, JsonRejection>,
-) -> Result<Json<IssuedSession>, Error> {
-    let user = own_user(&session)?;
+) -> Result<impl IntoResponse, Error> {
     let Json(request) = request?;
     request.validate()?;
     let hash = users::hashed(request.password).await?;
-    // Every other session ends: `invalidated_at` is now. The fresh session
-    // is issued the next second, so the invalidation (second precision)
-    // spares it alone.
-    let at = now();
-    dsql::with_conn(&state.db, async |c| {
-        user::db::update_password_hash(c, &user.id, &hash, at).await
-    })
-    .await?;
-    let (scopes, amr) = (session.claims.scopes.clone(), session.claims.amr.clone());
-    let next_second = at.div_euclid(1000) + 1;
-    let ttl = sessions::DEFAULT_TTL;
-    let id = session.claims.id.clone();
-    let (token, issued) = sessions::issue(user, id, scopes, ttl, amr, next_second);
-    Ok(Json(IssuedSession::new(
-        token,
-        issued,
-        Some(session.user.clone()),
-    )))
+    let at = users::save(&state.db, &session, Change::Password(&hash)).await?;
+    issued(&state, session, at)
 }
 
-/// `POST /v1/user/2fa`.
+/// The answer once `session`'s user ended every session of theirs at `at`
+/// (Unix ms): a fresh one, of the same id, scopes and `amr`.
+fn issued(state: &AppState, session: Session, at: i64) -> Result<impl IntoResponse + use<>, Error> {
+    let Session { claims, user, .. } = session;
+    let (ttl, next_second) = (sessions::DEFAULT_TTL, at.div_euclid(1000) + 1);
+    let (token, issued) = sessions::issue(
+        &user,
+        claims.id,
+        claims.scopes,
+        ttl,
+        claims.amr,
+        next_second,
+    );
+    IssuedSession::new(state, token, issued, user)
+}
+
+/// Who asks to change the recovery passphrase, proved again: the current
+/// password or the current words, exactly one.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = RecoveryProof)]
+#[serde(deny_unknown_fields)]
+struct Proof {
+    /// The current password; or `current_passphrase`, not both.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    current_password: Option<String>,
+    /// The current 12 words; or `current_password`, not both.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    current_passphrase: Option<String>,
+}
+
+impl Proof {
+    /// Checks it is `user`'s ([`sessions::proves`]).
+    async fn check(self, user: &User) -> Result<(), Error> {
+        let credential = match (self.current_password, self.current_passphrase) {
+            (Some(password), None) => Credential::Password(password),
+            (None, Some(words)) => Credential::Passphrase(words),
+            _ => bail!(
+                InvalidArgument,
+                "needs current_password or current_passphrase, exactly one"
+            ),
+        };
+        ensure!(
+            sessions::proves(Some(user), credential).await?,
+            Unauthenticated,
+            reason = reason::WRONG_CREDENTIALS,
+            "the current password or passphrase is wrong"
+        );
+        Ok(())
+    }
+}
+
+/// `PUT /api/user/recovery` body.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = WriteRecoveryRequest)]
+#[serde(deny_unknown_fields)]
+struct WriteRecoveryRequest {
+    /// The new words: 12 BIP39 words, any case and spacing.
+    passphrase: String,
+    /// The current password; or `current_passphrase`, not both.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    current_password: Option<String>,
+    /// The current 12 words; or `current_password`, not both.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    current_passphrase: Option<String>,
+}
+
+impl WriteRecoveryRequest {
+    /// Checks the new words ([`users::check_words`]).
+    fn validate(&self) -> Result<(), Error> {
+        users::check_words("passphrase", &self.passphrase)
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/user/recovery",
+    operation_id = "recovery_update",
+    summary = "Set or replace the logged-in user's recovery passphrase",
+    description = "12 BIP39 words that log the user in, with their email, in place of the \
+        password (two-factor still asked); only their hash is kept. Asks for the current \
+        password or the current words: a stolen session cannot leave itself a way back. Every \
+        other session the user and their keys issued ends (401); the answer is a fresh one, \
+        the cookie too.",
+    request_body = WriteRecoveryRequest,
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Set: a fresh session", body = IssuedSession),
+        (status = 400, description = "Malformed body, not 12 BIP39 words, or neither or both \
+            of the current password and words", body = Error),
+        (status = 401, description = "Missing or invalid bearer token; the current password or \
+            words wrong (`wrong_credentials`)", body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "auth"
+)]
+async fn write_recovery(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<WriteRecoveryRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, Error> {
+    let Json(request) = request?;
+    request.validate()?;
+    let proof = Proof {
+        current_password: request.current_password,
+        current_passphrase: request.current_passphrase,
+    };
+    proof.check(&session.user).await?;
+    let hash = users::hashed_words(&request.passphrase).await?;
+    let at = users::save(&state.db, &session, Change::Recovery(Some(&hash))).await?;
+    issued(&state, session, at)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/user/recovery",
+    operation_id = "recovery_delete",
+    summary = "Remove the logged-in user's recovery passphrase",
+    description = "The words log in no more; sessions stay. Asks for the current password or \
+        the current words.",
+    request_body = Proof,
+    security(("bearer" = [])),
+    responses(
+        (status = 204, description = "Removed, or there was none"),
+        (status = 400, description = "Malformed body, or neither or both of the current \
+            password and words", body = Error),
+        (status = 401, description = "Missing or invalid bearer token; the current password or \
+            words wrong (`wrong_credentials`)", body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "auth"
+)]
+async fn delete_recovery(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    proof: Result<Json<Proof>, JsonRejection>,
+) -> Result<StatusCode, Error> {
+    let Json(proof) = proof?;
+    proof.check(&session.user).await?;
+    users::save(&state.db, &session, Change::Recovery(None)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/user/2fa`.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = TwoFactorStarted)]
 struct StartResponse {
@@ -183,16 +313,15 @@ struct StartResponse {
 
 #[utoipa::path(
     post,
-    path = "/v1/user/2fa",
+    path = "/api/user/2fa",
     operation_id = "two_factor_start",
     summary = "Start two-factor",
     description = "A new TOTP secret, pending until its first code is confirmed \
-        (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.",
+        (`POST /api/user/2fa/confirm`); starting again replaces a pending one.",
     security(("bearer" = [])),
     responses(
         (status = 201, description = "Started", body = StartResponse),
         (status = 401, description = "Missing or invalid bearer token", body = Error),
-        (status = 403, description = "A key calls", body = Error),
         (status = 422, description = "Two-factor is on already", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
@@ -202,7 +331,7 @@ async fn start_two_factor(
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<StartResponse>), Error> {
-    let user = own_user(&session)?;
+    let user = &session.user;
     // A new secret, not on until its first code is confirmed.
     let row = User2fa {
         user_id: user.id.clone(),
@@ -223,7 +352,7 @@ async fn start_two_factor(
 
 #[utoipa::path(
     post,
-    path = "/v1/user/2fa/confirm",
+    path = "/api/user/2fa/confirm",
     operation_id = "two_factor_confirm",
     summary = "Confirm two-factor",
     description = "Its first valid code, the 6 digits the authenticator app shows as header \
@@ -234,7 +363,6 @@ async fn start_two_factor(
         (status = 204, description = "On"),
         (status = 401, description = "Missing or invalid bearer token; no code \
             (`totp_required`); a wrong code (`wrong_credentials`)", body = Error),
-        (status = 403, description = "A key calls", body = Error),
         (status = 404, description = "Two-factor was not started", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
@@ -245,7 +373,7 @@ async fn confirm_two_factor(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
-    let user = own_user(&session)?;
+    let user = &session.user;
     let Some(code) = totp_of(&headers) else {
         bail!(
             Unauthenticated,
@@ -262,7 +390,7 @@ async fn confirm_two_factor(
 
 #[utoipa::path(
     delete,
-    path = "/v1/user/2fa",
+    path = "/api/user/2fa",
     operation_id = "two_factor_stop",
     summary = "Turn two-factor off",
     description = "Needs a valid code as header `X-Totp`; logs the user out everywhere. No \
@@ -273,7 +401,6 @@ async fn confirm_two_factor(
         (status = 204, description = "Off"),
         (status = 401, description = "Missing or invalid bearer token; no code \
             (`totp_required`); a wrong code (`wrong_credentials`)", body = Error),
-        (status = 403, description = "A key calls", body = Error),
         (status = 404, description = "Two-factor was not started", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
@@ -284,7 +411,7 @@ async fn stop_two_factor(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
-    let user = own_user(&session)?;
+    let user = &session.user;
     let Some(code) = totp_of(&headers) else {
         bail!(
             Unauthenticated,
@@ -294,12 +421,12 @@ async fn stop_two_factor(
     };
     // Logs the user out everywhere; the code used and two-factor off in
     // one transaction.
-    let (id, at) = (&user.id, now());
+    let id = &user.id;
     dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             users::use_code(tx, user, code).await?;
             user_2fa::db::delete(tx, id).await?;
-            user::db::invalidate(tx, id, at).await?;
+            user::db::invalidate(tx, id, now()).await?;
             Ok::<_, Error>(())
         })
         .await

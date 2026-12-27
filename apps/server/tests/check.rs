@@ -1,5 +1,5 @@
 //! The broadcast job's checks (designs 084, 085, 087) over the scripted
-//! network on SQLite, each by the payment's transaction index alone: a sent
+//! network on a test database, each by the payment's transaction index alone: a sent
 //! payment holds its funds and coins whatever its age and is sent again at
 //! each check whatever the answer, until it is found in a final block; one
 //! mined above it waits, and a reorg of its block puts it back, its spend
@@ -36,12 +36,13 @@ use super::{
     storage::{address, confirm, forget, look_for, looked_for, mined, record, rows, send, watch},
     support::{
         db::seeded,
-        scripted::{Script, container, network},
+        scripted::{Script, container, network, running},
     },
 };
 use crate::{
     db::Db,
     models::{
+        organization::OrgId,
         task_job::{Outcome, Progress},
         transaction_index::Why,
     },
@@ -132,6 +133,7 @@ impl Fixture {
         super::storage::keep(&db, &keyed).await;
         let queue = crate::usecase::tasks::queue(db.clone());
         let intent = SendIntent {
+            org: OrgId::default_org(),
             chain: network.chain.to_string(),
             network: network.name.clone(),
             address: "alice".to_owned(),
@@ -146,7 +148,7 @@ impl Fixture {
         let claimed = claim(&queue, Broadcast::KIND, 1, tasks::now()).await;
         assert_eq!(claimed.len(), 1, "the job runs");
         let fixture = Self {
-            worker: Broadcast::new(container(&db, script.clone()), db.clone()),
+            worker: Broadcast::new(running(&db, &container(&db, script.clone())), db.clone()),
             storage,
             db,
             queue,
@@ -251,7 +253,7 @@ impl Fixture {
     async fn kept(&self, txid: &str) -> bool {
         let id = format!("bitcoin.regtest.{txid}");
         let mut conn = self.db.conn().await.unwrap();
-        crate::models::transaction::db::get(&mut conn, &id)
+        crate::models::transaction::db::get(&mut conn, &OrgId::default_org(), &id)
             .await
             .optional()
             .unwrap()
@@ -263,9 +265,15 @@ impl Fixture {
         let unspent = self.storage.find_unspent(&[alice()]).await.unwrap().len();
         let mut conn = self.db.conn().await.unwrap();
         let id = "bitcoin.regtest.alice.native";
-        let indexes = crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 1)
-            .await
-            .unwrap();
+        let indexes = crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network(),
+            &[id],
+            1,
+        )
+        .await
+        .unwrap();
         let spendable = indexes[id].spendable().unwrap();
         (unspent, spendable)
     }
@@ -459,10 +467,15 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
     let balances = async || {
         let mut conn = fixture.db.conn().await.unwrap();
         let id = "bitcoin.regtest.alice.native";
-        let mut indexes =
-            crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 5)
-                .await
-                .unwrap();
+        let mut indexes = crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network(),
+            &[id],
+            5,
+        )
+        .await
+        .unwrap();
         let index = indexes.remove(id).unwrap();
         let parse = |total: Option<String>| total.unwrap().parse::<Decimal>().unwrap();
         [
@@ -914,7 +927,7 @@ async fn an_expired_payment_at_max_bumps_ends_expired_and_leaves_nothing() {
 #[test]
 fn a_job_queued_before_fee_levels_and_bumps_still_decodes() {
     let intent = serde_json::json!({
-        "chain": "bitcoin", "network": "regtest", "address": "alice",
+        "org": "default", "chain": "bitcoin", "network": "regtest", "address": "alice",
         "asset": "native", "to": "bob", "amount": "4"
     });
     let intent: SendIntent = serde_json::from_value(intent).unwrap();

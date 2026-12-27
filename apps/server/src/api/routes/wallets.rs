@@ -1,4 +1,4 @@
-//! `/v1/wallets` and `/v1/wallets/{id}`: generate, import or watch, list and
+//! `/api/org/wallets` and `/api/org/wallets/{id}`: generate, import or watch, list and
 //! read wallets (`wallet_indexes` indexes them). A wallet is an address:
 //! keyed (its key kept in its `wallet` row) or watch-only, with its indexes,
 //! their balances, progress and legs. The answer is the model
@@ -17,28 +17,33 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, ResultExt as _, ensure};
 
 use crate::models::Session;
 
 use crate::{
-    api::{AppState, IndexParams, create_status},
+    api::{
+        AppState, IndexParams, create_status,
+        group::{Router, org, session},
+    },
     models::{
         Wallet,
+        organization::OrgId,
         wallet::{self, WalletId},
     },
     usecase::wallets::{self, NewWallet},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list, create))
-        .routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, create));
+        r.routes(routes!(read));
+    });
 }
 
-/// `POST /v1/wallets` body: a wallet in one network, created without
+/// `POST /api/org/wallets` body: a wallet in one network, created without
 /// indexes. With `secret`, its key is imported and kept; else with
 /// `address`, the address is watched without a key; with neither, a new key
 /// is generated and kept.
@@ -46,9 +51,9 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
 #[schema(as = CreateWalletRequest)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
-    /// Chain name, as `GET /v1/assets` lists it.
+    /// Chain name, as `GET /api/org/assets` lists it.
     chain: String,
-    /// Network name, as `GET /v1/assets` lists it.
+    /// Network name, as `GET /api/org/assets` lists it.
     network: String,
     /// A raw private key in the chain's import format: Ethereum hex, Solana
     /// Base58 secret or keypair, Bitcoin WIF.
@@ -98,13 +103,13 @@ impl CreateRequest {
 
 #[scope::utoipa(
     post,
-    path = "/v1/wallets",
+    path = "/api/org/wallets",
     operation_id = "wallets_create",
     summary = "Import a wallet's key, watch an address, or generate a wallet, in one configured network",
     description = "With `secret`, imports a raw private key and keeps it; with `address` too, \
         the key must derive that address. With `address` alone, watches it without its key. \
         With neither, generates a key and keeps it; retrying makes another wallet. The wallet \
-        is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept \
+        is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept \
         answers its wallet as is (200), except that importing the key of a watch-only wallet \
         keeps the key, and an `external_id` is kept on a wallet that has none; another \
         `external_id` than the kept one is refused (409); its tags and indexes stay.",
@@ -117,7 +122,8 @@ impl CreateRequest {
         (status = 401, description = "Missing or invalid bearer token", body = Error),
         (status = 403, description = "Missing scope", body = Error),
         (status = 404, description = "Network is not configured", body = Error),
-        (status = 409, description = "The address is kept with another external ID",
+        (status = 409, description = "The address is kept with another external ID, or its key by \
+            another organization",
             body = Error),
         (status = 503, description = "Generation or the store is unavailable",
             body = Error)
@@ -125,22 +131,24 @@ impl CreateRequest {
     tag = "wallets"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Wallet>), Error> {
-    scope::require!(session, "com.hashinbox.wallets");
+    scope::require!(session, "com.hashinbox.org.wallets");
     let Json(request) = request?;
     request.validate()?;
     let new = request.wallet();
+    let container = state.containers.get(&org).await?;
     let (created, wallet) = dsql::with_conn(&state.db, async |c| {
-        wallets::create(&state.container, c, new).await
+        wallets::create(&container, c, &org, new).await
     })
     .await?;
     Ok((create_status(created), Json(wallet)))
 }
 
-/// `GET /v1/wallets`: a page of wallets.
+/// `GET /api/org/wallets`: a page of wallets.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = WalletList)]
 struct ListResponse {
@@ -154,7 +162,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/wallets",
+    path = "/api/org/wallets",
     operation_id = "wallets_list",
     summary = "List the wallets",
     description = "Keyed wallets and watched addresses, a page in wallet ID order, each with \
@@ -171,16 +179,19 @@ struct ListResponse {
     tag = "wallets"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.wallets:read");
+    scope::require!(session, "com.hashinbox.org.wallets:read");
     let Query(index) = index?;
     let page = index.page("wallet list")?;
     let limit = page.limit;
-    let wallets =
-        dsql::with_conn(&state.db, async |c| wallet::db::find_page(c, page).await).await?;
+    let wallets = dsql::with_conn(&state.db, async |c| {
+        wallet::db::find_page(c, &org, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: wallets.cursor(limit),
         wallets,
@@ -197,7 +208,7 @@ pub(super) struct WalletPath {
 
 #[scope::utoipa(
     get,
-    path = "/v1/wallets/{id}",
+    path = "/api/org/wallets/{id}",
     operation_id = "wallet_get",
     summary = "Read one wallet's public metadata",
     description = "The wallet's network, canonical address, whether it is keyed, the assets \
@@ -214,15 +225,21 @@ pub(super) struct WalletPath {
     tag = "wallets"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
 ) -> Result<Json<Wallet>, Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}]:read", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}]:read",
+        id = path.id
+    );
     // In its chain's canonical form; never its key.
-    let id = WalletId::of(&state.container.parse(&WalletId::parse(&path.id)?)?)?;
+    let container = state.containers.get(&org).await?;
+    let id = WalletId::of(&container.parse(&WalletId::parse(&path.id)?)?)?;
     let found = dsql::with_conn(&state.db, async |c| {
-        wallet::db::get(c, &id).await.optional()
+        wallet::db::get(c, &org, &id).await.optional()
     })
     .await?;
     Ok(Json(

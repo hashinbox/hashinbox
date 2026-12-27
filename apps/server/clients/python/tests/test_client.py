@@ -59,7 +59,19 @@ WALLET: dict[str, Any] = {
     "keyed": True,
     "tags": [],
 }
-ISSUED = {"token": VECTORS["user"]["token"], "expires_at": 1, "scopes": {}}
+ISSUED = {
+    "token": VECTORS["user"]["token"],
+    "expires_at": 1,
+    "user": {
+        "id": "u",
+        "email": "u@example.com",
+        "name": "U",
+        "login": True,
+        "recovery": False,
+        "scopes": {},
+        "created_at": 0,
+    },
+}
 LOGIN = SessionCreateRequest(body=CreateSessionRequest(email="a@b", password="p"))
 
 Answer = httpx.Response | Callable[[], httpx.Response]
@@ -114,13 +126,13 @@ async def test_send_builds_the_url_query_and_body_and_sends_the_bearer() -> None
     }
     assert await api.send(KeyRevokeRequest(id="hip/a b")) is None
     post, get, delete = sent
-    assert post.url.path == "/v1/wallets"
+    assert post.url.path == "/api/org/wallets"
     assert json.loads(post.content) == {"chain": "ethereum", "network": "mainnet"}
     assert post.headers["Content-Type"] == "application/json"
     assert auth(post) == f"Bearer {USER.token}"
-    assert str(get.url) == "http://h.test/v1/wallets?limit=5"
+    assert str(get.url) == "http://h.test/api/org/wallets?limit=5"
     assert delete.method == "DELETE"
-    assert delete.url.raw_path == b"/v1/user/keys/hip%2Fa%20b"
+    assert delete.url.raw_path == b"/api/org/keys/hip%2Fa%20b"
 
 
 async def test_an_error_body_is_an_api_error_and_any_401_drops_the_session() -> None:
@@ -167,7 +179,7 @@ async def test_login_sends_no_bearer_and_the_caller_keeps_the_session() -> None:
     assert auth(sent[0]) is None and auth(sent[1]) is None
     assert json.loads(sent[1].content) == {"email": "a@b", "password": "p"}
     await session_delete(api, SessionDeleteRequest(all=True))
-    assert str(sent[2].url) == "http://h.test/v1/session?all=true"
+    assert str(sent[2].url) == "http://h.test/api/session?all=true"
     assert auth(sent[2]) == f"Bearer {ISSUED['token']}"
 
 

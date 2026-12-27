@@ -17,9 +17,13 @@ use diesel::{
 use error::Context as _;
 
 use super::{
-    Id, IdError, Json, NetworkAsset, block::BlockId, int,
-    market_candle_1h::MarketCandles1hExchangeAssetMapCached, schema::leg,
-    transaction::TransactionId, uint, wallet_index::WalletIndexId,
+    Id, IdError, Json, NetworkAsset,
+    block::BlockId,
+    market_candle_1h::MarketCandles1hExchangeAssetMapCached,
+    organization::{OrgId, Rows, rows_of},
+    schema::leg,
+    transaction::TransactionId,
+    wallet_index::WalletIndexId,
 };
 
 /// A leg's id: under its transaction, `{transaction}.{index}`; a block
@@ -134,7 +138,7 @@ pub(crate) struct Leg {
     pub(crate) total_sent_usd: Option<Decimal>,
 }
 
-/// Legs parsed from a JSON column (an array SQLite built).
+/// Legs parsed from a JSON column (an array the database built).
 impl From<Json<Vec<Leg>>> for Vec<Leg> {
     fn from(Json(legs): Json<Vec<Leg>>) -> Self {
         legs
@@ -190,7 +194,7 @@ impl TryFrom<(&BlockId, &Reward)> for Leg {
     type Error = error::Error;
 
     fn try_from((block, reward): (&BlockId, &Reward)) -> error::Result<Self> {
-        let index = int(reward.index)?;
+        let index = i64::try_from(reward.index)?;
         Ok(Self {
             id: LegId::Reward(block.as_ref(), index).id()?.into(),
             block: Some(block.clone()),
@@ -362,7 +366,7 @@ impl Leg {
         let coin = match (self.coin_txid, self.coin_index) {
             (Some(txid), Some(index)) => Some(Coin {
                 transaction: base::TransactionId::new(network.clone(), txid),
-                index: u32::try_from(uint(index)?)
+                index: u32::try_from(u64::try_from(index)?)
                     .wrap(error::Kind::Internal)
                     .context("a stored coin index is out of range")?,
             }),
@@ -498,40 +502,50 @@ impl dsql::Keyed for Movement {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use crate::models::schema::{block, transactions};
     use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
-    /// The legs of `network`'s wallet indexes at or above `from`. An index
+    /// The legs of `$org`'s wallet indexes of `$network` at or above `from`. An index
     /// id starts `{chain}.{network}.` and holds no other dot there: those
     /// of `network` sort between that and the same with `/`, the character
     /// after `.` (one seek of `leg_wallet_index`).
     macro_rules! of_network_from {
-        ($network:expr, $from:expr) => {{
+        ($org:expr, $network:expr, $from:expr) => {{
             let of = format!("{}.{}", $network.chain, $network.name);
             leg::table
+                .filter(leg::org_id.eq($org))
                 .filter(leg::wallet_index_id.gt(format!("{of}.")))
                 .filter(leg::wallet_index_id.lt(format!("{of}/")))
                 .filter(leg::position.ge($from))
         }};
     }
 
-    /// At most `page.limit` mined legs of wallet index `index` below
-    /// (position, seq) `page.after` when given, latest first, each with its
-    /// transaction's txid and state.
+    /// At most `page.limit` mined legs of wallet index `index` of `org`,
+    /// below (position, seq) `page.after` when given, latest
+    /// first, each with its transaction's txid and state.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Movement>> {
-        // At most `?4` mined legs of wallet index `?1` below (position
-        // `?2`, seq `?3`) (`?2` NULL: from the latest), latest first: by
+        // At most `$4` mined legs of wallet index `$1` below (position
+        // `$2`, seq `$3`) (`$2` NULL: from the latest), latest first: by
         // (position, seq), the legs' order, as an adjustment takes the next
         // seq at a lower position; a reward or an adjustment has no
         // transaction, an adjustment no block.
-        use crate::models::schema::{block, transactions};
-
         let mut query = leg::table
-            .left_join(block::table.on(block::id.nullable().eq(leg::block)))
-            .left_join(transactions::table.on(transactions::id.nullable().eq(leg::transaction)))
+            .left_join(
+                block::table.on(block::org_id
+                    .eq(leg::org_id)
+                    .and(block::id.nullable().eq(leg::block))),
+            )
+            .left_join(
+                transactions::table.on(transactions::org_id
+                    .eq(leg::org_id)
+                    .and(transactions::id.nullable().eq(leg::transaction))),
+            )
+            .filter(leg::org_id.eq(org))
             .filter(leg::wallet_index_id.eq(index.as_ref()))
             .filter(leg::position.is_not_null())
             .order((leg::position.desc(), leg::seq.desc()))
@@ -559,6 +573,7 @@ pub(crate) mod db {
     /// When the read fails or a stored total does not decode.
     async fn find_running(
         conn: &mut Conn,
+        org: &OrgId,
         indexes: &BTreeSet<String>,
         position: i64,
     ) -> error::Result<BTreeMap<String, Running>> {
@@ -579,40 +594,19 @@ pub(crate) mod db {
             #[diesel(sql_type = dsql::sql_types::Amount)]
             total_sent_usd: Decimal,
         }
-        // Where each wallet index of `?1` (a JSON list of ids) continues from
-        // at position `?2`: the highest seq it has ever kept (0: none) and the
-        // totals of its last mined leg (or adjustment) at or below `?2`
+        // Where each wallet index of `$1` (a JSON list of ids) of `$3` continues from
+        // at position `$2`: the highest seq it has ever kept (0: none) and the
+        // totals of its last mined leg (or adjustment) at or below `$2`
         // (`last`; '0': none, or USD totals of a leg kept before they were).
-        let rows: Vec<Row> = diesel::sql_query(dsql::choose!(
-            [sqlite] => "
+        let rows: Vec<Row> = diesel::sql_query(
+            "
             SELECT
                 i.value AS id,
                 (
                     SELECT COALESCE(MAX(seq), 0)
                     FROM leg
-                    WHERE wallet_index_id = i.value
-                ) AS seq,
-                COALESCE(last.total, '0') AS total,
-                COALESCE(last.total_received, '0') AS total_received,
-                COALESCE(last.total_sent, '0') AS total_sent,
-                COALESCE(last.total_received_usd, '0') AS total_received_usd,
-                COALESCE(last.total_sent_usd, '0') AS total_sent_usd
-            FROM json_each(?1) i
-            LEFT JOIN leg last ON last.id = (
-                SELECT l.id
-                FROM leg l
-                WHERE l.wallet_index_id = i.value
-                  AND l.position <= ?2
-                ORDER BY l.position DESC, l.seq DESC
-                LIMIT 1
-            )",
-            [pg] => "
-            SELECT
-                i.value AS id,
-                (
-                    SELECT COALESCE(MAX(seq), 0)
-                    FROM leg
-                    WHERE wallet_index_id = i.value
+                    WHERE org_id = $3
+                      AND wallet_index_id = i.value
                 ) AS seq,
                 COALESCE(last.total, 0) AS total,
                 COALESCE(last.total_received, 0) AS total_received,
@@ -620,17 +614,19 @@ pub(crate) mod db {
                 COALESCE(last.total_received_usd, 0) AS total_received_usd,
                 COALESCE(last.total_sent_usd, 0) AS total_sent_usd
             FROM json_array_elements_text($1::json) AS i (value)
-            LEFT JOIN leg last ON last.id = (
+            LEFT JOIN leg last ON last.org_id = $3 AND last.id = (
                 SELECT l.id
                 FROM leg l
-                WHERE l.wallet_index_id = i.value
+                WHERE l.org_id = $3
+                  AND l.wallet_index_id = i.value
                   AND l.position <= $2
                 ORDER BY l.position DESC, l.seq DESC
                 LIMIT 1
             )",
-        ))
+        )
         .bind::<Text, _>(serde_json::to_string(indexes).wrap(error::Kind::Internal)?)
         .bind::<BigInt, _>(position)
+        .bind::<Text, _>(org.as_str())
         .load(conn)
         .await?;
         Ok(rows
@@ -662,19 +658,20 @@ pub(crate) mod db {
     /// value does not decode.
     pub(crate) async fn append(
         conn: &mut Conn,
+        org: &OrgId,
         legs: &mut Legs,
         position: i64,
     ) -> error::Result<()> {
         dsql::begin(conn, async |tx| {
             let indexes = legs.indexes();
-            let mut running = find_running(tx, &indexes, position).await?;
+            let mut running = find_running(tx, org, &indexes, position).await?;
             for leg in &mut legs.0 {
                 let totals = running
                     .get_mut(leg.wallet_index_id.as_ref())
                     .context("a leg's index was not read")?;
                 leg.follow(totals)?;
             }
-            insert(tx, legs.to_vec()).await?;
+            insert(tx, org, legs.to_vec()).await?;
             Ok(())
         })
         .await
@@ -688,11 +685,12 @@ pub(crate) mod db {
     /// When the read fails or a stored total does not decode.
     pub(crate) async fn get_total(
         conn: &mut Conn,
+        org: &OrgId,
         index: &WalletIndexId,
         position: i64,
     ) -> error::Result<Decimal> {
         let indexes = BTreeSet::from([String::from(index.clone())]);
-        find_running(conn, &indexes, position)
+        find_running(conn, org, &indexes, position)
             .await?
             .remove(index.as_ref())
             .map(|running| running.total)
@@ -705,12 +703,14 @@ pub(crate) mod db {
     /// reading every leg of each index.
     pub(crate) async fn delete_in(
         conn: &mut Conn,
+        org: &OrgId,
         block: impl AsRef<str>,
         position: i64,
         indexes: &BTreeSet<String>,
     ) -> QueryResult<usize> {
         diesel::delete(
             leg::table
+                .filter(leg::org_id.eq(org))
                 .filter(leg::wallet_index_id.eq_any(indexes))
                 .filter(leg::position.eq(position))
                 .filter(leg::block.eq(block.as_ref())),
@@ -723,11 +723,13 @@ pub(crate) mod db {
     /// its pending legs stay. How many.
     pub(crate) async fn delete_above(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
         position: i64,
     ) -> QueryResult<usize> {
         diesel::delete(
             leg::table
+                .filter(leg::org_id.eq(org))
                 .filter(leg::wallet_index_id.eq(index.as_ref()))
                 .filter(leg::position.gt(position)),
         )
@@ -746,12 +748,14 @@ pub(crate) mod db {
     /// When the write fails or a stored amount does not decode.
     pub(crate) async fn archive(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
         at: i64,
     ) -> error::Result<Option<Decimal>> {
         // A mined spent leg of the same index naming the coin.
         let s = diesel::alias!(leg as s);
         let spent = s
+            .filter(s.field(leg::org_id).eq(leg::org_id))
             .filter(s.field(leg::wallet_index_id).eq(leg::wallet_index_id))
             .filter(s.field(leg::kind).eq(1))
             .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
@@ -759,6 +763,7 @@ pub(crate) mod db {
             .filter(s.field(leg::block).is_not_null());
         let amounts: Vec<Decimal> = diesel::update(
             leg::table
+                .filter(leg::org_id.eq(org))
                 .filter(leg::wallet_index_id.eq(index.as_ref()))
                 .filter(leg::kind.eq(0))
                 .filter(leg::coin_txid.is_not_null())
@@ -778,11 +783,12 @@ pub(crate) mod db {
     /// `from` (a reorg's: [`ADJUSTMENT`], which hold no block to go with).
     pub(crate) async fn delete_kind_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
         kind: i32,
     ) -> QueryResult<usize> {
-        diesel::delete(of_network_from!(network, from).filter(leg::kind.eq(kind)))
+        diesel::delete(of_network_from!(org, network, from).filter(leg::kind.eq(kind)))
             .execute(conn)
             .await
     }
@@ -793,10 +799,11 @@ pub(crate) mod db {
     /// and go with it. How many.
     pub(crate) async fn update_pending_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::update(of_network_from!(network, from).filter(leg::transaction.is_not_null()))
+        diesel::update(of_network_from!(org, network, from).filter(leg::transaction.is_not_null()))
             .set((
                 leg::block.eq(None::<String>),
                 leg::position.eq(None::<i64>),
@@ -815,10 +822,12 @@ pub(crate) mod db {
     /// `index` below `below`, if any.
     pub(crate) async fn get_last_position(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
         below: i64,
     ) -> QueryResult<Option<i64>> {
         leg::table
+            .filter(leg::org_id.eq(org))
             .filter(leg::wallet_index_id.eq(index.as_ref()))
             .filter(leg::position.lt(below))
             .select(diesel::dsl::max(leg::position))
@@ -827,14 +836,18 @@ pub(crate) mod db {
     }
 
     /// Whether leg `id` is kept.
-    pub(crate) async fn is_kept(conn: &mut Conn, id: &str) -> QueryResult<bool> {
-        diesel::select(diesel::dsl::exists(leg::table.find(id)))
+    pub(crate) async fn is_kept(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<bool> {
+        diesel::select(diesel::dsl::exists(leg::table.find((org, id))))
             .get_result(conn)
             .await
     }
 
     /// Keeps `rows`, in one statement.
-    pub(crate) async fn insert(conn: &mut Conn, rows: Vec<Leg>) -> QueryResult<usize> {
+    pub(crate) async fn insert(conn: &mut Conn, org: &OrgId, rows: Vec<Leg>) -> QueryResult<usize> {
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|row| (leg::org_id.eq(org.clone()), row))
+            .collect();
         leg::table.insert_all(conn, rows).await
     }
 
@@ -842,11 +855,13 @@ pub(crate) mod db {
     /// `block`, or none (pending): it is mined in `block` now.
     pub(crate) async fn delete_moved(
         conn: &mut Conn,
+        org: &OrgId,
         block: impl AsRef<str>,
         transaction: impl AsRef<str>,
     ) -> QueryResult<usize> {
         diesel::delete(
             leg::table
+                .filter(leg::org_id.eq(org))
                 .filter(leg::transaction.eq(transaction.as_ref()))
                 .filter(leg::block.is_null().or(leg::block.ne(block.as_ref()))),
         )
@@ -854,9 +869,13 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many legs (movements and rewards) every network keeps.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
-        leg::table.count().get_result(conn).await
+    /// How many legs (movements and rewards) `rows` takes, of every
+    /// network.
+    pub(crate) async fn count(conn: &mut Conn, rows: &Rows) -> QueryResult<i64> {
+        rows_of!(leg::table, leg::org_id, rows)
+            .count()
+            .get_result(conn)
+            .await
     }
 
     /// Every unspent coin of `addresses` (all of `network`), as inputs, in
@@ -867,18 +886,23 @@ pub(crate) mod db {
     /// When the read fails or a stored value does not decode.
     pub(crate) async fn find_unspent(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         addresses: &[&str],
     ) -> error::Result<Vec<Input>> {
         // The `Received` legs of an address with a coin, in blocks, not
         // archived, that no `Spent` leg of the same network consumes, in a
         // block or in a pending transaction (spent from broadcast on).
-        use crate::models::schema::{block, transactions};
-
         let (s, sb, st) = diesel::alias!(leg as s, block as sb, transactions as st);
         // A spend of the coin in a block of the network.
         let mined = s
-            .inner_join(sb.on(sb.field(block::id).nullable().eq(s.field(leg::block))))
+            .inner_join(
+                sb.on(sb
+                    .field(block::org_id)
+                    .eq(s.field(leg::org_id))
+                    .and(sb.field(block::id).nullable().eq(s.field(leg::block)))),
+            )
+            .filter(s.field(leg::org_id).eq(leg::org_id))
             .filter(s.field(leg::kind).eq(1))
             .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
             .filter(s.field(leg::coin_index).eq(leg::coin_index))
@@ -887,11 +911,13 @@ pub(crate) mod db {
         // A spend of the coin in a pending transaction of the network.
         let pending = s
             .inner_join(
-                st.on(st
-                    .field(transactions::id)
-                    .nullable()
-                    .eq(s.field(leg::transaction))),
+                st.on(st.field(transactions::org_id).eq(s.field(leg::org_id)).and(
+                    st.field(transactions::id)
+                        .nullable()
+                        .eq(s.field(leg::transaction)),
+                )),
             )
+            .filter(s.field(leg::org_id).eq(leg::org_id))
             .filter(s.field(leg::kind).eq(1))
             .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
             .filter(s.field(leg::coin_index).eq(leg::coin_index))
@@ -900,8 +926,17 @@ pub(crate) mod db {
             .filter(st.field(transactions::chain).eq(block::chain))
             .filter(st.field(transactions::network).eq(block::network));
         let rows: Vec<(Leg, i64)> = leg::table
-            .inner_join(block::table.on(block::id.nullable().eq(leg::block)))
-            .inner_join(transactions::table.on(transactions::id.nullable().eq(leg::transaction)))
+            .inner_join(
+                block::table.on(block::org_id
+                    .eq(leg::org_id)
+                    .and(block::id.nullable().eq(leg::block))),
+            )
+            .inner_join(
+                transactions::table.on(transactions::org_id
+                    .eq(leg::org_id)
+                    .and(transactions::id.nullable().eq(leg::transaction))),
+            )
+            .filter(leg::org_id.eq(org))
             .filter(block::chain.eq(network.chain.as_str()))
             .filter(block::network.eq(&network.name))
             .filter(leg::address.eq_any(addresses))
@@ -916,7 +951,7 @@ pub(crate) mod db {
             .await?;
         rows.into_iter()
             .map(|(leg, height)| {
-                let height = uint(height)?;
+                let height = u64::try_from(height)?;
                 match leg.leg()? {
                     base::Leg::Received {
                         address,

@@ -10,9 +10,10 @@ use scope::Scopes;
 use serde::Serialize;
 
 use super::{
-    User,
+    OrganizationUser, User,
     json::{PackedScopes, serialize_packed},
-    schema::{user_key, users},
+    organization::OrgId,
+    schema::{organization_user, user_key, users},
     session::Claimed,
 };
 use crate::auth;
@@ -77,6 +78,9 @@ pub(crate) type UserKeyId = String;
 pub(crate) struct UserKey {
     /// `hip/…`: its public client id, a session's `kid` and `iss`.
     pub(crate) id: UserKeyId,
+    /// The organization it was issued in, and works in; not shown.
+    #[serde(skip)]
+    pub(crate) org_id: OrgId,
     /// The user that issued it.
     pub(crate) user_id: String,
     /// What it is for: `shop backend`.
@@ -87,7 +91,8 @@ pub(crate) struct UserKey {
     /// Its secret's text, `his/…`: the HS256 key of its sessions.
     #[serde(skip)]
     pub(crate) secret: String,
-    /// What it may do, covered by its user's; packed in JSON.
+    /// What it may do in its organization, packed in JSON; never more than
+    /// its user may there.
     #[diesel(deserialize_as = PackedScopes)]
     #[serde(serialize_with = "serialize_packed")]
     #[schema(value_type = std::collections::BTreeMap<String, scope::Group>)]
@@ -106,13 +111,14 @@ pub(crate) struct UserKey {
 }
 
 impl UserKey {
-    /// A new key of user `user_id`, created at `now` (Unix ms), checked by
-    /// `secret` and its hash.
+    /// A new key of user `user_id` in organization `org_id`, created at
+    /// `now` (Unix ms), checked by `secret` and its hash.
     ///
     /// # Errors
     ///
     /// When the OS gives no random bytes.
     pub(crate) fn new(
+        org_id: OrgId,
         user_id: String,
         name: String,
         scopes: Scopes,
@@ -122,6 +128,7 @@ impl UserKey {
     ) -> error::Result<Self> {
         Ok(Self {
             id: new_id()?,
+            org_id,
             user_id,
             name,
             secret_hash: secret.hash().to_vec(),
@@ -143,9 +150,11 @@ impl UserKey {
         self.revoked_at.is_none()
             && self.expires_at.is_none_or(|expires| expires > now)
             && !session.is_invalidated_by(self.invalidated_at)
-            && auth::expanded(&self.scopes)
-                .first_uncovered(&auth::expanded(&session.scopes))
-                .is_none()
+            && session.scopes.as_ref().is_none_or(|scopes| {
+                auth::expanded(&self.scopes)
+                    .first_uncovered(&auth::expanded(scopes))
+                    .is_none()
+            })
     }
 }
 
@@ -162,23 +171,42 @@ impl dsql::Keyed for UserKey {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::{
+        dsl::case_when,
+        sql_types::{BigInt, Nullable},
+    };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    /// Key `id`; not found unless kept.
-    pub(crate) async fn get(conn: &mut Conn, id: &str) -> QueryResult<UserKey> {
+    /// Key `id` of organization `org`; not found unless kept there.
+    pub(crate) async fn get(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<UserKey> {
         user_key::table
             .find(id)
+            .filter(user_key::org_id.eq(org))
             .select(UserKey::as_select())
             .first(conn)
             .await
     }
 
-    /// Key `id` and its user; not found unless both are kept.
-    pub(crate) async fn get_with_user(conn: &mut Conn, id: &str) -> QueryResult<(UserKey, User)> {
+    /// Key `id` of organization `org`, its user and their row there;
+    /// not found unless the key is kept in that organization.
+    pub(crate) async fn get_with_user(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: &str,
+    ) -> QueryResult<(UserKey, User, OrganizationUser)> {
+        let there = organization_user::org_id
+            .eq(user_key::org_id)
+            .and(organization_user::user_id.eq(user_key::user_id));
         user_key::table
             .find(id)
             .inner_join(users::table)
-            .select((UserKey::as_select(), User::as_select()))
+            .inner_join(organization_user::table.on(there))
+            .filter(user_key::org_id.eq(org))
+            .select((
+                UserKey::as_select(),
+                User::as_select(),
+                OrganizationUser::as_select(),
+            ))
             .first(conn)
             .await
     }
@@ -188,6 +216,7 @@ pub(crate) mod db {
         diesel::insert_into(user_key::table)
             .values((
                 user_key::id.eq(&key.id),
+                user_key::org_id.eq(&key.org_id),
                 user_key::user_id.eq(&key.user_id),
                 user_key::name.eq(&key.name),
                 user_key::secret_hash.eq(&key.secret_hash),
@@ -201,14 +230,16 @@ pub(crate) mod db {
             .map(drop)
     }
 
-    /// At most `page.limit` of user `user_id`'s keys with an id after
-    /// `page.after`, by id.
+    /// At most `page.limit` of user `user_id`'s keys in organization `org`
+    /// with an id after `page.after`, by id.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         page: Page<String>,
     ) -> QueryResult<Vec<UserKey>> {
         user_key::table
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::id.gt(page.after.unwrap_or_default()))
             .order(user_key::id)
@@ -218,15 +249,17 @@ pub(crate) mod db {
             .await
     }
 
-    /// Revokes user `user_id`'s key `id` at `at` (Unix ms), if not revoked
-    /// yet; how many.
+    /// Revokes user `user_id`'s key `id` of organization `org` at `at`
+    /// (Unix ms), if not revoked yet; how many.
     pub(crate) async fn revoke(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
         diesel::update(user_key::table.find(id))
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::revoked_at.is_null())
             .set(user_key::revoked_at.eq(at))
@@ -234,17 +267,27 @@ pub(crate) mod db {
             .await
     }
 
-    /// Invalidates every session user `user_id`'s key `id` issued up to `at`
-    /// (Unix ms); how many.
+    /// Invalidates every session user `user_id`'s key `id` of organization
+    /// `org` issued up to `at` (Unix ms); how many. Never moves an existing
+    /// `invalidated_at` backwards.
     pub(crate) async fn invalidate(
         conn: &mut Conn,
+        org: &OrgId,
         user_id: &str,
         id: &str,
         at: i64,
     ) -> QueryResult<usize> {
+        let later = case_when(
+            user_key::invalidated_at
+                .is_null()
+                .or(user_key::invalidated_at.lt(at)),
+            Some(at).into_sql::<Nullable<BigInt>>(),
+        )
+        .otherwise(user_key::invalidated_at);
         diesel::update(user_key::table.find(id))
+            .filter(user_key::org_id.eq(org))
             .filter(user_key::user_id.eq(user_id))
-            .set(user_key::invalidated_at.eq(at))
+            .set(user_key::invalidated_at.eq(later))
             .execute(conn)
             .await
     }

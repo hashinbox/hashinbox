@@ -13,7 +13,7 @@ use super::support::db::fresh;
 use crate::{
     auth,
     db::Db,
-    models::{setting, user},
+    models::{organization::OrgId, organization_user, setting, user},
     usecase::{
         bootstrap::bootstrap,
         sessions::{self, Credential, Login},
@@ -26,14 +26,16 @@ const PASSWORD: &str = "a secret password";
 /// A preset of `EMAIL`, `PASSWORD`, `instance` and `words`.
 fn preset(instance: &str, words: &str) -> Value {
     json!({
-        "root": {"email": EMAIL, "name": "Ops", "password": PASSWORD},
-        "settings": {"instance": instance, "recovery_passphrase": words},
+        "root": {"email": EMAIL, "name": "Ops", "password": PASSWORD,
+            "recovery_passphrase": words},
+        "settings": {"instance": instance},
     })
 }
 
 /// Whether `credential` signs in as `EMAIL`.
 async fn signs_in(db: &Db, credential: Credential) -> bool {
     let login = Login {
+        org: None,
         email: EMAIL.to_owned(),
         credential,
         totp: None,
@@ -43,14 +45,14 @@ async fn signs_in(db: &Db, credential: Credential) -> bool {
     sessions::login(db, login).await.is_ok()
 }
 
-/// The users kept and the `instance` setting.
-async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
+/// The users kept and the default organization's `instance` setting.
+async fn kept(db: &Db) -> (Option<user::User>, String) {
+    let org = OrgId::default_org();
     let mut conn = db.conn().await.expect("a connection");
     dsql::read(&mut conn, async |tx| {
         Ok::<_, error::Error>((
             user::db::get_by_email(tx, EMAIL).await.optional()?,
-            setting::instance(tx).await?,
-            setting::recovery_passphrase(tx).await?.is_some(),
+            setting::instance(tx, &org).await?,
         ))
     })
     .await
@@ -61,12 +63,16 @@ async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
 /// passphrase `words` and the password signing in.
 async fn seeds(db: &Db, config: &str, words: &str) {
     assert!(bootstrap(db, Some(config)).await.expect("bootstrapped"));
-    let (root, instance, recovery) = kept(db).await;
+    let (root, instance) = kept(db).await;
     let root = root.expect("the root user");
     assert_eq!(root.name, "Ops");
     assert_eq!(root.scopes, auth::everything());
     assert_eq!(instance, "Shop");
-    assert!(recovery);
+    let mut conn = db.conn().await.expect("a connection");
+    let owned = organization_user::db::find_by_user(&mut conn, &root.id).await;
+    let owned = owned.expect("a read").remove(0);
+    assert_eq!(owned.id.as_str(), "default");
+    assert_eq!(owned.scopes, auth::organization());
     assert!(signs_in(db, Credential::Password(PASSWORD.to_owned())).await);
     assert!(signs_in(db, Credential::Passphrase(words.to_owned())).await);
 }
@@ -96,7 +102,7 @@ async fn a_second_start_changes_nothing_and_no_config_nothing() {
     for config in [changed.to_string(), "/no/such/file.json".to_owned()] {
         assert!(bootstrap(&db, Some(&config)).await.expect("skipped"));
     }
-    let (_, instance, _) = kept(&db).await;
+    let (_, instance) = kept(&db).await;
     assert_eq!(instance, "Shop");
     assert!(signs_in(&db, Credential::Passphrase(words)).await);
     assert!(!signs_in(&db, Credential::Passphrase(other)).await);
@@ -139,12 +145,12 @@ async fn a_bad_config_stops_the_start_naming_the_field() {
         (with("/settings/instance", json!(5)), "settings.instance"),
         (colour.to_string(), "settings.colour"),
         (
-            with("/settings/recovery_passphrase", json!(abandon)),
-            "settings.recovery_passphrase",
+            with("/root/recovery_passphrase", json!(abandon)),
+            "recovery_passphrase",
         ),
         (
-            with("/settings/recovery_passphrase", json!(5)),
-            "settings.recovery_passphrase",
+            with("/root/recovery_passphrase", json!(5)),
+            "recovery_passphrase",
         ),
         (
             json!({"settings": {"instance": "Shop"}}).to_string(),
@@ -159,10 +165,7 @@ async fn a_bad_config_stops_the_start_naming_the_field() {
         for secret in [PASSWORD, &words, "seven77", "12345678", "abandon"] {
             assert!(!error.contains(secret), "{error}");
         }
-        let (root, instance, recovery) = kept(&db).await;
-        assert!(
-            root.is_none() && instance == "hashinbox" && !recovery,
-            "{error}"
-        );
+        let (root, instance) = kept(&db).await;
+        assert!(root.is_none() && instance == "hashinbox", "{error}");
     }
 }

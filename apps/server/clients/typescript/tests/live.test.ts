@@ -33,7 +33,7 @@ test(
       body: {
         email,
         password,
-        scopes: { "com.hashinbox": ["wallets:read"] },
+        scopes: { "com.hashinbox": ["org.wallets:read"] },
       },
     });
     store.session = Session.parse(issued.token);

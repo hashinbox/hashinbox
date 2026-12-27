@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::{
-    api::AppState,
-    models::{Index, Network, NetworkName, network},
+    api::{AppState, group::Router},
+    models::{Index, Network, NetworkName, network, organization::OrgId},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.routes(routes!(read));
 }
 
 /// One network's indexing.
@@ -76,8 +76,8 @@ impl From<Vec<Network>> for ReadResponse {
     summary = "Read readiness and every indexed network's indexing",
     description = "Public readiness: ready when at least one network has an index, every \
         indexed network has an enabled RPC node, and no network's index job has a reason \
-        (`job_reason`: it failed, or goes again because of it). Reads the stored networks; \
-        no RPC.",
+        (`job_reason`: it failed, or goes again because of it). Reads the stored networks of \
+        organization `default`; no RPC.",
     responses(
         (status = 200, description = "Ready", body = ReadResponse),
         (status = 503, description = "Not ready", body = ReadResponse)
@@ -85,8 +85,11 @@ impl From<Vec<Network>> for ReadResponse {
     tag = "health"
 )]
 async fn read(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ReadResponse>) {
+    // Public, so never an organization's but the one every server has: no
+    // other's networks shown, and none of its nodes takes the server down.
+    let org = OrgId::default_org();
     // A failed read is not ready.
-    let networks = dsql::with_conn(&state.db, network::db::find_all).await;
+    let networks = dsql::with_conn(&state.db, async |c| network::db::find_all(c, &org).await).await;
     let health = ReadResponse::from(networks.unwrap_or_default());
     let status = if health.ready {
         StatusCode::OK

@@ -1,9 +1,17 @@
-//! Diesel's view of `init.lite.sql` and `init.pg.sql`, written by hand to match
-//! them; `Db::open` executes the build's on an empty database, nothing here
-//! creates a table.
+//! Diesel's view of `init.sql`, written by hand to match it; `Db::migrate`
+//! executes that file, nothing here creates a table.
 
 diesel::table! {
-    block (id) {
+    organization (id) {
+        id -> Text,
+        name -> Text,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    block (org_id, id) {
+        org_id -> Text,
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -19,7 +27,8 @@ diesel::table! {
 
 diesel::table! {
     #[sql_name = "transaction"]
-    transactions (id) {
+    transactions (org_id, id) {
+        org_id -> Text,
         id -> Text,
         block -> Nullable<Text>,
         chain -> Text,
@@ -35,7 +44,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    leg (id) {
+    leg (org_id, id) {
+        org_id -> Text,
         id -> Text,
         block -> Nullable<Text>,
         transaction -> Nullable<Text>,
@@ -60,7 +70,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    wallet (id) {
+    wallet (org_id, id) {
+        org_id -> Text,
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -73,7 +84,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    wallet_index (id) {
+    wallet_index (org_id, id) {
+        org_id -> Text,
         id -> Text,
         wallet_id -> Text,
         asset -> Text,
@@ -86,7 +98,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    network (chain, name) {
+    network (org_id, chain, name) {
+        org_id -> Text,
         chain -> Text,
         #[sql_name = "network"]
         name -> Text,
@@ -103,7 +116,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    network_asset (chain, network, asset) {
+    network_asset (org_id, chain, network, asset) {
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         asset -> Text,
@@ -116,7 +130,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    network_index (chain, network) {
+    network_index (org_id, chain, network) {
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         tip -> BigInt,
@@ -132,7 +147,8 @@ diesel::table! {
 diesel::table! {
     /// Read-only view `transaction_with_legs`: a `transaction` row and its
     /// legs as a JSON array.
-    transaction_with_legs (id) {
+    transaction_with_legs (org_id, id) {
+        org_id -> Text,
         id -> Text,
         block -> Nullable<Text>,
         chain -> Text,
@@ -151,7 +167,8 @@ diesel::table! {
 diesel::table! {
     /// Read-only view `wallet_index_with_balance`: a `wallet_index` row with
     /// its wallet's chain, network, address and tags, progress and balances.
-    wallet_index_with_balance (id) {
+    wallet_index_with_balance (org_id, id) {
+        org_id -> Text,
         id -> Text,
         wallet_id -> Text,
         asset -> Text,
@@ -181,6 +198,7 @@ diesel::table! {
 diesel::table! {
     q (id) {
         id -> BigInt,
+        org_id -> Nullable<Text>,
         topic -> Text,
         kind -> Text,
         status -> Integer,
@@ -198,6 +216,7 @@ diesel::table! {
 diesel::table! {
     network_endpoint (id) {
         id -> BigInt,
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         url -> Text,
@@ -217,7 +236,8 @@ diesel::table! {
 diesel::table! {
     /// Read-only view `network_state`: a `network` row, and its assets,
     /// routes, index and nodes as JSON.
-    network_state (chain, network) {
+    network_state (org_id, chain, network) {
+        org_id -> Text,
         chain -> Text,
         network -> Text,
         chain_id -> Nullable<Text>,
@@ -268,12 +288,14 @@ diesel::table! {
         transaction_id -> Nullable<Text>,
         trigger_id -> Nullable<Text>,
         market -> Nullable<Text>,
+        org_id -> Nullable<Text>,
     }
 }
 
 diesel::table! {
     #[sql_name = "trigger"]
-    triggers (id) {
+    triggers (org_id, id) {
+        org_id -> Text,
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -291,7 +313,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    transaction_index (id) {
+    transaction_index (org_id, id) {
+        org_id -> Text,
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -306,7 +329,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    trigger_run (id) {
+    trigger_run (org_id, id) {
+        org_id -> Text,
         id -> Text,
         trigger -> Text,
         started_at -> BigInt,
@@ -320,7 +344,8 @@ diesel::table! {
     /// queued (`position` in the order queued), the job as it is now; NULL
     /// job parts when no longer kept, one row of NULLs for a run that queued
     /// none.
-    trigger_run_with_jobs (run, position) {
+    trigger_run_with_jobs (org_id, run, position) {
+        org_id -> Text,
         run -> Text,
         trigger -> Text,
         started_at -> BigInt,
@@ -360,17 +385,29 @@ diesel::table! {
         email -> Text,
         name -> Text,
         password_hash -> Nullable<Text>,
+        recovery_hash -> Nullable<Text>,
         scopes -> Text,
         session_secret -> Binary,
-        created_at -> BigInt,
         invalidated_at -> Nullable<BigInt>,
         disabled_at -> Nullable<BigInt>,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    organization_user (org_id, user_id) {
+        org_id -> Text,
+        user_id -> Text,
+        scopes -> Text,
+        disabled_at -> Nullable<BigInt>,
+        created_at -> BigInt,
     }
 }
 
 diesel::table! {
     user_key (id) {
         id -> Text,
+        org_id -> Text,
         user_id -> Text,
         name -> Text,
         secret_hash -> Binary,
@@ -395,7 +432,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    setting (key) {
+    setting (org_id, key) {
+        org_id -> Text,
         key -> Text,
         value -> Text,
         public -> Bool,
@@ -403,16 +441,14 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(transactions -> block (block));
-diesel::joinable!(trigger_run -> triggers (trigger));
-diesel::joinable!(leg -> transactions (transaction));
-diesel::joinable!(leg -> block (block));
-diesel::joinable!(wallet_index -> wallet (wallet_id));
 diesel::joinable!(network_endpoint_route -> network_endpoint (endpoint_id));
 diesel::joinable!(network_endpoint_failure -> network_endpoint (endpoint_id));
 diesel::joinable!(user_key -> users (user_id));
+diesel::joinable!(organization_user -> users (user_id));
+diesel::joinable!(organization_user -> organization (org_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    organization,
     block,
     transactions,
     transaction_index,
@@ -434,5 +470,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     transaction_with_legs,
     trigger_run_with_jobs,
     user_key,
-    users
+    users,
+    organization_user
 );

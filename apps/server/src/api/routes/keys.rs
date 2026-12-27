@@ -1,4 +1,5 @@
-//! `/v1/user/keys`: the caller's user's keys. Create (scopes covered by the
+//! `/api/org/keys`: the caller's user's keys in the organization, each
+//! working in it alone. Create (scopes covered by the
 //! creator's, the secret shown once), list (never a secret), revoke, and
 //! rotate (every session the key signed until now refused).
 
@@ -15,28 +16,34 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
-use error::{Error, ResultExt as _};
+use error::{Error, ResultExt as _, ensure};
 
 use crate::{
-    api::{AppState, IndexParams},
+    api::{
+        AppState, IndexParams,
+        group::{Router, org, session},
+    },
     auth, events,
     models::{
-        Session, User, UserKey, user,
+        Session, User, UserKey,
+        organization::OrgId,
+        user,
         user_key::{self, KeySecret},
     },
     usecase::{now, sessions::Packed},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list, create))
-        .routes(routes!(revoke))
-        .routes(routes!(rotate))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, create));
+        r.routes(routes!(revoke));
+        r.routes(routes!(rotate));
+    });
 }
 
-/// `GET /v1/user/keys`: a page of keys.
+/// `GET /api/org/keys`: a page of keys.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = KeyList)]
 struct ListResponse {
@@ -50,7 +57,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/user/keys",
+    path = "/api/org/keys",
     operation_id = "keys_list",
     summary = "List the keys",
     description = "The caller's user's keys, revoked ones too, a page in id order; never a \
@@ -66,16 +73,18 @@ struct ListResponse {
     tag = "auth"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.users.keys:read");
+    scope::require!(session, "com.hashinbox.org.keys:read");
     let Query(index) = index?;
     let page = index.page("key list")?;
     let limit = page.limit;
+    let user = &session.user.id;
     let keys = dsql::with_conn(&state.db, async |c| {
-        user_key::db::find_page(c, &session.user.id, page).await
+        user_key::db::find_page(c, &org, user, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -84,15 +93,15 @@ async fn list(
     }))
 }
 
-/// `POST /v1/user/keys` body.
+/// `POST /api/org/keys` body.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = CreateKeyRequest)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
     /// What it is for, 1 to 128 characters: `shop backend`.
     name: String,
-    /// Its scopes, packed, covered by the caller's; the caller's when
-    /// absent.
+    /// Its scopes, packed, `com.hashinbox.org` or below, covered by the
+    /// caller's; the caller's in the organization when absent.
     #[serde(default)]
     #[schema(nullable = false, value_type = Option<std::collections::BTreeMap<String, scope::Group>>)]
     scopes: Option<Packed>,
@@ -104,11 +113,11 @@ struct CreateRequest {
 
 impl CreateRequest {
     /// Checks it, reading nothing: a name (trimmed) of 1 to 128
-    /// characters, `scopes` this server knows.
+    /// characters, `scopes` of an organization.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         user::check_name(self.name.trim())?;
         if let Some(scopes) = &self.scopes {
-            auth::unpacked(scopes)?;
+            auth::unpacked_org(scopes)?;
         }
         Ok(())
     }
@@ -128,7 +137,7 @@ struct CreateResponse {
 
 #[scope::utoipa(
     post,
-    path = "/v1/user/keys",
+    path = "/api/org/keys",
     operation_id = "keys_create",
     summary = "Create a key",
     description = "A key of the caller's user, its scopes covered by the caller's. Its secret \
@@ -140,26 +149,34 @@ struct CreateResponse {
         (status = 401, description = "Missing or invalid bearer token", body = Error),
         (status = 403, description = "Missing scope, or scopes wider than the caller's",
             body = Error),
+        (status = 422, description = "The caller is not in the organization", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
     tag = "auth"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
-    scope::require!(session, "com.hashinbox.users.keys");
+    scope::require!(session, "com.hashinbox.org.keys");
     let Json(request) = request?;
     request.validate()?;
-    let (user, within) = (&session.user, &session.claims.scopes);
+    ensure!(
+        session.org_user.is_some(),
+        FailedPrecondition,
+        "a key is its organization's: only a user in it has one"
+    );
+    let (user, within) = (&session.user, &session.scopes);
     // Its scopes covered by the creator's session's; theirs when absent.
     let scopes = match &request.scopes {
         Some(packed) => auth::narrowed(packed, within)?,
-        None => within.clone(),
+        None => within.common(&auth::organization()),
     };
     let secret = KeySecret::generate()?;
     let key = UserKey::new(
+        org,
         user.id.clone(),
         request.name.trim().to_owned(),
         scopes,
@@ -191,7 +208,7 @@ impl KeyPath {
 
 #[scope::utoipa(
     delete,
-    path = "/v1/user/keys/{id}",
+    path = "/api/org/keys/{id}",
     operation_id = "key_revoke",
     summary = "Revoke a key",
     description = "Every session the key signed answers 401 for good. `id` \
@@ -208,21 +225,22 @@ impl KeyPath {
     tag = "auth"
 )]
 async fn revoke(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<KeyPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(session, "com.hashinbox.users.keys");
+    scope::require!(session, "com.hashinbox.org.keys");
     let id = path.key_id();
     // It and every session it signed refused for good.
-    change(&state, &session.user, &id, user_key::db::revoke).await?;
+    change(&state, &org, &session.user, &id, user_key::db::revoke).await?;
     tracing::info!(target: events::AUTH_KEY_REVOKED, key = id, user = session.user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[scope::utoipa(
     post,
-    path = "/v1/user/keys/{id}/rotate",
+    path = "/api/org/keys/{id}/rotate",
     operation_id = "key_rotate",
     summary = "Rotate a key's sessions",
     description = "Every session the key signed until now answers 401; the key itself keeps \
@@ -238,14 +256,16 @@ async fn revoke(
     tag = "auth"
 )]
 async fn rotate(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<KeyPath>,
 ) -> Result<Json<UserKey>, Error> {
-    scope::require!(session, "com.hashinbox.users.keys");
+    scope::require!(session, "com.hashinbox.org.keys");
     // Every session it signed until now refused; the key keeps working.
     let key = change(
         &state,
+        &org,
         &session.user,
         &path.key_id(),
         user_key::db::invalidate,
@@ -254,21 +274,21 @@ async fn rotate(
     Ok(Json(key))
 }
 
-/// Runs `change` (revoke or invalidate) on `user`'s key `id` at now: the
+/// Runs `change` (revoke or invalidate) on `user`'s key `id` of `org` at now: the
 /// key, changed. Not found when `user` has no such key, or it is revoked.
 async fn change(
     state: &AppState,
+    org: &OrgId,
     user: &User,
     id: &str,
-    change: impl AsyncFnOnce(&mut dsql::Conn, &str, &str, i64) -> diesel::QueryResult<usize>,
+    change: impl AsyncFnOnce(&mut dsql::Conn, &OrgId, &str, &str, i64) -> diesel::QueryResult<usize>,
 ) -> Result<UserKey, Error> {
-    let at = now();
     let changed = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
-            if change(tx, &user.id, id, at).await? == 0 {
+            if change(tx, org, &user.id, id, now()).await? == 0 {
                 return Ok::<_, Error>(None);
             }
-            user_key::db::get(tx, id).await.optional()
+            user_key::db::get(tx, org, id).await.optional()
         })
         .await
     })

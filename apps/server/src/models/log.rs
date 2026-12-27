@@ -7,7 +7,8 @@
 //! `transaction_id` field, or a `txid` of its network) its transaction, a
 //! trigger's (a `trigger_id` or `trigger` field) its trigger, a market's
 //! (a `market` field, the market job's span) its market; any other names
-//! none.
+//! none. An entry belongs to the organization its request or job runs in
+//! (an `org` field, their span's); without one it is the server's own.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +16,14 @@ use base::{Address, Chain, Network};
 use diesel::prelude::*;
 use serde::Serialize;
 
-use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
+use super::{
+    Json,
+    organization::{OrgId, Rows, rows_of},
+    schema::log,
+    transaction::TransactionId,
+    wallet::WalletId,
+};
+use crate::events;
 
 /// One kept event.
 #[derive(
@@ -25,14 +33,14 @@ use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
 #[schema(as = LogEntry)]
 pub(crate) struct Log {
     /// Its id, newest highest: given as it is kept, so the same on the live
-    /// stream (`/v1/logs/stream`) as stored.
+    /// stream (`/api/org/logs/stream`) as stored.
     pub(crate) id: i64,
     /// When it happened, Unix ms.
     pub(crate) at: i64,
     /// `error`, `warn`, `info`, `debug` or `trace`.
     pub(crate) level: String,
     /// The event's code: `rpc.http.failed`, `index.step`, … Its message is
-    /// its template (`GET /v1/logs/messages`) filled from `fields`.
+    /// its template (`GET /api/logs/messages`) filled from `fields`.
     pub(crate) target: String,
     /// The event's own message, in place of its template; always present,
     /// null: none, the template's.
@@ -64,11 +72,18 @@ pub(crate) struct Log {
     /// The market it concerns (`binance`, …); always present, null: none.
     #[schema(required)]
     pub(crate) market: Option<String>,
+    /// The organization its request or job ran in; none: the server's own.
+    /// Shown by its `org` field alone.
+    #[serde(skip)]
+    pub(crate) org_id: Option<OrgId>,
 }
 
-/// Which entries a page reads; each filter unset reads all.
-#[derive(Clone, Debug, Default)]
+/// Which entries a page reads: those `rows` takes, each filter unset
+/// reading all of them. It has no default: a read names whose entries.
+#[derive(Clone, Debug)]
 pub(crate) struct LogFilter {
+    /// Whose.
+    pub(crate) rows: Rows,
     /// Of this network only.
     pub(crate) network: Option<base::Network>,
     /// Of this job only.
@@ -101,7 +116,7 @@ impl Log {
     /// `wallet_id` one or a `wallet` address of its network, its
     /// transaction from a `transaction_id` one or a `txid` of its network,
     /// its trigger from a `trigger_id` or a `trigger` one, its market from
-    /// a `market` one.
+    /// a `market` one, its organization from an `org` one.
     pub(crate) fn new(
         at: i64,
         level: tracing::Level,
@@ -126,6 +141,7 @@ impl Log {
         let trigger_id = fields.get("trigger_id").or_else(|| fields.get("trigger"));
         let trigger_id = trigger_id.cloned();
         let market = fields.get("market").cloned();
+        let org_id = fields.get("org").and_then(|org| OrgId::parse(org).ok());
         Self {
             id: 0,
             at,
@@ -140,7 +156,18 @@ impl Log {
             transaction_id: transaction_id.or_else(|| transaction.map(String::from)),
             trigger_id,
             market,
+            org_id,
         }
+    }
+
+    /// Without the server's own text of a failure (`error` of an
+    /// `api.error`, its cause chain): the client was told its class alone.
+    #[must_use]
+    pub(crate) fn redacted(mut self) -> Self {
+        if self.target == events::API_ERROR {
+            self.fields.0.remove("error");
+        }
+        self
     }
 }
 
@@ -154,6 +181,24 @@ const LEVELS: [tracing::Level; 5] = [
 ];
 
 impl LogFilter {
+    /// Every entry `rows` takes.
+    pub(crate) const fn of(rows: Rows) -> Self {
+        Self {
+            rows,
+            network: None,
+            job_id: None,
+            wallet_id: None,
+            transaction_id: None,
+            trigger_id: None,
+            market: None,
+            level: None,
+            only: false,
+            targets: Vec::new(),
+            before: None,
+            after: None,
+        }
+    }
+
     /// Whether it reads `log`, as [`db::find_page`] would.
     pub(crate) fn matches(&self, log: &Log) -> bool {
         let network = self.network.as_ref().is_none_or(|network| {
@@ -162,7 +207,8 @@ impl LogFilter {
         });
         let level = log.level.parse::<tracing::Level>().ok();
         let level = level.is_some_and(|level| self.levels().contains(&level));
-        network
+        self.rows.takes(log.org_id.as_ref())
+            && network
             && level
             && self.job_id.is_none_or(|id| log.job_id == Some(id))
             && same(self.wallet_id.as_ref(), log.wallet_id.as_ref())
@@ -212,6 +258,7 @@ impl dsql::Keyed for Log {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::sql_types::BigInt;
     use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
     /// Stores `logs`, each its own row, in one statement.
@@ -223,25 +270,26 @@ pub(crate) mod db {
         log::table.insert_all(conn, logs).await.map(drop)
     }
 
-    /// Every event (`target`) an entry is kept of, each once, in order.
-    pub(crate) async fn find_targets(conn: &mut Conn) -> QueryResult<Vec<String>> {
-        log::table
+    /// Every event (`target`) an entry `rows` takes is kept of, each once, in
+    /// order.
+    pub(crate) async fn find_targets(conn: &mut Conn, rows: &Rows) -> QueryResult<Vec<String>> {
+        let targets = log::table
             .select(log::target)
             .distinct()
-            .order(log::target.asc())
-            .load(conn)
-            .await
+            .order(log::target.asc());
+        rows_of!(targets, log::org_id, rows).load(conn).await
     }
 
     /// A page of the entries `filter` reads: newest first, after the
     /// cursor's id; with `filter.after`, oldest first, from its moment and
-    /// past the cursor's id.
+    /// past the cursor's id. An organization's are found by `log_org`;
+    /// every one's and the server's by the primary key backwards.
     pub(crate) async fn find_page(
         conn: &mut Conn,
         filter: &LogFilter,
         page: Page<i64>,
     ) -> QueryResult<Vec<Log>> {
-        let mut query = log::table.into_boxed();
+        let mut query = rows_of!(log::table, log::org_id, &filter.rows);
         if let Some(network) = &filter.network {
             query = query
                 .filter(log::chain.eq(network.chain.to_string()))
@@ -313,19 +361,8 @@ pub(crate) mod db {
     /// one seek for its `keep`th newest id, then one range of `log_job`
     /// below it.
     pub(crate) async fn delete_beyond_per_job(conn: &mut Conn, keep: i64) -> QueryResult<usize> {
-        diesel::sql_query(dsql::choose!(
-            [sqlite] => "WITH cut AS MATERIALIZED (
-                SELECT j.job_id, (
-                    SELECT c.id FROM log c WHERE c.job_id = j.job_id
-                    ORDER BY c.id DESC LIMIT 1 OFFSET ?
-                ) AS below
-                FROM (SELECT DISTINCT job_id FROM log WHERE job_id IS NOT NULL) j
-            )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut CROSS JOIN log l
-                ON l.job_id = cut.job_id AND l.id < cut.below
-            )",
-            [pg] => "WITH cut AS MATERIALIZED (
+        diesel::sql_query(
+            "WITH cut AS MATERIALIZED (
                 SELECT j.job_id, (
                     SELECT c.id FROM log c WHERE c.job_id = j.job_id
                     ORDER BY c.id DESC LIMIT 1 OFFSET $1
@@ -336,53 +373,91 @@ pub(crate) mod db {
                 SELECT l.id FROM cut JOIN log l
                 ON l.job_id = cut.job_id AND l.id < cut.below
             )",
-        ))
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
+        )
+        .bind::<BigInt, _>(keep.saturating_sub(1))
         .execute(conn)
         .await
     }
 
-    /// Deletes the entries of no job but each network's newest `keep`, and
-    /// no network's newest `keep`; how many. Per network one seek for its
-    /// `keep`th newest such id, then one range of `log_network` below it.
+    /// Deletes the entries of no job but the newest `keep` of each network of
+    /// each organization, of each organization outside a network, and of the
+    /// server's own; how many. One organization's never count against
+    /// another's, nor a network's against what its users did.
     pub(crate) async fn delete_jobless_beyond_per_network(
         conn: &mut Conn,
         keep: i64,
     ) -> QueryResult<usize> {
-        diesel::sql_query(dsql::choose!(
-            [sqlite] => "WITH cut AS MATERIALIZED (
-                SELECT n.chain, n.network, (
-                    SELECT c.id FROM log c
-                    WHERE c.chain IS n.chain AND c.network IS n.network AND c.job_id IS NULL
-                    ORDER BY c.id DESC LIMIT 1 OFFSET ?
-                ) AS below
-                FROM (SELECT DISTINCT chain, network FROM log) n
-            )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut CROSS JOIN log l
-                ON l.chain IS cut.chain AND l.network IS cut.network AND l.id < cut.below
-                WHERE l.job_id IS NULL
+        diesel::sql_query(
+            "DELETE FROM log WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY org_id, chain, network ORDER BY id DESC
+                    ) AS place
+                    FROM log WHERE job_id IS NULL
+                ) l
+                WHERE place > $1
             )",
-            [pg] => "WITH cut AS MATERIALIZED (
-                SELECT n.chain, n.network, (
-                    SELECT c.id FROM log c
-                    WHERE c.chain IS NOT DISTINCT FROM n.chain
-                      AND c.network IS NOT DISTINCT FROM n.network
-                      AND c.job_id IS NULL
-                    ORDER BY c.id DESC LIMIT 1 OFFSET $1
-                ) AS below
-                FROM (SELECT DISTINCT chain, network FROM log) n
-            )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut JOIN log l
-                ON l.chain IS NOT DISTINCT FROM cut.chain
-                AND l.network IS NOT DISTINCT FROM cut.network
-                AND l.id < cut.below
-                WHERE l.job_id IS NULL
-            )",
-        ))
-        .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
+        )
+        .bind::<BigInt, _>(keep)
         .execute(conn)
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Log, LogFilter, OrgId, Rows};
+
+    /// An entry of event `target`; with `org`, one whose event or span
+    /// names that organization.
+    fn entry(target: &str, org: Option<&str>) -> Log {
+        let named = org.map(|org| ("org".to_owned(), org.to_owned()));
+        let error = Some(("error".to_owned(), "the cause".to_owned()));
+        let fields: BTreeMap<String, String> = named.into_iter().chain(error).collect();
+        Log::new(1, tracing::Level::INFO, target.to_owned(), None, fields)
+    }
+
+    #[test]
+    fn an_entry_is_the_organizations_its_span_names() {
+        let acme = OrgId::parse("acme").unwrap();
+        for target in ["api.error", "rpc.http.failed", "job.run", "hyper_util"] {
+            assert_eq!(entry(target, Some("acme")).org_id, Some(acme.clone()));
+            assert_eq!(entry(target, None).org_id, None, "{target}: the server's");
+            assert_eq!(entry(target, Some("Not A Slug")).org_id, None, "{target}");
+        }
+    }
+
+    #[test]
+    fn only_a_failed_requests_cause_is_redacted() {
+        let kept = |target| {
+            entry(target, None)
+                .redacted()
+                .fields
+                .0
+                .contains_key("error")
+        };
+        assert!(!kept("api.error"));
+        assert!(kept("rpc.http.failed"));
+    }
+
+    #[test]
+    fn a_filter_reads_an_entry_of_the_rows_it_takes() {
+        let acme = OrgId::parse("acme").unwrap();
+        let entries = [
+            entry("job.run", Some("acme")),
+            entry("job.run", Some("other")),
+            entry("app.start", None),
+        ];
+        for (rows, taken) in [
+            (Rows::Of(acme), [true, false, false]),
+            (Rows::Server, [false, false, true]),
+            (Rows::All, [true, true, true]),
+        ] {
+            let filter = LogFilter::of(rows);
+            let read = entries.each_ref().map(|log| filter.matches(log));
+            assert_eq!(read, taken, "{filter:?}");
+        }
     }
 }

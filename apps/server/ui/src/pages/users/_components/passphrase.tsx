@@ -38,9 +38,8 @@ function Words({ words }: { words: string[] }) {
   return (
     <Stack spacing={2}>
       <Alert severity="warning">
-        Write these 12 words down and keep them offline. With them, anyone can sign in to any
-        account in this organization, except accounts with two-factor on. They&apos;re shown once
-        and can&apos;t be shown again.
+        Write these 12 words down and keep them offline. With them and your email, anyone can sign
+        in as you, unless two-factor is on. They&apos;re shown once and can&apos;t be shown again.
       </Alert>
       <Box
         component="ol"

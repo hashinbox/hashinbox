@@ -28,7 +28,7 @@ func main() {
 		log.Fatal(err)
 	}
 	// The backend's own short session: it may manage wallets.
-	own, err := secret.Issue(hashinbox.WithScopes(hashinbox.MustScopes("com.hashinbox.wallets")), hashinbox.WithTTL(time.Minute))
+	own, err := secret.Issue(hashinbox.WithScopes(hashinbox.MustScopes("com.hashinbox.org.wallets")), hashinbox.WithTTL(time.Minute))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	read := hashinbox.Fill("com.hashinbox.wallets[{id}]:read", map[string]string{"id": wallet.ID})
+	read := hashinbox.Fill("com.hashinbox.org.wallets[{id}]:read", map[string]string{"id": wallet.ID})
 	session, err := secret.Issue(
 		hashinbox.WithScopes(hashinbox.MustScopes(read)),
 		hashinbox.WithSubject(*customer),

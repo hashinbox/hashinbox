@@ -115,8 +115,9 @@ impl<W: Worker> Task<W> {
         self.store.update(self.job.clone(), self.attempt).await
     }
 
-    /// Runs the worker, in a `job` span (`job_id kind topic attempt`) so
-    /// every event of the run names its job; logs how it ended as `job.run`
+    /// Runs the worker, in a `job` span (`job_id kind topic attempt`, and
+    /// `org` when its input names one) so every event of the run names its
+    /// job; logs how it ended as `job.run`
     /// (`ms ack reason`: debug, warn when it failed or retries); and settles
     /// the job by its answer ([`Job::settle`]). Stores nothing.
     pub async fn run(&mut self) {
@@ -126,7 +127,8 @@ impl<W: Worker> Task<W> {
             job_id = job.id.0,
             kind = %job.kind,
             topic = %job.topic,
-            attempt = job.attempts
+            attempt = job.attempts,
+            org = job.input.get("org").and_then(serde_json::Value::as_str)
         );
         let started = std::time::Instant::now();
         let ack = match Context::new(&mut self.job, self.store.clone()) {

@@ -4,10 +4,9 @@ import Link from '@mui/material/Link';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import { useState, type SubmitEvent } from 'react';
-import { HttpClient, ownUserUpdate, sessionCreate, token } from '@hashinbox/client';
+import { ownUserUpdate, sessionCreate } from '@hashinbox/client';
 import { ApiError, Reason, api } from '@/api/client';
 import { Welcome } from '@/_components/welcome';
-import { settings } from '@/settings';
 import { useTotp } from '@/store/totp';
 import { mono } from '@/theme';
 
@@ -19,9 +18,9 @@ function problemOf(error: unknown): string {
 
 /**
  * Email and password, or (forgot password) the recovery passphrase, then
- * the two-factor code when the server asks for it (`useTotp`); hands
- * the session's JWT to `onSession`. After a passphrase sign-in a new
- * password is asked first.
+ * the two-factor code when the server asks for it (`useTotp`);
+ * `onSession` once the browser holds the session's cookie. After a
+ * passphrase sign-in a new password is asked first.
  */
 export function Login({
   instance,
@@ -29,7 +28,7 @@ export function Login({
 }: {
   /** The name the scene shows. */
   instance: string;
-  onSession: (token: string) => void;
+  onSession: () => void;
 }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -42,8 +41,8 @@ export function Login({
   const asksCode = asked !== null || verifying;
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // The passphrase session's own client: it only sets the new password.
-  const [client, setClient] = useState<HttpClient | null>(null);
+  // Signed in with the passphrase: the new password is next.
+  const [recovered, setRecovered] = useState(false);
   const wrong = recovering
     ? 'email, passphrase or code is wrong'
     : 'email, password or code is wrong';
@@ -63,9 +62,9 @@ export function Login({
     const login = { email: email.trim(), ...secret };
     // The dashboard opens with the session; a passphrase's waits for the new password.
     sessionCreate(api, { body: login })
-      .then((session) => {
-        if (recovering) setClient(new HttpClient(settings.apiBase).use(token(session.token)));
-        else onSession(session.token);
+      .then(() => {
+        if (recovering) setRecovered(true);
+        else onSession();
       })
       .catch((error: unknown) => {
         const failure = ApiError.wrap(error);
@@ -81,7 +80,7 @@ export function Login({
       });
   };
 
-  if (client) return <NewPassword client={client} instance={instance} onSession={onSession} />;
+  if (recovered) return <NewPassword instance={instance} onSession={onSession} />;
 
   return (
     <Welcome
@@ -92,8 +91,8 @@ export function Login({
         asksCode
           ? 'Enter the 6-digit code your authenticator app shows.'
           : recovering
-            ? "Your email and the organization's 12-word recovery passphrase. You set a new password next."
-            : 'The session stays in this tab only.'
+            ? 'Your email and your 12-word recovery passphrase. You set a new password next.'
+            : 'The session stays in this browser until you log out.'
       }
     >
       <Stack component="form" spacing={2} onSubmit={submit}>
@@ -182,19 +181,10 @@ export function Login({
 }
 
 /**
- * Right after a passphrase sign-in: the new password (`PUT /v1/user`), whose
- * answer is the session the dashboard keeps.
+ * Right after a passphrase sign-in: the new password (`PUT /api/user`), whose
+ * answer renews the session.
  */
-function NewPassword({
-  client,
-  instance,
-  onSession,
-}: {
-  /** Holds the passphrase session. */
-  client: HttpClient;
-  instance: string;
-  onSession: (token: string) => void;
-}) {
+function NewPassword({ instance, onSession }: { instance: string; onSession: () => void }) {
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
@@ -206,8 +196,8 @@ function NewPassword({
     if (password !== repeat) return;
     setBusy(true);
     setProblem(null);
-    ownUserUpdate(client, { body: { password } })
-      .then((session) => onSession(session.token))
+    ownUserUpdate(api, { body: { password } })
+      .then(onSession)
       .catch((error: unknown) => setProblem(problemOf(error)))
       .finally(() => setBusy(false));
   };

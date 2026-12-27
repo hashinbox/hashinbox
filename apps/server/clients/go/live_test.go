@@ -33,8 +33,7 @@ func TestLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(base).Use(Token(session.Token))
-	read, err := SessionGet(ctx, client, SessionGetRequest{})
-	if err != nil || read.Key == nil || read.Key.ID != id {
-		t.Fatal(read, err)
+	if _, err := AssetsList(ctx, client, AssetsListRequest{}); err != nil {
+		t.Fatal(err)
 	}
 }

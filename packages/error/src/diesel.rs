@@ -3,8 +3,7 @@
 //! a missing value an invalid argument, a busy or lost store unavailable, a
 //! lost race aborted; anything else internal. The database's own words stay
 //! in the cause, never in the message; a violated constraint is named in the
-//! details: metadata `constraint` (`trigger.id`, or Postgres' constraint
-//! name) and, when it is about columns, the first as the failed field.
+//! details: metadata `constraint` and, when it is about columns, the first as the failed field.
 
 use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind, Error as DieselError};
 
@@ -48,40 +47,24 @@ impl From<DieselError> for Error {
     }
 }
 
-/// The constraint a database error names, and its first column: Postgres
-/// says both (a key's columns in its detail, `Key (id)=(…)`); SQLite only in
-/// its message, `UNIQUE constraint failed: trigger.id`.
+/// The constraint a database error names, and its first column (a key's
+/// columns are in its detail, `Key (id)=(…)`).
 fn violated(info: &dyn DatabaseErrorInformation) -> (Option<String>, Option<String>) {
-    if let Some(name) = info.constraint_name() {
-        let column = info.column_name().map(str::to_owned).or_else(|| {
-            let detail = info.details()?;
-            let keys = detail.strip_prefix("Key (")?.split(")=").next()?;
-            keys.split(',').next().map(|key| key.trim().to_owned())
-        });
-        return (Some(name.to_owned()), column);
-    }
-    let Some((_, named)) = info.message().split_once("constraint failed: ") else {
-        return (None, None);
-    };
-    let first = named.split(", ").next().unwrap_or(named);
-    let column = first
-        .split_once('.')
-        .map(|(_, column)| column.to_owned())
-        .filter(|column| column.chars().all(|c| c.is_alphanumeric() || c == '_'));
-    (Some(named.to_owned()), column)
+    let column = info.column_name().map(str::to_owned).or_else(|| {
+        let detail = info.details()?;
+        let keys = detail.strip_prefix("Key (")?.split(")=").next()?;
+        keys.split(',').next().map(|key| key.trim().to_owned())
+    });
+    (info.constraint_name().map(str::to_owned), column)
 }
 
-/// Whether the database answered that another writer is in the way: SQLite's
-/// lock, or Postgres' lock timeout or deadlock.
+/// Whether another writer is in the way: a lock's timeout, or a deadlock.
 fn is_busy(message: &str) -> bool {
-    message.contains("database is locked")
-        || message.contains("database is busy")
-        || message.contains("lock timeout")
-        || message.contains("deadlock detected")
+    message.contains("lock timeout") || message.contains("deadlock detected")
 }
 
-/// Whether Postgres refused a value SQLite holds: a text with a NUL, or one
-/// too long for its index.
+/// Whether Postgres cannot hold a value: a text with a NUL, or one too long
+/// for its index.
 fn is_refused(message: &str) -> bool {
     message.contains("invalid byte sequence for encoding")
         || (message.contains("index row size") && message.contains("exceeds"))
@@ -126,22 +109,13 @@ mod tests {
     #[test]
     fn each_database_error_has_its_kind_and_keeps_its_cause() {
         assert_eq!(Error::from(DieselError::NotFound).kind, Kind::NotFound);
-        let taken = database(
-            DatabaseErrorKind::UniqueViolation,
-            "UNIQUE constraint failed: users.email",
-        );
+        let taken = database(DatabaseErrorKind::UniqueViolation, "duplicate key");
         assert_eq!(taken.kind, Kind::AlreadyExists);
         assert_eq!(taken.message, "already exists");
-        assert_eq!(
-            format!("{taken:#}"),
-            "already exists: UNIQUE constraint failed: users.email"
-        );
-        assert_eq!(taken.details.metadata["constraint"], "users.email");
-        assert_eq!(taken.details.fields[0].field, "email");
+        assert_eq!(format!("{taken:#}"), "already exists: duplicate key");
+        assert!(taken.details.is_empty());
         let missing = database(DatabaseErrorKind::ForeignKeyViolation, "FOREIGN KEY");
         assert_eq!(missing.kind, Kind::FailedPrecondition);
-        let locked = database(DatabaseErrorKind::Unknown, "database is locked");
-        assert_eq!(locked.kind, Kind::Unavailable);
         for waited in [
             "canceling statement due to lock timeout",
             "deadlock detected",
@@ -156,39 +130,22 @@ mod tests {
             let refused = database(DatabaseErrorKind::Unknown, refused);
             assert_eq!(refused.kind, Kind::InvalidArgument);
         }
-        let other = database(DatabaseErrorKind::Unknown, "no such table: x");
+        let other = database(DatabaseErrorKind::Unknown, "relation \"x\" does not exist");
         assert_eq!(other.kind, Kind::Internal);
     }
 
     #[test]
     fn a_violated_constraint_is_named_with_its_first_column() {
-        let pair = database(
-            DatabaseErrorKind::UniqueViolation,
-            "UNIQUE constraint failed: leg.index_id, leg.seq",
-        );
-        assert_eq!(pair.details.metadata["constraint"], "leg.index_id, leg.seq");
-        assert_eq!(pair.details.fields[0].field, "index_id");
-        let check = database(
-            DatabaseErrorKind::CheckViolation,
-            "CHECK constraint failed: json_valid(selector)",
-        );
-        assert_eq!(check.details.metadata["constraint"], "json_valid(selector)");
-        assert!(check.details.fields.is_empty());
-        let foreign = database(
-            DatabaseErrorKind::ForeignKeyViolation,
-            "FOREIGN KEY constraint failed",
-        );
-        assert!(foreign.details.is_empty());
-        let pg: Error = DieselError::DatabaseError(
+        let taken: Error = DieselError::DatabaseError(
             DatabaseErrorKind::UniqueViolation,
             Box::new(Info(
                 "duplicate key value violates unique constraint \"trigger_pkey\"",
                 Some("trigger_pkey"),
-                Some("Key (id)=(t1) already exists."),
+                Some("Key (id, seq)=(t1, 2) already exists."),
             )),
         )
         .into();
-        assert_eq!(pg.details.metadata["constraint"], "trigger_pkey");
-        assert_eq!(pg.details.fields[0].field, "id");
+        assert_eq!(taken.details.metadata["constraint"], "trigger_pkey");
+        assert_eq!(taken.details.fields[0].field, "id");
     }
 }

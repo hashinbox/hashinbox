@@ -53,7 +53,7 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
         "{stats}"
     );
     assert!(stats["kept"].as_u64() >= Some(1), "{stats}");
-    let last = &app.api.get("/v1/triggers/payout").await["last_round"];
+    let last = &app.api.get("/api/org/triggers/payout").await["last_round"];
     assert!(
         last["confirmed"].as_u64().is_some() && last["refused"].is_null(),
         "{last}"

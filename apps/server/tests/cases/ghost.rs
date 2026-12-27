@@ -14,8 +14,8 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     let wallet = funded(app, chain).await;
     let other = app.api.wallet(&chain.network()).await;
     app.sql(
-        "INSERT INTO wallet (id, chain, network, address, curve, secret, tags) \
-         SELECT chain || '.ghost.' || address, chain, 'ghost', address, curve, secret, tags \
+        "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret, tags) \
+         SELECT chain || '.ghost.' || address, org_id, chain, 'ghost', address, curve, secret, tags \
          FROM wallet WHERE secret IS NOT NULL LIMIT 1;",
     )
     .await;

@@ -56,7 +56,7 @@ pub(crate) mod db {
     use error::Wrap as _;
 
     use super::{NetworkAsset, NetworkAssetKind};
-    use crate::models::schema::network_asset;
+    use crate::models::{organization::OrgId, schema::network_asset};
 
     /// One `network_asset` row but its network.
     #[derive(Queryable, Selectable)]
@@ -70,7 +70,7 @@ pub(crate) mod db {
         display_decimals: Option<i64>,
     }
 
-    /// One asset of each ticker (the first by network), sorted by ticker: what
+    /// One asset of each ticker of any organization's (the first by network), sorted by ticker: what
     /// the market job prices.
     ///
     /// # Errors
@@ -96,18 +96,20 @@ pub(crate) mod db {
         Ok(assets)
     }
 
-    /// Every asset of network `chain`/`network`.
+    /// Every asset of network `chain`/`network` of `org`.
     ///
     /// # Errors
     ///
     /// When the read fails, or a row does not decode.
     pub(crate) async fn find_of_network(
         conn: &mut Conn,
+        org: &OrgId,
         chain: &str,
         network: &str,
     ) -> error::Result<Vec<NetworkAsset>> {
         use network_asset::dsl;
         let rows: Vec<Row> = dsl::network_asset
+            .filter(dsl::org_id.eq(org))
             .filter(dsl::chain.eq(chain))
             .filter(dsl::network.eq(network))
             .select(Row::as_select())
@@ -116,13 +118,14 @@ pub(crate) mod db {
         rows.into_iter().map(decoded).collect()
     }
 
-    /// Keeps `assets` of network `chain`/`network`, in one statement.
+    /// Keeps `assets` of network `chain`/`network` of `org`, in one statement.
     ///
     /// # Errors
     ///
     /// The write.
     pub(crate) async fn insert(
         conn: &mut Conn,
+        org: &OrgId,
         chain: &str,
         network: &str,
         assets: &[NetworkAsset],
@@ -135,6 +138,7 @@ pub(crate) mod db {
                     NetworkAssetKind::Contract => "contract",
                 };
                 (
+                    network_asset::org_id.eq(org.clone()),
                     network_asset::chain.eq(chain.to_owned()),
                     network_asset::network.eq(network.to_owned()),
                     network_asset::asset.eq(asset.asset.clone()),

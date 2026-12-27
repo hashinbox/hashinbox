@@ -7,7 +7,7 @@ use tasks::{Admission, Claim, Id, Job, Notifying, OnLock, Store, StoreError};
 
 use crate::{
     db::Db,
-    models::{Task, int, task},
+    models::{Task, task},
 };
 
 /// The job queue the server runs: the database's store, signalling its writes.
@@ -28,7 +28,7 @@ pub(crate) struct SqlStore {
 
 /// `value` as a stored integer, or the job is not storable.
 fn stored(value: u64) -> Result<i64, StoreError> {
-    int(value).map_err(|error| StoreError::Invalid(format!("{error:#}")))
+    i64::try_from(value).map_err(|error| StoreError::Invalid(format!("{error:#}")))
 }
 
 /// The row of `job`, or the job is not storable.

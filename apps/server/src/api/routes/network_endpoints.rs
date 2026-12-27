@@ -1,6 +1,6 @@
-//! `/v1/networks/{chain}/{network}/endpoints`: a network's RPC nodes, and
+//! `/api/org/networks/{chain}/{network}/endpoints`: a network's RPC nodes, and
 //! changing them while the server runs: add, replace the list (which also
-//! reorders it), or remove one by id; `POST /v1/networks/endpoints` adds
+//! reorders it), or remove one by id; `POST /api/org/networks/endpoints` adds
 //! nodes to several networks at once. A node is one URL; what a provider
 //! needs (keys, headers) is written into it. A change is stored, then every
 //! later call of the network goes to the new list and its routes. A node
@@ -20,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, ensure};
 
@@ -29,22 +29,26 @@ use crate::models::Session;
 use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     models::{
         Endpoint, EndpointFailure, EndpointFailures, Endpoints, NetworkName, RpcEndpoints,
-        endpoint_failure,
+        endpoint_failure, organization::OrgId,
     },
     usecase::networks::{self, Nodes},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list, add, replace))
-        .routes(routes!(add_many))
-        .routes(routes!(test))
-        .routes(routes!(remove))
-        .routes(routes!(set_state))
-        .routes(routes!(list_failures))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, add, replace));
+        r.routes(routes!(add_many));
+        r.routes(routes!(test));
+        r.routes(routes!(remove));
+        r.routes(routes!(set_state));
+        r.routes(routes!(list_failures));
+    });
 }
 
 /// A network's nodes.
@@ -68,7 +72,7 @@ impl From<Nodes> for EndpointsResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/endpoints",
+    path = "/api/org/networks/{chain}/{network}/endpoints",
     operation_id = "network_endpoints_list",
     summary = "List a network's RPC nodes",
     description = "Its stored nodes in stored order: each one's id, URL (as `PUT` takes it) \
@@ -85,19 +89,20 @@ impl From<Nodes> for EndpointsResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints:read");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints:read");
     let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::endpoints(c, &path.network()).await
+        networks::endpoints(c, &org, &path.network()).await
     })
     .await?;
     Ok(Json(nodes.into()))
 }
 
-/// `POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body.
+/// `POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = RpcNodes)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +137,7 @@ impl NodesRequest {
 
 #[scope::utoipa(
     post,
-    path = "/v1/networks/{chain}/{network}/endpoints",
+    path = "/api/org/networks/{chain}/{network}/endpoints",
     operation_id = "network_endpoints_create",
     summary = "Add RPC nodes to a network",
     description = "Appends the nodes after the network's current ones, stores the list, then \
@@ -151,29 +156,23 @@ impl NodesRequest {
     tag = "networks"
 )]
 async fn add(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let Json(request) = request?;
     request.validate()?;
-    let (container, network) = (&state.container, path.network());
-    let nodes = networks::add_endpoints(
-        container,
-        &state.db,
-        &state.queue,
-        &network,
-        request.nodes(),
-    )
-    .await?;
+    let (containers, network) = (&state.containers, path.network());
+    let nodes = networks::add_endpoints(containers, &org, &network, request.nodes()).await?;
     Ok(Json(nodes.into()))
 }
 
 #[scope::utoipa(
     put,
-    path = "/v1/networks/{chain}/{network}/endpoints",
+    path = "/api/org/networks/{chain}/{network}/endpoints",
     operation_id = "network_endpoints_replace",
     summary = "Replace a network's RPC nodes",
     description = "Stores the nodes, then sends every later call of the network (indexing, \
@@ -195,22 +194,22 @@ async fn add(
     tag = "networks"
 )]
 async fn replace(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let Json(request) = request?;
     let nodes = RpcEndpoints::new(request.nodes());
     nodes.validate()?;
-    let (container, network) = (&state.container, path.network());
-    let nodes =
-        networks::replace_endpoints(container, &state.db, &state.queue, &network, nodes).await?;
+    let (containers, network) = (&state.containers, path.network());
+    let nodes = networks::replace_endpoints(containers, &org, &network, nodes).await?;
     Ok(Json(nodes.into()))
 }
 
-/// `POST /v1/networks/{chain}/{network}/endpoints/test` body.
+/// `POST /api/org/networks/{chain}/{network}/endpoints/test` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = RpcNodeTest)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +232,7 @@ struct TestResponse {
 
 #[scope::utoipa(
     post,
-    path = "/v1/networks/{chain}/{network}/endpoints/test",
+    path = "/api/org/networks/{chain}/{network}/endpoints/test",
     operation_id = "network_endpoint_test",
     summary = "Test an RPC node against a network, without adding it",
     description = "Asks the node its chain and tip once, as adding it would, and answers \
@@ -252,15 +251,21 @@ struct TestResponse {
     tag = "networks"
 )]
 async fn test(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<TestRequest>, JsonRejection>,
 ) -> Result<Json<TestResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let Json(request) = request?;
     let endpoint = rpc::Endpoint::new(request.url);
-    let info = networks::test_endpoint(&state.container, &path.network(), &endpoint).await?;
+    let info = networks::test_endpoint(
+        &*state.containers.get(&org).await?,
+        &path.network(),
+        &endpoint,
+    )
+    .await?;
     Ok(Json(TestResponse {
         chain_id: info.chain_id,
         tip: info.tip,
@@ -277,7 +282,7 @@ struct NetworkNode {
     endpoint: String,
 }
 
-/// `POST /v1/networks/endpoints` body.
+/// `POST /api/org/networks/endpoints` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = RpcAdditions)]
 #[serde(deny_unknown_fields)]
@@ -319,7 +324,7 @@ struct AddManyResponse {
 
 #[scope::utoipa(
     post,
-    path = "/v1/networks/endpoints",
+    path = "/api/org/networks/endpoints",
     operation_id = "endpoints_create",
     summary = "Add RPC nodes to one or more networks",
     description = "Appends each node after its network's current ones, stores every changed \
@@ -338,16 +343,16 @@ struct AddManyResponse {
     tag = "networks"
 )]
 async fn add_many(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<AddManyRequest>, JsonRejection>,
 ) -> Result<Json<AddManyResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let Json(request) = request?;
     request.validate()?;
     let nodes = request.nodes();
-    let changed =
-        networks::add_endpoints_each(&state.container, &state.db, &state.queue, nodes).await?;
+    let changed = networks::add_endpoints_each(&state.containers, &org, nodes).await?;
     let networks = changed.into_iter().map(Into::into).collect();
     Ok(Json(AddManyResponse { networks }))
 }
@@ -364,7 +369,7 @@ struct NodePath {
 
 #[scope::utoipa(
     delete,
-    path = "/v1/networks/{chain}/{network}/endpoints/{id}",
+    path = "/api/org/networks/{chain}/{network}/endpoints/{id}",
     operation_id = "network_endpoint_delete",
     summary = "Remove one RPC node of a network",
     description = "Removes the node `id` and its routes, stores the rest and uses them from \
@@ -382,14 +387,14 @@ struct NodePath {
     tag = "networks"
 )]
 async fn remove(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
-    let nodes =
-        networks::remove_endpoint(&state.container, &state.db, &state.queue, &network, path.id);
+    let nodes = networks::remove_endpoint(&state.containers, &org, &network, path.id);
     Ok(Json(nodes.await?.into()))
 }
 
@@ -404,7 +409,7 @@ enum NodeState {
     Disabled,
 }
 
-/// `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body.
+/// `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = SetRpcNodeState)]
 #[serde(deny_unknown_fields)]
@@ -419,7 +424,7 @@ struct StateRequest {
 
 #[scope::utoipa(
     put,
-    path = "/v1/networks/{chain}/{network}/endpoints/{id}/state",
+    path = "/api/org/networks/{chain}/{network}/endpoints/{id}/state",
     operation_id = "network_endpoint_state_update",
     summary = "Enable or disable one RPC node of a network",
     description = "Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call \
@@ -440,18 +445,18 @@ struct StateRequest {
     tag = "networks"
 )]
 async fn set_state(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
     request: Result<Json<StateRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
     let Json(request) = request?;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
     let nodes = networks::set_endpoint_state(
-        &state.container,
-        &state.db,
-        &state.queue,
+        &state.containers,
+        &org,
         &network,
         path.id,
         request.state == NodeState::Enabled,
@@ -460,7 +465,7 @@ async fn set_state(
     Ok(Json(nodes.await?.into()))
 }
 
-/// `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+/// `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
 /// what disabled or enabled a node.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = RpcNodeFailureList)]
@@ -476,7 +481,7 @@ struct FailuresResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/endpoints/{id}/failures",
+    path = "/api/org/networks/{chain}/{network}/endpoints/{id}/failures",
     operation_id = "network_endpoint_failures_list",
     summary = "List what disabled or enabled one RPC node",
     description = "Every failure of the node it cannot recover from (which disabled it: \
@@ -496,19 +501,20 @@ struct FailuresResponse {
     tag = "networks"
 )]
 async fn list_failures(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<FailuresResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.endpoints:read");
+    scope::require!(session, "com.hashinbox.org.networks.endpoints:read");
     let Query(index) = index?;
     let page = index.page("failures")?;
     let limit = page.limit;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
     // Newest first.
     let failures = dsql::with_conn(&state.db, async |c| {
-        let nodes = networks::stored(c, &network).await?;
+        let nodes = networks::stored(c, &org, &network).await?;
         ensure!(
             nodes.iter().any(|node| node.id == path.id),
             NotFound,

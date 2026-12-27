@@ -15,115 +15,24 @@
     }
   ],
   "paths": {
-    "/health": {
-      "get": {
-        "tags": [
-          "health"
-        ],
-        "summary": "Read readiness and every indexed network's indexing",
-        "description": "Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.",
-        "operationId": "health_get",
-        "responses": {
-          "200": {
-            "description": "Ready",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Report"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Not ready",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Report"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/openapi.json": {
-      "get": {
-        "tags": [
-          "openapi"
-        ],
-        "summary": "Read this OpenAPI 3 document",
-        "description": "The contract every route is generated from; public, like the health routes.",
-        "operationId": "openapi_get",
-        "responses": {
-          "200": {
-            "description": "OpenAPI 3 contract",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "The contract could not be encoded",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/assets": {
-      "get": {
-        "tags": [
-          "assets"
-        ],
-        "summary": "List every configured asset",
-        "description": "Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.",
-        "operationId": "assets_list",
-        "responses": {
-          "200": {
-            "description": "Configured assets",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AssetList"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/jobs": {
+    "/api/jobs": {
       "get": {
         "tags": [
           "jobs"
         ],
-        "summary": "List queued jobs",
-        "operationId": "jobs_list",
+        "summary": "List every organization's queued jobs",
+        "description": "As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).",
+        "operationId": "all_jobs_list",
         "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this organization's, by its id; `none`: only the server's own,\nno organization's. Absent: every one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "chain",
             "in": "query",
@@ -244,14 +153,14 @@
         ]
       }
     },
-    "/v1/jobs/{id}": {
+    "/api/jobs/{id}": {
       "get": {
         "tags": [
           "jobs"
         ],
-        "summary": "Read a queued job",
-        "description": "The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.",
-        "operationId": "job_get",
+        "summary": "Read a queued job of any organization",
+        "description": "As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.",
+        "operationId": "any_job_get",
         "parameters": [
           {
             "name": "id",
@@ -324,15 +233,24 @@
         ]
       }
     },
-    "/v1/logs": {
+    "/api/logs": {
       "get": {
         "tags": [
           "logs"
         ],
-        "summary": "List the kept log entries",
-        "description": "The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.",
-        "operationId": "logs_list",
+        "summary": "List every organization's kept log entries",
+        "description": "As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.",
+        "operationId": "all_logs_list",
         "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this organization's, by its id; `none`: only the server's own,\nno organization's. Absent: every one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "network",
             "in": "query",
@@ -519,13 +437,13 @@
         ]
       }
     },
-    "/v1/logs/messages": {
+    "/api/logs/messages": {
       "get": {
         "tags": [
           "logs"
         ],
         "summary": "List the log message templates",
-        "description": "Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.",
+        "description": "Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.",
         "operationId": "log_messages_list",
         "responses": {
           "200": {
@@ -534,6 +452,160 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LogMessages"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/logs/stream": {
+      "get": {
+        "tags": [
+          "logs"
+        ],
+        "summary": "Stream every organization's new log entries",
+        "description": "As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.",
+        "operationId": "all_logs_stream",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this organization's, by its id; `none`: only the server's own,\nno organization's. Absent: every one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "description": "Only entries of this network, `chain/name` (`bitcoin/regtest`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "query",
+            "description": "Only entries of this job.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "wallet_id",
+            "in": "query",
+            "description": "Only entries of this wallet, its id (`{chain}.{network}.{address}`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "transaction_id",
+            "in": "query",
+            "description": "Only entries of this transaction, its id (`{chain}.{network}.{txid}`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "trigger_id",
+            "in": "query",
+            "description": "Only entries of this trigger, its id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "description": "Only entries of this market, its name (`binance`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Only entries at this level or more severe: `error`, `warn`, `info`,\n`debug` or `trace`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "only",
+            "in": "query",
+            "description": "With `level`: only entries at exactly that level.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "Only entries of these events, comma-separated (`rpc.http,index.leg`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only entries from before this Unix ms.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only entries from this Unix ms on; a page then lists oldest first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The last event `id` read: every entry after it first, then the new\nones; absent, the new ones alone.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entries, as they are kept",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query, level, network, or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -568,7 +640,1156 @@
         ]
       }
     },
-    "/v1/logs/stream": {
+    "/api/logs/targets": {
+      "get": {
+        "tags": [
+          "logs"
+        ],
+        "summary": "List the events logged for anyone",
+        "description": "As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.",
+        "operationId": "all_log_targets_list",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this organization's, by its id; `none`: only the server's own,\nno organization's. Absent: every one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogTargets"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.logs:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/markets": {
+      "get": {
+        "tags": [
+          "markets"
+        ],
+        "summary": "List the markets and the latest prices",
+        "description": "Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.",
+        "operationId": "markets_list",
+        "responses": {
+          "200": {
+            "description": "The markets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/markets/{name}": {
+      "patch": {
+        "tags": [
+          "markets"
+        ],
+        "summary": "Turn a market's feed on or off",
+        "description": "Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).",
+        "operationId": "market_update",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Its name, as `GET /api/markets` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetMarketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketListing"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such market",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.markets"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/markets/{name}/candles": {
+      "get": {
+        "tags": [
+          "markets"
+        ],
+        "summary": "List a market's hourly candles of an asset",
+        "description": "The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.",
+        "operationId": "market_candles_list",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Its name, as `GET /api/markets` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "The asset's ticker (`BTC`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only the hours starting at or after this, Unix seconds; at most the\nlast 7 days.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The candles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketCandles"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such market",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/org": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Read the organization",
+        "description": "Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).",
+        "operationId": "organization_get",
+        "responses": {
+          "200": {
+            "description": "The organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationRead"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `X-Org`, or one this server does not take",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such organization, or the caller is not in it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/org/assets": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "List every configured asset",
+        "description": "Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.",
+        "operationId": "assets_list",
+        "responses": {
+          "200": {
+            "description": "Configured assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/org/jobs": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List queued jobs",
+        "operationId": "jobs_list",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "description": "Only jobs of this chain; with `network`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "description": "Only jobs of this network of `chain`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only this kind (`index`, `triggers`, `broadcast`, `prune`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only jobs in this state; absent, every state but `idle`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/JobState"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page; absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The latest jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query, cursor, or limit, or a chain without its network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The queue is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.jobs:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/jobs/{id}": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Read a queued job",
+        "description": "The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.",
+        "operationId": "job_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The id a send returned.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job is unknown",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The queue is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.jobs:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/keys": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List the keys",
+        "description": "The caller's user's keys, revoked ones too, a page in id order; never a secret.",
+        "operationId": "keys_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page; absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Keys in id order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.keys:read"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Create a key",
+        "description": "A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.",
+        "operationId": "keys_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedKey"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, name or scopes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope, or scopes wider than the caller's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The caller is not in the organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.keys"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/keys/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke a key",
+        "description": "Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.",
+        "operationId": "key_revoke",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Its id without `hip/` (or `hip%2F…`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key of the caller's user, or revoked already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.keys"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/keys/{id}/rotate": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Rotate a key's sessions",
+        "description": "Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.",
+        "operationId": "key_rotate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Its id without `hip/` (or `hip%2F…`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key of the caller's user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.keys"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/logs": {
+      "get": {
+        "tags": [
+          "logs"
+        ],
+        "summary": "List the kept log entries",
+        "description": "The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.",
+        "operationId": "logs_list",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "query",
+            "description": "Only entries of this network, `chain/name` (`bitcoin/regtest`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "query",
+            "description": "Only entries of this job.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "wallet_id",
+            "in": "query",
+            "description": "Only entries of this wallet, its id (`{chain}.{network}.{address}`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "transaction_id",
+            "in": "query",
+            "description": "Only entries of this transaction, its id (`{chain}.{network}.{txid}`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "trigger_id",
+            "in": "query",
+            "description": "Only entries of this trigger, its id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "description": "Only entries of this market, its name (`binance`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Only entries at this level or more severe: `error`, `warn`, `info`,\n`debug` or `trace`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "only",
+            "in": "query",
+            "description": "With `level`: only entries at exactly that level.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "Only entries of these events, comma-separated (`rpc.http,index.leg`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only entries from before this Unix ms.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only entries from this Unix ms on; a page then lists oldest first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page; absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query, level, network, cursor, or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.org.logs:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/org/logs/stream": {
       "get": {
         "tags": [
           "logs"
@@ -734,13 +1955,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.logs:read"
+              "com.hashinbox.org.logs:read"
             ]
           }
         ]
       }
     },
-    "/v1/logs/targets": {
+    "/api/org/logs/targets": {
       "get": {
         "tags": [
           "logs"
@@ -793,257 +2014,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.logs:read"
+              "com.hashinbox.org.logs:read"
             ]
           }
         ]
       }
     },
-    "/v1/markets": {
-      "get": {
-        "tags": [
-          "markets"
-        ],
-        "summary": "List the markets and the latest prices",
-        "description": "Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.",
-        "operationId": "markets_list",
-        "responses": {
-          "200": {
-            "description": "The markets",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MarketList"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/markets/{name}": {
-      "patch": {
-        "tags": [
-          "markets"
-        ],
-        "summary": "Turn a market's feed on or off",
-        "description": "Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).",
-        "operationId": "market_update",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "description": "Its name, as `GET /v1/markets` lists it.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetMarketRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Stored",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MarketListing"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed body",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such market",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.markets"
-            ]
-          }
-        ]
-      }
-    },
-    "/v1/markets/{name}/candles": {
-      "get": {
-        "tags": [
-          "markets"
-        ],
-        "summary": "List a market's hourly candles of an asset",
-        "description": "The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.",
-        "operationId": "market_candles_list",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "description": "Its name, as `GET /v1/markets` lists it.",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "asset",
-            "in": "query",
-            "description": "The asset's ticker (`BTC`).",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "after",
-            "in": "query",
-            "description": "Only the hours starting at or after this, Unix seconds; at most the\nlast 7 days.",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The candles",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MarketCandles"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed query",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such market",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/networks": {
+    "/api/org/networks": {
       "get": {
         "tags": [
           "networks"
@@ -1096,7 +2073,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks:read"
+              "com.hashinbox.org.networks:read"
             ]
           }
         ]
@@ -1106,7 +2083,7 @@
           "networks"
         ],
         "summary": "Add a network",
-        "description": "Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
+        "description": "Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
         "operationId": "networks_create",
         "requestBody": {
           "content": {
@@ -1183,13 +2160,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks"
+              "com.hashinbox.org.networks"
             ]
           }
         ]
       }
     },
-    "/v1/networks/endpoints": {
+    "/api/org/networks/endpoints": {
       "post": {
         "tags": [
           "networks"
@@ -1272,13 +2249,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/blocks": {
+    "/api/org/networks/{chain}/{network}/blocks": {
       "get": {
         "tags": [
           "networks"
@@ -1290,7 +2267,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1299,7 +2276,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1393,13 +2370,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks:read"
+              "com.hashinbox.org.networks:read"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/blocks/{position}": {
+    "/api/org/networks/{chain}/{network}/blocks/{position}": {
       "get": {
         "tags": [
           "networks"
@@ -1410,7 +2387,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1419,7 +2396,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1492,13 +2469,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks:read"
+              "com.hashinbox.org.networks:read"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/blocks/{position}/transactions": {
+    "/api/org/networks/{chain}/{network}/blocks/{position}/transactions": {
       "get": {
         "tags": [
           "networks"
@@ -1509,7 +2486,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1518,7 +2495,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1623,13 +2600,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.transactions:read"
+              "com.hashinbox.org.networks.transactions:read"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/endpoints": {
+    "/api/org/networks/{chain}/{network}/endpoints": {
       "get": {
         "tags": [
           "networks"
@@ -1641,7 +2618,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1650,7 +2627,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1712,7 +2689,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints:read"
+              "com.hashinbox.org.networks.endpoints:read"
             ]
           }
         ]
@@ -1728,7 +2705,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1737,7 +2714,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1819,7 +2796,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
@@ -1835,7 +2812,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1844,7 +2821,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1926,13 +2903,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/endpoints/test": {
+    "/api/org/networks/{chain}/{network}/endpoints/test": {
       "post": {
         "tags": [
           "networks"
@@ -1944,7 +2921,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -1953,7 +2930,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2025,13 +3002,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/endpoints/{id}": {
+    "/api/org/networks/{chain}/{network}/endpoints/{id}": {
       "delete": {
         "tags": [
           "networks"
@@ -2132,13 +3109,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/endpoints/{id}/failures": {
+    "/api/org/networks/{chain}/{network}/endpoints/{id}/failures": {
       "get": {
         "tags": [
           "networks"
@@ -2261,13 +3238,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints:read"
+              "com.hashinbox.org.networks.endpoints:read"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/endpoints/{id}/state": {
+    "/api/org/networks/{chain}/{network}/endpoints/{id}/state": {
       "put": {
         "tags": [
           "networks"
@@ -2378,13 +3355,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.endpoints"
+              "com.hashinbox.org.networks.endpoints"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/routes": {
+    "/api/org/networks/{chain}/{network}/routes": {
       "get": {
         "tags": [
           "networks"
@@ -2396,7 +3373,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2405,7 +3382,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2467,7 +3444,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.routes:read"
+              "com.hashinbox.org.networks.routes:read"
             ]
           }
         ]
@@ -2483,7 +3460,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2492,7 +3469,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2574,13 +3551,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.routes"
+              "com.hashinbox.org.networks.routes"
             ]
           }
         ]
       }
     },
-    "/v1/networks/{chain}/{network}/transactions": {
+    "/api/org/networks/{chain}/{network}/transactions": {
       "get": {
         "tags": [
           "networks"
@@ -2591,7 +3568,7 @@
           {
             "name": "chain",
             "in": "path",
-            "description": "Chain name, as `GET /v1/networks` lists it.",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2600,7 +3577,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "Network name, as `GET /v1/networks` lists it.",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2703,185 +3680,19 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.networks.transactions:read"
+              "com.hashinbox.org.networks.transactions:read"
             ]
           }
         ]
       }
     },
-    "/v1/session": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Read the caller's session",
-        "description": "The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.",
-        "operationId": "session_get",
-        "responses": {
-          "200": {
-            "description": "The session",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Log in",
-        "description": "With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.",
-        "operationId": "session_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateSessionRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Issued",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IssuedSession"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed body, scopes or ttl; neither or both of password and passphrase",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Wrong email, password, passphrase or code (`wrong_credentials`), or `totp_required`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Scopes wider than the user's",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Log out",
-        "description": "Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.",
-        "operationId": "session_delete",
-        "parameters": [
-          {
-            "name": "all",
-            "in": "query",
-            "description": "Every session the issuer (the user, or the key) issued until now:\nrefused.",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Logged out"
-          },
-          "400": {
-            "description": "Malformed query",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/settings": {
+    "/api/org/settings": {
       "get": {
         "tags": [
           "settings"
         ],
         "summary": "List the settings",
-        "description": "Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.",
+        "description": "Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.",
         "operationId": "settings_list",
         "responses": {
           "200": {
@@ -2928,25 +3739,25 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.settings:read"
+              "com.hashinbox.org.settings:read"
             ]
           }
         ]
       }
     },
-    "/v1/settings/{key}": {
+    "/api/org/settings/{key}": {
       "put": {
         "tags": [
           "settings"
         ],
         "summary": "Write a setting",
-        "description": "Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.",
+        "description": "Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.",
         "operationId": "setting_update",
         "parameters": [
           {
             "name": "key",
             "in": "path",
-            "description": "Its key, as `GET /v1/settings` lists it.",
+            "description": "Its key, as `GET /api/org/settings` lists it.",
             "required": true,
             "schema": {
               "type": "string"
@@ -2969,7 +3780,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Listed"
+                  "$ref": "#/components/schemas/Setting"
                 }
               }
             }
@@ -3018,14 +3829,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.settings",
-              "com.hashinbox.recovery"
+              "com.hashinbox.org.settings"
             ]
           }
         ]
       }
     },
-    "/v1/stats": {
+    "/api/org/stats": {
       "get": {
         "tags": [
           "stats"
@@ -3078,13 +3888,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.stats:read"
+              "com.hashinbox.org.stats:read"
             ]
           }
         ]
       }
     },
-    "/v1/triggers": {
+    "/api/org/triggers": {
       "get": {
         "tags": [
           "triggers"
@@ -3170,7 +3980,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers:read"
+              "com.hashinbox.org.triggers:read"
             ]
           }
         ]
@@ -3267,13 +4077,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers"
+              "com.hashinbox.org.triggers"
             ]
           }
         ]
       }
     },
-    "/v1/triggers/{id}": {
+    "/api/org/triggers/{id}": {
       "get": {
         "tags": [
           "triggers"
@@ -3346,7 +4156,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers:read"
+              "com.hashinbox.org.triggers:read"
             ]
           }
         ]
@@ -3444,7 +4254,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers"
+              "com.hashinbox.org.triggers"
             ]
           }
         ]
@@ -3514,13 +4324,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers"
+              "com.hashinbox.org.triggers"
             ]
           }
         ]
       }
     },
-    "/v1/triggers/{id}/runs": {
+    "/api/org/triggers/{id}/runs": {
       "get": {
         "tags": [
           "triggers"
@@ -3615,649 +4425,19 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.triggers.runs:read"
+              "com.hashinbox.org.triggers.runs:read"
             ]
           }
         ]
       }
     },
-    "/v1/user": {
+    "/api/org/users": {
       "get": {
         "tags": [
           "auth"
         ],
-        "summary": "Read the logged-in user",
-        "description": "The caller's user, its scopes and its two-factor; the calling key too, when a key calls.",
-        "operationId": "own_user_get",
-        "responses": {
-          "200": {
-            "description": "The user",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Change the logged-in user's password",
-        "description": "Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.",
-        "operationId": "own_user_update",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateOwnUserRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Changed: a fresh session",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IssuedSession"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed body, or a password too short",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "A key calls",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/user/2fa": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Start two-factor",
-        "description": "A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.",
-        "operationId": "two_factor_start",
-        "responses": {
-          "201": {
-            "description": "Started",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TwoFactorStarted"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "A key calls",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Two-factor is on already",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Turn two-factor off",
-        "description": "Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
-        "operationId": "two_factor_stop",
-        "responses": {
-          "204": {
-            "description": "Off"
-          },
-          "401": {
-            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "A key calls",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Two-factor was not started",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/user/2fa/confirm": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Confirm two-factor",
-        "description": "Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
-        "operationId": "two_factor_confirm",
-        "responses": {
-          "204": {
-            "description": "On"
-          },
-          "401": {
-            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "A key calls",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Two-factor was not started",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
-    "/v1/user/keys": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "List the keys",
-        "description": "The caller's user's keys, revoked ones too, a page in id order; never a secret.",
-        "operationId": "keys_list",
-        "parameters": [
-          {
-            "name": "cursor",
-            "in": "query",
-            "description": "`next_cursor` of the previous page; absent for the first page.",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Page size, 1 to 500.",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64",
-              "default": 100,
-              "maximum": 500,
-              "minimum": 1
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Keys in id order",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/KeyList"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed query or limit",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.users.keys:read"
-            ]
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Create a key",
-        "description": "A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.",
-        "operationId": "keys_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateKeyRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreatedKey"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed body, name or scopes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope, or scopes wider than the caller's",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.users.keys"
-            ]
-          }
-        ]
-      }
-    },
-    "/v1/user/keys/{id}": {
-      "delete": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Revoke a key",
-        "description": "Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.",
-        "operationId": "key_revoke",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "Its id without `hip/` (or `hip%2F…`).",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Revoked"
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such key of the caller's user, or revoked already",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.users.keys"
-            ]
-          }
-        ]
-      }
-    },
-    "/v1/user/keys/{id}/rotate": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Rotate a key's sessions",
-        "description": "Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.",
-        "operationId": "key_rotate",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "Its id without `hip/` (or `hip%2F…`).",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Rotated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserKey"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such key of the caller's user",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.users.keys"
-            ]
-          }
-        ]
-      }
-    },
-    "/v1/users": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "List the users",
-        "description": "Every user, a page in id order; never a password or a secret.",
+        "summary": "List the organization's users",
+        "description": "Every user in the organization, a page in id order; never a password or a secret.",
         "operationId": "users_list",
         "parameters": [
           {
@@ -4289,7 +4469,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserList"
+                  "$ref": "#/components/schemas/OrgUserList"
                 }
               }
             }
@@ -4338,7 +4518,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.users:read"
+              "com.hashinbox.org.users:read"
             ]
           }
         ]
@@ -4348,7 +4528,7 @@
           "auth"
         ],
         "summary": "Create a user, or the root user on a fresh install",
-        "description": "With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.",
+        "description": "With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.",
         "operationId": "users_create",
         "requestBody": {
           "content": {
@@ -4425,19 +4605,19 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.users"
+              "com.hashinbox.org.users"
             ]
           }
         ]
       }
     },
-    "/v1/users/{id}": {
+    "/api/org/users/{id}": {
       "patch": {
         "tags": [
           "auth"
         ],
-        "summary": "Change a user's scopes, or disable it",
-        "description": "Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.",
+        "summary": "Change a user's scopes in the organization, or disable it there",
+        "description": "Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.",
         "operationId": "user_update",
         "parameters": [
           {
@@ -4466,7 +4646,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/User"
+                  "$ref": "#/components/schemas/OrgUser"
                 }
               }
             }
@@ -4525,45 +4705,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.users"
+              "com.hashinbox.org.users"
             ]
           }
         ]
       }
     },
-    "/v1/version": {
-      "get": {
-        "tags": [
-          "health"
-        ],
-        "summary": "Read the server's version",
-        "description": "Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.",
-        "operationId": "version_get",
-        "responses": {
-          "200": {
-            "description": "The version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Version"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/wallets": {
+    "/api/org/wallets": {
       "get": {
         "tags": [
           "wallets"
@@ -4650,7 +4798,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets:read"
+              "com.hashinbox.org.wallets:read"
             ]
           }
         ]
@@ -4660,7 +4808,7 @@
           "wallets"
         ],
         "summary": "Import a wallet's key, watch an address, or generate a wallet, in one configured network",
-        "description": "With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.",
+        "description": "With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.",
         "operationId": "wallets_create",
         "requestBody": {
           "content": {
@@ -4734,7 +4882,7 @@
             }
           },
           "409": {
-            "description": "The address is kept with another external ID",
+            "description": "The address is kept with another external ID, or its key by another organization",
             "content": {
               "application/json": {
                 "schema": {
@@ -4757,13 +4905,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets"
+              "com.hashinbox.org.wallets"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/tags": {
+    "/api/org/wallets/tags": {
       "get": {
         "tags": [
           "triggers"
@@ -4849,13 +4997,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets.tags:read"
+              "com.hashinbox.org.wallets.tags:read"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}": {
+    "/api/org/wallets/{id}": {
       "get": {
         "tags": [
           "wallets"
@@ -4939,13 +5087,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}]:read"
+              "com.hashinbox.org.wallets[{id}]:read"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/indexes": {
+    "/api/org/wallets/{id}/indexes": {
       "post": {
         "tags": [
           "wallets"
@@ -5049,13 +5197,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].indexes"
+              "com.hashinbox.org.wallets[{id}].indexes"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/indexes/{asset}": {
+    "/api/org/wallets/{id}/indexes/{asset}": {
       "delete": {
         "tags": [
           "wallets"
@@ -5141,7 +5289,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].indexes"
+              "com.hashinbox.org.wallets[{id}].indexes"
             ]
           }
         ]
@@ -5248,13 +5396,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].indexes"
+              "com.hashinbox.org.wallets[{id}].indexes"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/indexes/{asset}/legs": {
+    "/api/org/wallets/{id}/indexes/{asset}/legs": {
       "get": {
         "tags": [
           "wallets"
@@ -5359,13 +5507,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].indexes:read"
+              "com.hashinbox.org.wallets[{id}].indexes:read"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/indexes/{asset}/reconcile": {
+    "/api/org/wallets/{id}/indexes/{asset}/reconcile": {
       "post": {
         "tags": [
           "wallets"
@@ -5468,13 +5616,13 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].indexes"
+              "com.hashinbox.org.wallets[{id}].indexes"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/tags/{tag}": {
+    "/api/org/wallets/{id}/tags/{tag}": {
       "put": {
         "tags": [
           "triggers"
@@ -5560,7 +5708,7 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].tags"
+              "com.hashinbox.org.wallets[{id}].tags"
             ]
           }
         ]
@@ -5650,19 +5798,19 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].tags"
+              "com.hashinbox.org.wallets[{id}].tags"
             ]
           }
         ]
       }
     },
-    "/v1/wallets/{id}/transactions": {
+    "/api/org/wallets/{id}/transactions": {
       "post": {
         "tags": [
           "transactions"
         ],
         "summary": "Enqueue a payment from a wallet",
-        "description": "Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.",
+        "description": "Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.",
         "operationId": "wallet_payment_send",
         "parameters": [
           {
@@ -5760,10 +5908,847 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.wallets[{id}].transactions"
+              "com.hashinbox.org.wallets[{id}].transactions"
             ]
           }
         ]
+      }
+    },
+    "/api/session": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Read the caller's session",
+        "description": "The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.",
+        "operationId": "session_get",
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Log in",
+        "description": "With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.",
+        "operationId": "session_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, scopes or ttl; neither or both of password and passphrase",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Wrong email, password, passphrase or code (`wrong_credentials`), or `totp_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scopes wider than the user's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Log out",
+        "description": "Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.",
+        "operationId": "session_delete",
+        "parameters": [
+          {
+            "name": "all",
+            "in": "query",
+            "description": "Every session the user and their keys issued until now: refused.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Logged out"
+          },
+          "400": {
+            "description": "Malformed query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/stats": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Read what the store holds of every organization",
+        "description": "As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).",
+        "operationId": "all_stats_get",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this organization's, by its id; `none`: only the server's own,\nno organization's. Absent: every one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.stats:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/user": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Read the logged-in user",
+        "description": "The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.",
+        "operationId": "own_user_get",
+        "responses": {
+          "200": {
+            "description": "The user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRead"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Change the logged-in user's password",
+        "description": "Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.",
+        "operationId": "own_user_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateOwnUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed: a fresh session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, or a password too short",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/user/2fa": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start two-factor",
+        "description": "A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.",
+        "operationId": "two_factor_start",
+        "responses": {
+          "201": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TwoFactorStarted"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Two-factor is on already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Turn two-factor off",
+        "description": "Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
+        "operationId": "two_factor_stop",
+        "responses": {
+          "204": {
+            "description": "Off"
+          },
+          "401": {
+            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Two-factor was not started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/user/2fa/confirm": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Confirm two-factor",
+        "description": "Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
+        "operationId": "two_factor_confirm",
+        "responses": {
+          "204": {
+            "description": "On"
+          },
+          "401": {
+            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Two-factor was not started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/user/recovery": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Set or replace the logged-in user's recovery passphrase",
+        "description": "12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.",
+        "operationId": "recovery_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteRecoveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Set: a fresh session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, not 12 BIP39 words, or neither or both of the current password and words",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token; the current password or words wrong (`wrong_credentials`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Remove the logged-in user's recovery passphrase",
+        "description": "The words log in no more; sessions stay. Asks for the current password or the current words.",
+        "operationId": "recovery_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryProof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Removed, or there was none"
+          },
+          "400": {
+            "description": "Malformed body, or neither or both of the current password and words",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token; the current password or words wrong (`wrong_credentials`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/users": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List every user",
+        "description": "Every user of every organization, or of none, a page in id order; never a password or a secret.",
+        "operationId": "all_users_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page; absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Users in id order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.users:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/version": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Read the server's version",
+        "description": "Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.",
+        "operationId": "version_get",
+        "responses": {
+          "200": {
+            "description": "The version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Version"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Read readiness and every indexed network's indexing",
+        "description": "Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.",
+        "operationId": "health_get",
+        "responses": {
+          "200": {
+            "description": "Ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "openapi"
+        ],
+        "summary": "Read this OpenAPI 3 document",
+        "description": "The contract every route is generated from; public, like the health routes.",
+        "operationId": "openapi_get",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3 contract",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The contract could not be encoded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -5831,7 +6816,7 @@
       },
       "AssetList": {
         "type": "object",
-        "description": "`GET /v1/assets`: every configured asset.",
+        "description": "`GET /api/org/assets`: every configured asset.",
         "required": [
           "assets"
         ],
@@ -5908,7 +6893,7 @@
       },
       "BlockList": {
         "type": "object",
-        "description": "`GET /v1/networks/{chain}/{network}/blocks`: a page of blocks.",
+        "description": "`GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks.",
         "required": [
           "blocks",
           "next_cursor"
@@ -5932,7 +6917,7 @@
       },
       "BlockTransactions": {
         "type": "object",
-        "description": "`GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a\npage of a block's transactions.",
+        "description": "`GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a\npage of a block's transactions.",
         "required": [
           "transactions",
           "next_cursor"
@@ -6003,7 +6988,7 @@
       },
       "CreateKeyRequest": {
         "type": "object",
-        "description": "`POST /v1/user/keys` body.",
+        "description": "`POST /api/org/keys` body.",
         "required": [
           "name"
         ],
@@ -6019,7 +7004,7 @@
           },
           "scopes": {
             "type": "object",
-            "description": "Its scopes, packed, covered by the caller's; the caller's when\nabsent.",
+            "description": "Its scopes, packed, `com.hashinbox.org` or below, covered by the\ncaller's; the caller's in the organization when absent.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -6032,7 +7017,7 @@
       },
       "CreateSessionRequest": {
         "type": "object",
-        "description": "`POST /v1/session` body: `email` and `password` or `passphrase` (and\nthe `X-Totp` header) log in.",
+        "description": "`POST /api/session` body: `email` and `password` or `passphrase` (and\nthe `X-Totp` header) log in.",
         "properties": {
           "email": {
             "type": "string",
@@ -6040,7 +7025,7 @@
           },
           "passphrase": {
             "type": "string",
-            "description": "A login: the recovery passphrase (12 words, any spacing or case),\nfor any user; or `password`, not both."
+            "description": "A login: the user's recovery passphrase (12 words, any spacing or\ncase); or `password`, not both."
           },
           "password": {
             "type": "string",
@@ -6048,7 +7033,7 @@
           },
           "scopes": {
             "type": "object",
-            "description": "Fewer scopes than the user's, packed\n(`{\"com.hashinbox\": [\"wallets[x]:read\"]}`); the user's when\nabsent.",
+            "description": "Fewer scopes than the user's, everywhere or in any organization,\npacked (`{\"com.hashinbox\": [\"org.wallets[x]:read\"]}`); the user's, as\nthey change, when absent.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -6067,7 +7052,7 @@
       },
       "CreateUserRequest": {
         "type": "object",
-        "description": "`POST /v1/users` body.",
+        "description": "`POST /api/org/users` body.",
         "required": [
           "email",
           "name"
@@ -6088,7 +7073,7 @@
           },
           "scopes": {
             "type": "object",
-            "description": "Its scopes, packed, covered by the creator's; none when absent.\nThe root user holds every scope.",
+            "description": "Its scopes in the organization, packed, `com.hashinbox.org` or below,\ncovered by the creator's; none when absent. The root user holds every\nscope.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -6101,7 +7086,7 @@
       },
       "CreateWalletIndexRequest": {
         "type": "object",
-        "description": "`POST /v1/wallets/{id}/indexes` body.",
+        "description": "`POST /api/org/wallets/{id}/indexes` body.",
         "required": [
           "asset"
         ],
@@ -6121,7 +7106,7 @@
       },
       "CreateWalletRequest": {
         "type": "object",
-        "description": "`POST /v1/wallets` body: a wallet in one network, created without\nindexes. With `secret`, its key is imported and kept; else with\n`address`, the address is watched without a key; with neither, a new key\nis generated and kept.",
+        "description": "`POST /api/org/wallets` body: a wallet in one network, created without\nindexes. With `secret`, its key is imported and kept; else with\n`address`, the address is watched without a key; with neither, a new key\nis generated and kept.",
         "required": [
           "chain",
           "network"
@@ -6133,7 +7118,7 @@
           },
           "chain": {
             "type": "string",
-            "description": "Chain name, as `GET /v1/assets` lists it."
+            "description": "Chain name, as `GET /api/org/assets` lists it."
           },
           "external_id": {
             "type": "string",
@@ -6143,7 +7128,7 @@
           },
           "network": {
             "type": "string",
-            "description": "Network name, as `GET /v1/assets` lists it."
+            "description": "Network name, as `GET /api/org/assets` lists it."
           },
           "secret": {
             "type": "string",
@@ -6187,8 +7172,8 @@
             "description": "The root user's session (a fresh install only): send it as\n`Authorization: Bearer …`."
           },
           "user": {
-            "$ref": "#/components/schemas/User",
-            "description": "The user."
+            "$ref": "#/components/schemas/OrgUser",
+            "description": "The user, in the organization."
           }
         }
       },
@@ -6283,7 +7268,7 @@
         "required": [
           "token",
           "expires_at",
-          "scopes"
+          "user"
         ],
         "properties": {
           "expires_at": {
@@ -6293,7 +7278,7 @@
           },
           "scopes": {
             "type": "object",
-            "description": "What it may do, packed.",
+            "description": "The fewer scopes it asked for, packed; absent: all the user's, as they\nchange.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -6307,17 +7292,9 @@
           },
           "user": {
             "$ref": "#/components/schemas/User",
-            "description": "The logged-in user (a login only)."
+            "description": "The logged-in user."
           }
         }
-      },
-      "Issuer": {
-        "type": "string",
-        "description": "Who issued a session.",
-        "enum": [
-          "user",
-          "key"
-        ]
       },
       "Job": {
         "type": "object",
@@ -6454,7 +7431,7 @@
       },
       "JobList": {
         "type": "object",
-        "description": "`GET /v1/jobs`: a page of jobs.",
+        "description": "`GET /api/org/jobs`: a page of jobs.",
         "required": [
           "jobs",
           "next_cursor"
@@ -6490,7 +7467,7 @@
       },
       "KeyList": {
         "type": "object",
-        "description": "`GET /v1/user/keys`: a page of keys.",
+        "description": "`GET /api/org/keys`: a page of keys.",
         "required": [
           "keys",
           "next_cursor"
@@ -6711,7 +7688,7 @@
       },
       "LegPage": {
         "type": "object",
-        "description": "`GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.",
+        "description": "`GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.",
         "required": [
           "legs",
           "next_cursor"
@@ -6732,19 +7709,6 @@
             "description": "Pass as `cursor` for the next page; null on the last page. Always\npresent."
           }
         }
-      },
-      "Listed": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/Setting",
-            "description": "A public or private setting, its value shown."
-          },
-          {
-            "$ref": "#/components/schemas/SecretSetting",
-            "description": "A secret setting: never its value."
-          }
-        ],
-        "description": "A setting as listed: its value, or for a secret one only whether it is\nset."
       },
       "Listing": {
         "type": "object",
@@ -6831,7 +7795,7 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "Its id, newest highest: given as it is kept, so the same on the live\nstream (`/v1/logs/stream`) as stored."
+            "description": "Its id, newest highest: given as it is kept, so the same on the live\nstream (`/api/org/logs/stream`) as stored."
           },
           "job_id": {
             "type": [
@@ -6868,7 +7832,7 @@
           },
           "target": {
             "type": "string",
-            "description": "The event's code: `rpc.http.failed`, `index.step`, … Its message is\nits template (`GET /v1/logs/messages`) filled from `fields`."
+            "description": "The event's code: `rpc.http.failed`, `index.step`, … Its message is\nits template (`GET /api/logs/messages`) filled from `fields`."
           },
           "transaction_id": {
             "type": [
@@ -7000,7 +7964,7 @@
       },
       "MarketCandles": {
         "type": "object",
-        "description": "`GET /v1/markets/{name}/candles`.",
+        "description": "`GET /api/markets/{name}/candles`.",
         "required": [
           "candles"
         ],
@@ -7016,7 +7980,7 @@
       },
       "MarketList": {
         "type": "object",
-        "description": "`GET /v1/markets`.",
+        "description": "`GET /api/markets`.",
         "required": [
           "markets",
           "prices"
@@ -7363,7 +8327,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Every chain this server runs, which `POST /v1/networks` takes."
+            "description": "Every chain this server runs, which `POST /api/org/networks` takes."
           },
           "networks": {
             "type": "array",
@@ -7418,7 +8382,7 @@
       },
       "NetworkTransactions": {
         "type": "object",
-        "description": "`GET /v1/networks/{chain}/{network}/transactions`: a page of transactions.",
+        "description": "`GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions.",
         "required": [
           "transactions",
           "next_cursor"
@@ -7442,7 +8406,7 @@
       },
       "NewNetwork": {
         "type": "object",
-        "description": "`POST /v1/networks` body.",
+        "description": "`POST /api/org/networks` body.",
         "required": [
           "chain",
           "network",
@@ -7460,7 +8424,7 @@
           },
           "chain": {
             "type": "string",
-            "description": "A chain of `GET /v1/networks`' `chains`."
+            "description": "A chain of `GET /api/org/networks`' `chains`."
           },
           "chain_id": {
             "type": [
@@ -7489,6 +8453,125 @@
         },
         "additionalProperties": false
       },
+      "OrgUser": {
+        "type": "object",
+        "description": "A user as their organization lists them: the person, and what they may do there.",
+        "required": [
+          "id",
+          "email",
+          "name",
+          "login",
+          "scopes",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms they were added."
+          },
+          "disabled_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix ms they were disabled in this organization: they and their keys\nrefused there."
+          },
+          "email": {
+            "type": "string",
+            "description": "Their login, unique."
+          },
+          "id": {
+            "$ref": "#/components/schemas/String",
+            "description": "The user's id, a uuid v7."
+          },
+          "login": {
+            "type": "boolean",
+            "description": "Whether they have a password."
+          },
+          "name": {
+            "type": "string",
+            "description": "Their name, as shown."
+          },
+          "scopes": {
+            "type": "object",
+            "description": "What they may do in this organization, packed in JSON\n(`{\"com.hashinbox\": \"org.wallets:read\"}`); `com.hashinbox.org` or\nbelow.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ScopeGroup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OrgUserList": {
+        "type": "object",
+        "description": "`GET /api/org/users`: a page of the organization's users.",
+        "required": [
+          "users",
+          "next_cursor"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; null on the last page. Always\npresent."
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgUser"
+            },
+            "description": "Users in id order, each with the scopes it holds there."
+          }
+        }
+      },
+      "OrganizationRead": {
+        "type": "object",
+        "description": "The request's organization.",
+        "required": [
+          "id",
+          "name",
+          "settings"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id, also its subdomain."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "settings": {
+            "type": "object",
+            "description": "Every public setting's value (its default when never written), by\nkey: `{\"instance\": \"hashinbox\"}`.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RecoveryProof": {
+        "type": "object",
+        "description": "Who asks to change the recovery passphrase, proved again: the current\npassword or the current words, exactly one.",
+        "properties": {
+          "current_passphrase": {
+            "type": "string",
+            "description": "The current 12 words; or `current_password`, not both."
+          },
+          "current_password": {
+            "type": "string",
+            "description": "The current password; or `current_passphrase`, not both."
+          }
+        },
+        "additionalProperties": false
+      },
       "Report": {
         "type": "object",
         "description": "The health of every indexed network.",
@@ -7512,7 +8595,7 @@
       },
       "RpcAdditions": {
         "type": "object",
-        "description": "`POST /v1/networks/endpoints` body.",
+        "description": "`POST /api/org/networks/endpoints` body.",
         "required": [
           "nodes"
         ],
@@ -7609,7 +8692,7 @@
       },
       "RpcNodeFailureList": {
         "type": "object",
-        "description": "`GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of\nwhat disabled or enabled a node.",
+        "description": "`GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of\nwhat disabled or enabled a node.",
         "required": [
           "failures",
           "next_cursor"
@@ -7693,7 +8776,7 @@
       },
       "RpcNodeTest": {
         "type": "object",
-        "description": "`POST /v1/networks/{chain}/{network}/endpoints/test` body.",
+        "description": "`POST /api/org/networks/{chain}/{network}/endpoints/test` body.",
         "required": [
           "url"
         ],
@@ -7707,7 +8790,7 @@
       },
       "RpcNodes": {
         "type": "object",
-        "description": "`POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body.",
+        "description": "`POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body.",
         "required": [
           "endpoints"
         ],
@@ -7749,7 +8832,7 @@
       },
       "RpcRoutes": {
         "type": "object",
-        "description": "`PUT /v1/networks/{chain}/{network}/routes` body.",
+        "description": "`PUT /api/org/networks/{chain}/{network}/routes` body.",
         "required": [
           "routes"
         ],
@@ -7775,7 +8858,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The job id: `GET /v1/jobs/{id}` reads it."
+            "description": "The job id: `GET /api/org/jobs/{id}` reads it."
           },
           "reason": {
             "type": [
@@ -7815,40 +8898,9 @@
         ],
         "description": "A prefix's packed scopes: one as text, several as a list; `*` is the\nprefix itself (`*:read` read only)."
       },
-      "SecretSetting": {
-        "type": "object",
-        "description": "A secret setting as listed: never its value or default.",
-        "required": [
-          "key",
-          "set",
-          "description"
-        ],
-        "properties": {
-          "description": {
-            "type": "string",
-            "description": "What it is for: its declaration's doc comment."
-          },
-          "key": {
-            "type": "string",
-            "description": "Its name: `recovery_passphrase`."
-          },
-          "set": {
-            "type": "boolean",
-            "description": "Whether it has been set."
-          },
-          "updated_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "When it was last set (Unix ms); absent when not set."
-          }
-        }
-      },
       "Send": {
         "type": "object",
-        "description": "`POST /v1/wallets/{id}/transactions` body: one payment from the path's\nwallet in one asset.",
+        "description": "`POST /api/org/wallets/{id}/transactions` body: one payment from the path's\nwallet in one asset.",
         "required": [
           "destination",
           "amount"
@@ -7882,7 +8934,7 @@
         "properties": {
           "job": {
             "type": "string",
-            "description": "The send job; `GET /v1/jobs/{id}` reports it."
+            "description": "The send job; `GET /api/org/jobs/{id}` reports it."
           }
         }
       },
@@ -7925,9 +8977,7 @@
         "type": "object",
         "description": "The caller's session, decoded and checked.",
         "required": [
-          "kind",
           "user",
-          "sub",
           "scopes",
           "issued_at",
           "expires_at",
@@ -7939,7 +8989,7 @@
             "items": {
               "$ref": "#/components/schemas/Amr"
             },
-            "description": "How its login proved who it is (`pwd` or `passphrase`, then `otp`);\nempty for a key's."
+            "description": "How its login proved who it is (`pwd` or `passphrase`, then `otp`)."
           },
           "expires_at": {
             "type": "integer",
@@ -7951,30 +9001,15 @@
             "format": "int64",
             "description": "Unix seconds."
           },
-          "key": {
-            "$ref": "#/components/schemas/UserKey",
-            "description": "Its key, when a key issued it."
-          },
-          "kind": {
-            "$ref": "#/components/schemas/Issuer",
-            "description": "Who issued it."
-          },
           "scopes": {
             "type": "object",
-            "description": "What it may do, packed.",
+            "description": "What it may do above organizations, packed.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
             "propertyNames": {
               "type": "string"
             }
-          },
-          "sub": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Who it is for; always present, null: not said."
           },
           "user": {
             "$ref": "#/components/schemas/User",
@@ -7984,7 +9019,7 @@
       },
       "SetMarketRequest": {
         "type": "object",
-        "description": "`PATCH /v1/markets/{name}` body.",
+        "description": "`PATCH /api/markets/{name}` body.",
         "required": [
           "feed"
         ],
@@ -7998,7 +9033,7 @@
       },
       "SetRpcNodeState": {
         "type": "object",
-        "description": "`PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body.",
+        "description": "`PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body.",
         "required": [
           "state"
         ],
@@ -8055,7 +9090,7 @@
       },
       "SettingList": {
         "type": "object",
-        "description": "`GET /v1/settings`.",
+        "description": "`GET /api/org/settings`.",
         "required": [
           "settings"
         ],
@@ -8063,15 +9098,15 @@
           "settings": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Listed"
+              "$ref": "#/components/schemas/Setting"
             },
-            "description": "Every setting, in declaration order: a secret one as `{key, set,\ndescription}` only."
+            "description": "Every setting, in declaration order."
           }
         }
       },
       "Stats": {
         "type": "object",
-        "description": "`GET /v1/stats`.",
+        "description": "`GET /api/org/stats`.",
         "required": [
           "wallets",
           "addresses",
@@ -8290,7 +9325,7 @@
       },
       "TagList": {
         "type": "object",
-        "description": "`GET /v1/wallets/tags`: a page of tags.",
+        "description": "`GET /api/org/wallets/tags`: a page of tags.",
         "required": [
           "tags",
           "next_cursor"
@@ -8308,13 +9343,13 @@
             "items": {
               "type": "string"
             },
-            "description": "Tags in use on any wallet, sorted, each once. A wallet's own tags are\non it (`GET /v1/wallets`)."
+            "description": "Tags in use on any wallet, sorted, each once. A wallet's own tags are\non it (`GET /api/org/wallets`)."
           }
         }
       },
       "Transaction": {
         "type": "object",
-        "description": "A kept transaction: its `transaction` row and its kept legs. The API\nshows it as is. Read in one query: its legs come as a JSON array SQLite\nbuilds (`legs`).",
+        "description": "A kept transaction: its `transaction` row and its kept legs. The API\nshows it as is. Read in one query: its legs come as a JSON array the\ndatabase builds (`legs`).",
         "required": [
           "id",
           "chain",
@@ -8413,7 +9448,7 @@
           },
           "chain": {
             "type": "string",
-            "description": "Chain name, as `GET /v1/assets` lists it."
+            "description": "Chain name, as `GET /api/org/assets` lists it."
           },
           "check": {
             "type": "object",
@@ -8456,7 +9491,7 @@
           },
           "network": {
             "type": "string",
-            "description": "Network name, as `GET /v1/assets` lists it."
+            "description": "Network name, as `GET /api/org/assets` lists it."
           },
           "selector": {
             "type": "object",
@@ -8471,7 +9506,7 @@
       },
       "TriggerBatch": {
         "type": "object",
-        "description": "`POST /v1/triggers` body: triggers of one network stored together, all or none.",
+        "description": "`POST /api/org/triggers` body: triggers of one network stored together, all or none.",
         "required": [
           "triggers"
         ],
@@ -8490,7 +9525,7 @@
       },
       "TriggerBatchCreated": {
         "type": "object",
-        "description": "`POST /v1/triggers`: the triggers created.",
+        "description": "`POST /api/org/triggers`: the triggers created.",
         "required": [
           "triggers"
         ],
@@ -8549,7 +9584,7 @@
       },
       "TriggerList": {
         "type": "object",
-        "description": "`GET /v1/triggers`: a page of triggers.",
+        "description": "`GET /api/org/triggers`: a page of triggers.",
         "required": [
           "triggers",
           "next_cursor"
@@ -8612,7 +9647,7 @@
       },
       "TriggerRunList": {
         "type": "object",
-        "description": "`GET /v1/triggers/{id}/runs`: a page of runs.",
+        "description": "`GET /api/org/triggers/{id}/runs`: a page of runs.",
         "required": [
           "runs",
           "next_cursor"
@@ -8690,7 +9725,7 @@
       },
       "TwoFactorStarted": {
         "type": "object",
-        "description": "`POST /v1/user/2fa`.",
+        "description": "`POST /api/user/2fa`.",
         "required": [
           "uri"
         ],
@@ -8703,7 +9738,7 @@
       },
       "UpdateOwnUserRequest": {
         "type": "object",
-        "description": "`PUT /v1/user` body: what changes.",
+        "description": "`PUT /api/user` body: what changes.",
         "required": [
           "password"
         ],
@@ -8718,15 +9753,15 @@
       },
       "UpdateUserRequest": {
         "type": "object",
-        "description": "`PATCH /v1/users/{id}` body: what changes.",
+        "description": "`PATCH /api/org/users/{id}` body: what changes.",
         "properties": {
           "disabled": {
             "type": "boolean",
-            "description": "Disabled (it, its keys and every session refused), or enabled again."
+            "description": "Disabled in the organization (as if not in it, its keys refused), or\nenabled again."
           },
           "scopes": {
             "type": "object",
-            "description": "Its new scopes, packed, covered by the caller's.",
+            "description": "Its new scopes in the organization, packed, `com.hashinbox.org` or\nbelow, covered by the caller's.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -8739,7 +9774,7 @@
       },
       "UpdateWalletIndexRequest": {
         "type": "object",
-        "description": "`PATCH /v1/wallets/{id}/indexes/{asset}` body.",
+        "description": "`PATCH /api/org/wallets/{id}/indexes/{asset}` body.",
         "required": [
           "index_state"
         ],
@@ -8753,12 +9788,13 @@
       },
       "User": {
         "type": "object",
-        "description": "One `user` row. Its JSON shows neither the password hash (only whether\nit has one, `login`) nor the session secret.",
+        "description": "One `user` row. Its JSON shows no hash (only whether it has one: `login`,\n`recovery`) nor the session secret.",
         "required": [
           "id",
           "email",
           "name",
           "login",
+          "recovery",
           "scopes",
           "created_at"
         ],
@@ -8794,15 +9830,19 @@
           },
           "login": {
             "type": "boolean",
-            "description": "The argon2id hash of its password; `None`: no dashboard login. In\nJSON, `login`: whether it has one."
+            "description": "The argon2id hash of its password; `None`: no password login. In\nJSON, `login`: whether it has one."
           },
           "name": {
             "type": "string",
             "description": "Its name, as shown."
           },
+          "recovery": {
+            "type": "boolean",
+            "description": "The argon2id hash of its recovery passphrase's words. In JSON,\n`recovery`: whether it has one."
+          },
           "scopes": {
             "type": "object",
-            "description": "The widest scopes it may issue, packed in JSON\n(`{\"com.hashinbox\": [\"wallets:read\"]}`).",
+            "description": "What it may do everywhere, packed in JSON\n(`{\"com.hashinbox\": \"logs:read\"}`); in one organization, that one's\nscopes besides.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -8870,7 +9910,7 @@
           },
           "scopes": {
             "type": "object",
-            "description": "What it may do, covered by its user's; packed in JSON.",
+            "description": "What it may do in its organization, packed in JSON; never more than\nits user may there.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
@@ -8886,7 +9926,7 @@
       },
       "UserList": {
         "type": "object",
-        "description": "`GET /v1/users`: a page of users.",
+        "description": "`GET /api/users`: a page of users.",
         "required": [
           "users",
           "next_cursor"
@@ -8904,21 +9944,54 @@
             "items": {
               "$ref": "#/components/schemas/User"
             },
-            "description": "Users in id (creation) order."
+            "description": "Users in id order, each with the scopes it holds everywhere."
+          }
+        }
+      },
+      "UserOrganization": {
+        "type": "object",
+        "description": "An organization a user is in.",
+        "required": [
+          "id",
+          "name",
+          "scopes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The organization's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "scopes": {
+            "type": "object",
+            "description": "What the user may do there besides their own scopes, packed.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ScopeGroup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
       "UserRead": {
         "type": "object",
-        "description": "`GET /v1/user`.",
+        "description": "`GET /api/user`.",
         "required": [
           "user",
+          "organizations",
           "two_factor"
         ],
         "properties": {
-          "key": {
-            "$ref": "#/components/schemas/UserKey",
-            "description": "The calling key, when a key calls."
+          "organizations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserOrganization"
+            },
+            "description": "The organizations it is in, by id, and what it may do in each besides\nits own scopes."
           },
           "two_factor": {
             "oneOf": [
@@ -8939,10 +10012,9 @@
       },
       "Version": {
         "type": "object",
-        "description": "The server's version, and its public settings.",
+        "description": "The server's version.",
         "required": [
-          "version",
-          "settings"
+          "version"
         ],
         "properties": {
           "missing_root": {
@@ -8951,14 +10023,6 @@
               "null"
             ],
             "description": "True on a fresh install (no user yet); absent otherwise."
-          },
-          "settings": {
-            "type": "object",
-            "description": "Every public setting's value (its default when never written), by\nkey: `{\"instance\": \"hashinbox\"}`.",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
           },
           "version": {
             "type": "string",
@@ -9145,7 +10209,7 @@
       },
       "WalletList": {
         "type": "object",
-        "description": "`GET /v1/wallets`: a page of wallets.",
+        "description": "`GET /api/org/wallets`: a page of wallets.",
         "required": [
           "wallets",
           "next_cursor"
@@ -9167,9 +10231,31 @@
           }
         }
       },
+      "WriteRecoveryRequest": {
+        "type": "object",
+        "description": "`PUT /api/user/recovery` body.",
+        "required": [
+          "passphrase"
+        ],
+        "properties": {
+          "current_passphrase": {
+            "type": "string",
+            "description": "The current 12 words; or `current_password`, not both."
+          },
+          "current_password": {
+            "type": "string",
+            "description": "The current password; or `current_passphrase`, not both."
+          },
+          "passphrase": {
+            "type": "string",
+            "description": "The new words: 12 BIP39 words, any case and spacing."
+          }
+        },
+        "additionalProperties": false
+      },
       "WriteSettingRequest": {
         "type": "object",
-        "description": "`PUT /v1/settings/{key}` body.",
+        "description": "`PUT /api/org/settings/{key}` body.",
         "required": [
           "value"
         ],
@@ -9186,7 +10272,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A session's JWT: a login's (`POST /v1/session`), or one a key signs itself (HS256, its secret `his/…` the HMAC key, `kid` its id). Nothing else authenticates; a key's secret is never sent. A GET route also takes the JWT as `?token=`. A password or passphrase login's session past half its lifetime is renewed on any response but a 401: response header `X-Session` carries a new JWT (same user, scopes and `amr`, issued now for the same length) to send from then on. A key's never is."
+        "description": "A session's JWT: a login's (`POST /api/session`), or one a key signs itself (HS256, its secret `his/…` the HMAC key, `kid` its id). Nothing else authenticates; a key's secret is never sent. A login also sets it as the cookie `hashinbox_session`, read before `Authorization` and emptied by the 401 that refuses it. A key's works under `/api/org` only, in its organization. A password or passphrase login's session past half its lifetime is renewed on any response but a 401: response header `X-Session` carries a new JWT (same user, scopes and `amr`, issued now for the same length) to send from then on, or the cookie is set again. A key's never is."
       }
     }
   },
@@ -9245,20 +10331,20 @@
     }
   ],
   "x-hashinbox-depends": {
-    "com.hashinbox.networks.endpoints": [
-      "com.hashinbox.networks:read"
+    "com.hashinbox.org.networks.endpoints": [
+      "com.hashinbox.org.networks:read"
     ],
-    "com.hashinbox.networks.routes": [
-      "com.hashinbox.networks.endpoints:read"
+    "com.hashinbox.org.networks.routes": [
+      "com.hashinbox.org.networks.endpoints:read"
     ],
-    "com.hashinbox.networks.transactions": [
-      "com.hashinbox.networks:read"
+    "com.hashinbox.org.networks.transactions": [
+      "com.hashinbox.org.networks:read"
     ],
-    "com.hashinbox.triggers": [
-      "com.hashinbox.wallets"
+    "com.hashinbox.org.triggers": [
+      "com.hashinbox.org.wallets"
     ],
-    "com.hashinbox.wallets": [
-      "com.hashinbox.jobs"
+    "com.hashinbox.org.wallets": [
+      "com.hashinbox.org.jobs"
     ]
   }
 }

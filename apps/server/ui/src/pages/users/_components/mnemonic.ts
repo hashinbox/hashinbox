@@ -1,6 +1,6 @@
 // Hand-written: the recovery passphrase's 12 BIP39 English words, made where
-// they are shown, so only `PUT /v1/settings/recovery_passphrase` sends them
-// (the server keeps their hash).
+// they are shown, so only `PUT /api/user/recovery` sends them (the server keeps
+// their hash).
 
 import { ENGLISH } from './wordlist';
 

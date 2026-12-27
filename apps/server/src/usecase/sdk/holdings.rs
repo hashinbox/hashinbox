@@ -13,7 +13,7 @@ impl Holdings for Stores {
     async fn holds(&self, spends: &Spends) -> ::error::Result<Vec<bool>> {
         let wanted = spends.recipients();
         let held: BTreeSet<(Address, Asset)> = dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::find_held(c, wanted).await
+            wallet_index::db::find_held(c, &self.org, wanted).await
         })
         .await?
         .into_iter()

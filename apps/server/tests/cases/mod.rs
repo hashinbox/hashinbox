@@ -276,14 +276,17 @@ async fn payout<T: TestChain>(app: &App, chain: &T, ids: &[&str], source: &Walle
     let body = json!({ "triggers": triggers });
     let (status, created) = app
         .api
-        .call(axum::http::Method::POST, "/v1/triggers", Some(body))
+        .call(axum::http::Method::POST, "/api/org/triggers", Some(body))
         .await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
 }
 
-/// The jobs `GET /v1/jobs?{query}` lists, last written first (at most 500).
+/// The jobs `GET /api/org/jobs?{query}` lists, last written first (at most 500).
 async fn jobs(app: &App, query: &str) -> Vec<Value> {
-    let page = app.api.get(&format!("/v1/jobs?limit=500&{query}")).await;
+    let page = app
+        .api
+        .get(&format!("/api/org/jobs?limit=500&{query}"))
+        .await;
     page["jobs"].as_array().cloned().unwrap_or_default()
 }
 
@@ -305,7 +308,7 @@ async fn sends_from(app: &App, wallet: &Wallet) -> Vec<Value> {
 
 /// The runs of trigger `id`, latest first.
 async fn runs(app: &App, id: &str) -> Vec<Value> {
-    let page = app.api.get(&format!("/v1/triggers/{id}/runs")).await;
+    let page = app.api.get(&format!("/api/org/triggers/{id}/runs")).await;
     page["runs"].as_array().cloned().unwrap_or_default()
 }
 

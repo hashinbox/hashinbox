@@ -1,12 +1,19 @@
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { statsGet, statsGetOperation, type Stats } from '@hashinbox/client';
+import {
+  allStatsGet,
+  allStatsGetOperation,
+  statsGet,
+  statsGetOperation,
+  type Stats,
+} from '@hashinbox/client';
 import { api } from '@/api/client';
 import { HashinboxMark } from '@/_components/logo';
 import { Sparkline } from '@/_components/sparkline';
 import { Stat } from '@/_components/stat';
 import { fail } from '@/store/app';
+import { settings } from '@/settings';
 import { useCan } from '@/store/session';
 
 const BEAT_MS = 10_000;
@@ -17,14 +24,15 @@ function hourOf(start: number): string {
   return new Date(start * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-/** What the store holds across every network, and its last day, in cards; `banner` above. */
+/** What the store holds across every network (of every organization, when the user may), and its last day, in cards; `banner` above. */
 export function Dashboard({ banner }: { banner?: ReactNode }) {
   const [stats, setStats] = useState<Stats | null>(null);
+  const readsAll = useCan(allStatsGetOperation) && !settings.multitenant;
   const reads = useCan(statsGetOperation);
 
   const refresh = useCallback(() => {
-    statsGet(api).then(setStats).catch(fail);
-  }, []);
+    (readsAll ? allStatsGet : statsGet)(api).then(setStats).catch(fail);
+  }, [readsAll]);
 
   // Without `stats:read`, no cards: the dashboard is the title (and the banner).
   useEffect(() => {

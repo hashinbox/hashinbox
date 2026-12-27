@@ -14,7 +14,8 @@ import (
 
 // Session is a JWT and what it says: who issued it (`user/…` or a key's
 // `hip/…`), for whom, what it may do (its claim expanded with Depends, as
-// the server checks it) and when. Its signature is not checked: only the
+// the server checks it; none for a login's, which may do what its user may)
+// and when. Its signature is not checked: only the
 // server can.
 type Session struct {
 	Token     string

@@ -4,12 +4,12 @@ import { keysCreateOperation, keysListOperation, type UserRead } from '@hashinbo
 import { openapi } from '@/api/client';
 import { useSegments } from '@/route';
 import { NewKey } from './_components/keys';
-import { resourcesOf, unpack, type Resources } from './_components/scopes';
+import { inOrg, resourcesOf, type Resources } from './_components/scopes';
 import { UserDetail, type Own } from './_components/user';
 import { fail } from '@/store/app';
-import { useCan } from '@/store/session';
+import { useCan, useSession } from '@/store/session';
 
-/** The logged-in user's own page (`GET /v1/user`), whatever its scopes. */
+/** The logged-in user's own page (`GET /api/user`), whatever its scopes. */
 export function Me({
   me,
   onMe,
@@ -21,6 +21,7 @@ export function Me({
   own: Own;
 }) {
   const [resources, setResources] = useState<Resources>([]);
+  const held = useSession((s) => s.held);
   const [, sub, action] = useSegments();
   // `user/keys/new`: a new key.
   const readsKeys = useCan(keysListOperation);
@@ -36,9 +37,9 @@ export function Me({
   return (
     <Box sx={{ px: { xs: 2, md: 4 }, py: { xs: 2.5, md: 3.5 }, minWidth: 0 }}>
       {creating ? (
-        <NewKey held={unpack(me.user.scopes)} resources={resources} />
+        <NewKey held={inOrg([...held].map(String))} resources={resources} />
       ) : (
-        <UserDetail me={me} user={me.user} onChanged={onMe} own={own} />
+        <UserDetail me={me} user={{ ...me.user, scopes: held.pack() }} onChanged={onMe} own={own} />
       )}
     </Box>
   );

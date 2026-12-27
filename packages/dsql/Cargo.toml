@@ -3,52 +3,38 @@ name = "dsql"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "One place that names the SQL backend: pool, transactions, portable column types, keyset paging."
-
-[features]
-default = ["sqlite"]
-# SQLite through diesel-async's blocking wrapper.
-sqlite = ["diesel/sqlite", "diesel-async/sqlite", "decimal?/sqlite"]
-# PostgreSQL through diesel-async's native async connection, over TLS
-# (rustls, the system's roots) as the URL's `sslmode` asks.
-pg = [
-    "diesel/postgres_backend",
-    "diesel-async/postgres",
-    "decimal?/pg",
-    "dep:rustls",
-    "dep:rustls-platform-verifier",
-    "dep:tokio-postgres",
-    "dep:tokio-postgres-rustls",
-]
-# Exact amounts: `decimal::Decimal` as TEXT on SQLite, NUMERIC on Postgres.
-decimal = ["dep:decimal", "decimal/diesel"]
+description = "Postgres over diesel: pool, transactions, column types, keyset paging, and an embedded server."
 
 [dependencies]
 error = { path = "../error", features = ["diesel"] }
-diesel = { version = "=2.3.14", default-features = false }
-diesel-async = { version = "0.9", default-features = false, features = ["deadpool"] }
+diesel = { workspace = true, features = ["postgres_backend"] }
+diesel-async = { version = "0.9", default-features = false, features = ["deadpool", "postgres"] }
 # diesel-async's pool, with a runtime so `Pool::conn` can time out.
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
-decimal = { path = "../decimal", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
-rustls-platform-verifier = { version = "0.5", default-features = false, optional = true }
+# Exact amounts, `decimal::Decimal` as NUMERIC.
+decimal = { path = "../decimal", features = ["diesel"] }
+# TLS to the database, over the system's roots, as the URL's `sslmode` asks.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-platform-verifier = { version = "0.5", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-# The blocking pool SQLite connections open on.
-tokio = { version = "=1.49.0", default-features = false, features = ["rt"] }
-tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"], optional = true }
-tokio-postgres-rustls = { version = "0.14", default-features = false, optional = true }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false }
 url = "2"
+# The embedded Postgres: downloaded, checked and unpacked here; the crate makes
+# its data, starts and stops it. Newer ones need a newer Rust and tokio.
+postgresql_embedded = { version = "=0.20.0", default-features = false, features = ["theseus", "tokio"] }
+reqwest.workspace = true
+sha2.workspace = true
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+# Its password.
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-# This package on itself: its example has every optional part. No
-# default features, so a `--features pg` build stays one backend.
-dsql = { path = ".", default-features = false, features = ["decimal"] }
-decimal = { path = "../decimal" }
-tokio = { version = "=1.49.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tempfile.workspace = true
 futures-util = { workspace = true, features = ["std"] }
-libsqlite3-sys.workspace = true
 
 [lints]
 workspace = true

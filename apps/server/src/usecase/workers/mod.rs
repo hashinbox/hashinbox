@@ -1,5 +1,5 @@
 //! The server's background work, all jobs of one `tasks::Executor`
-//! (which `main.rs` builds): the index job (per network), the triggers job it queues, the
+//! (which `main_serve.rs` builds): the index job (per network), the triggers job it queues, the
 //! broadcast job those start (designs 066, 084: one per payment, which it
 //! owns until mined at a final block or expired), the prune job that
 //! clears old succeeded jobs, and the market job that keeps hourly USD

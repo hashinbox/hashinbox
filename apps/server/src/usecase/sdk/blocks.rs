@@ -6,7 +6,7 @@ use error::ResultExt as _;
 use base::{BlockHeader, BlockStore, Blocks, Kept, Network};
 
 use super::Stores;
-use crate::models::{block, int};
+use crate::models::block;
 use crate::usecase::blocks;
 
 #[async_trait::async_trait]
@@ -19,7 +19,7 @@ impl BlockStore for Stores {
     /// reverted`, info).
     async fn insert(&self, blocks: &Blocks) -> ::error::Result<Kept> {
         let kept = dsql::with_conn(&self.db, async |c| {
-            blocks::keep(c, blocks, &self.candles).await
+            blocks::keep(c, &self.org, blocks, &self.candles).await
         })
         .await?;
         let mut summary = Kept::default();
@@ -54,7 +54,9 @@ impl BlockStore for Stores {
 
     async fn find_last(&self, network: &Network) -> ::error::Result<Option<BlockHeader>> {
         dsql::with_conn(&self.db, async |c| {
-            block::db::get_below(c, network, i64::MAX).await.optional()
+            block::db::get_below(c, &self.org, network, i64::MAX)
+                .await
+                .optional()
         })
         .await?
         .map(|block| BlockHeader::try_from(&block))
@@ -62,9 +64,9 @@ impl BlockStore for Stores {
     }
 
     async fn delete(&self, network: &Network, from: u64) -> ::error::Result<()> {
-        let from = int(from)?;
+        let from = i64::try_from(from)?;
         dsql::with_conn(&self.db, async |c| {
-            blocks::delete_from(c, network, from).await
+            blocks::delete_from(c, &self.org, network, from).await
         })
         .await
     }

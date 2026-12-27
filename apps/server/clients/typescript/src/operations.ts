@@ -26,7 +26,6 @@ import type {
   JobState,
   KeyList,
   LegPage,
-  Listed,
   LogList,
   LogMessages,
   LogTargets,
@@ -39,6 +38,10 @@ import type {
   NetworkRoutes,
   NetworkTransactions,
   NewNetwork,
+  OrgUser,
+  OrgUserList,
+  OrganizationRead,
+  RecoveryProof,
   Report,
   RpcAdditions,
   RpcNodeFailureList,
@@ -51,6 +54,7 @@ import type {
   SessionRead,
   SetMarketRequest,
   SetRpcNodeState,
+  Setting,
   SettingList,
   Stats,
   TagList,
@@ -64,7 +68,6 @@ import type {
   UpdateOwnUserRequest,
   UpdateUserRequest,
   UpdateWalletIndexRequest,
-  User,
   UserKey,
   UserList,
   UserRead,
@@ -72,23 +75,28 @@ import type {
   Wallet,
   WalletIndex,
   WalletList,
+  WriteRecoveryRequest,
   WriteSettingRequest,
 } from "./models";
 
 /** What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets. */
 export const DEPENDS: Readonly<Record<string, readonly string[]>> = {
-  "com.hashinbox.networks.endpoints": ["com.hashinbox.networks:read"],
-  "com.hashinbox.networks.routes": ["com.hashinbox.networks.endpoints:read"],
-  "com.hashinbox.networks.transactions": ["com.hashinbox.networks:read"],
-  "com.hashinbox.triggers": ["com.hashinbox.wallets"],
-  "com.hashinbox.wallets": ["com.hashinbox.jobs"],
+  "com.hashinbox.org.networks.endpoints": ["com.hashinbox.org.networks:read"],
+  "com.hashinbox.org.networks.routes": [
+    "com.hashinbox.org.networks.endpoints:read",
+  ],
+  "com.hashinbox.org.networks.transactions": [
+    "com.hashinbox.org.networks:read",
+  ],
+  "com.hashinbox.org.triggers": ["com.hashinbox.org.wallets"],
+  "com.hashinbox.org.wallets": ["com.hashinbox.org.jobs"],
 };
 
-/** `GET /v1/assets`. */
+/** `GET /api/org/assets`. */
 export const assetsListOperation: Operation = {
   id: "assets_list",
   method: "GET",
-  path: "/v1/assets",
+  path: "/api/org/assets",
   templates: [],
 };
 
@@ -99,7 +107,7 @@ export type AssetsListRequest = Record<string, never>;
 export type AssetsListResponse = AssetList;
 
 /**
- * List every configured asset. `GET /v1/assets`
+ * List every configured asset. `GET /api/org/assets`
  *
  * Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.
  */
@@ -111,12 +119,49 @@ export function assetsList(
   return client.send<AssetsListResponse>(assetsListOperation, request, signal);
 }
 
-/** `DELETE /v1/user/keys/{id}`. */
+/** `GET /api/users`. */
+export const allUsersListOperation: Operation = {
+  id: "all_users_list",
+  method: "GET",
+  path: "/api/users",
+  query: ["cursor", "limit"],
+  templates: ["com.hashinbox.users:read"],
+};
+
+/** The input of `allUsersList`. */
+export interface AllUsersListRequest {
+  /** `next_cursor` of the previous page; absent for the first page. */
+  cursor?: string;
+  /** Page size, 1 to 500. */
+  limit?: number;
+}
+
+/** The output of `allUsersList`. */
+export type AllUsersListResponse = UserList;
+
+/**
+ * List every user. `GET /api/users`
+ *
+ * Every user of every organization, or of none, a page in id order; never a password or a secret.
+ */
+export function allUsersList(
+  client: Client,
+  request: AllUsersListRequest = {},
+  signal?: AbortSignal,
+): Promise<AllUsersListResponse> {
+  return client.send<AllUsersListResponse>(
+    allUsersListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `DELETE /api/org/keys/{id}`. */
 export const keyRevokeOperation: Operation = {
   id: "key_revoke",
   method: "DELETE",
-  path: "/v1/user/keys/{id}",
-  templates: ["com.hashinbox.users.keys"],
+  path: "/api/org/keys/{id}",
+  templates: ["com.hashinbox.org.keys"],
 };
 
 /** The input of `keyRevoke`. */
@@ -129,7 +174,7 @@ export interface KeyRevokeRequest {
 export type KeyRevokeResponse = void;
 
 /**
- * Revoke a key. `DELETE /v1/user/keys/{id}`
+ * Revoke a key. `DELETE /api/org/keys/{id}`
  *
  * Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
  */
@@ -141,12 +186,12 @@ export function keyRevoke(
   return client.send<KeyRevokeResponse>(keyRevokeOperation, request, signal);
 }
 
-/** `POST /v1/user/keys/{id}/rotate`. */
+/** `POST /api/org/keys/{id}/rotate`. */
 export const keyRotateOperation: Operation = {
   id: "key_rotate",
   method: "POST",
-  path: "/v1/user/keys/{id}/rotate",
-  templates: ["com.hashinbox.users.keys"],
+  path: "/api/org/keys/{id}/rotate",
+  templates: ["com.hashinbox.org.keys"],
 };
 
 /** The input of `keyRotate`. */
@@ -159,7 +204,7 @@ export interface KeyRotateRequest {
 export type KeyRotateResponse = UserKey;
 
 /**
- * Rotate a key's sessions. `POST /v1/user/keys/{id}/rotate`
+ * Rotate a key's sessions. `POST /api/org/keys/{id}/rotate`
  *
  * Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.
  */
@@ -171,12 +216,12 @@ export function keyRotate(
   return client.send<KeyRotateResponse>(keyRotateOperation, request, signal);
 }
 
-/** `POST /v1/user/keys`. */
+/** `POST /api/org/keys`. */
 export const keysCreateOperation: Operation = {
   id: "keys_create",
   method: "POST",
-  path: "/v1/user/keys",
-  templates: ["com.hashinbox.users.keys"],
+  path: "/api/org/keys",
+  templates: ["com.hashinbox.org.keys"],
 };
 
 /** The input of `keysCreate`. */
@@ -188,7 +233,7 @@ export interface KeysCreateRequest {
 export type KeysCreateResponse = CreatedKey;
 
 /**
- * Create a key. `POST /v1/user/keys`
+ * Create a key. `POST /api/org/keys`
  *
  * A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.
  */
@@ -200,13 +245,13 @@ export function keysCreate(
   return client.send<KeysCreateResponse>(keysCreateOperation, request, signal);
 }
 
-/** `GET /v1/user/keys`. */
+/** `GET /api/org/keys`. */
 export const keysListOperation: Operation = {
   id: "keys_list",
   method: "GET",
-  path: "/v1/user/keys",
+  path: "/api/org/keys",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.users.keys:read"],
+  templates: ["com.hashinbox.org.keys:read"],
 };
 
 /** The input of `keysList`. */
@@ -221,7 +266,7 @@ export interface KeysListRequest {
 export type KeysListResponse = KeyList;
 
 /**
- * List the keys. `GET /v1/user/keys`
+ * List the keys. `GET /api/org/keys`
  *
  * The caller's user's keys, revoked ones too, a page in id order; never a secret.
  */
@@ -233,11 +278,42 @@ export function keysList(
   return client.send<KeysListResponse>(keysListOperation, request, signal);
 }
 
-/** `GET /v1/user`. */
+/** `GET /api/org`. */
+export const organizationGetOperation: Operation = {
+  id: "organization_get",
+  method: "GET",
+  path: "/api/org",
+  templates: [],
+};
+
+/** The input of `organizationGet`. */
+export type OrganizationGetRequest = Record<string, never>;
+
+/** The output of `organizationGet`. */
+export type OrganizationGetResponse = OrganizationRead;
+
+/**
+ * Read the organization. `GET /api/org`
+ *
+ * Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).
+ */
+export function organizationGet(
+  client: Client,
+  request: OrganizationGetRequest = {},
+  signal?: AbortSignal,
+): Promise<OrganizationGetResponse> {
+  return client.send<OrganizationGetResponse>(
+    organizationGetOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/user`. */
 export const ownUserGetOperation: Operation = {
   id: "own_user_get",
   method: "GET",
-  path: "/v1/user",
+  path: "/api/user",
   templates: [],
 };
 
@@ -248,9 +324,9 @@ export type OwnUserGetRequest = Record<string, never>;
 export type OwnUserGetResponse = UserRead;
 
 /**
- * Read the logged-in user. `GET /v1/user`
+ * Read the logged-in user. `GET /api/user`
  *
- * The caller's user, its scopes and its two-factor; the calling key too, when a key calls.
+ * The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.
  */
 export function ownUserGet(
   client: Client,
@@ -260,11 +336,11 @@ export function ownUserGet(
   return client.send<OwnUserGetResponse>(ownUserGetOperation, request, signal);
 }
 
-/** `PUT /v1/user`. */
+/** `PUT /api/user`. */
 export const ownUserUpdateOperation: Operation = {
   id: "own_user_update",
   method: "PUT",
-  path: "/v1/user",
+  path: "/api/user",
   templates: [],
 };
 
@@ -277,9 +353,9 @@ export interface OwnUserUpdateRequest {
 export type OwnUserUpdateResponse = IssuedSession;
 
 /**
- * Change the logged-in user's password. `PUT /v1/user`
+ * Change the logged-in user's password. `PUT /api/user`
  *
- * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.
+ * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
  */
 export function ownUserUpdate(
   client: Client,
@@ -293,11 +369,77 @@ export function ownUserUpdate(
   );
 }
 
-/** `POST /v1/session`. */
+/** `DELETE /api/user/recovery`. */
+export const recoveryDeleteOperation: Operation = {
+  id: "recovery_delete",
+  method: "DELETE",
+  path: "/api/user/recovery",
+  templates: [],
+};
+
+/** The input of `recoveryDelete`. */
+export interface RecoveryDeleteRequest {
+  body: RecoveryProof;
+}
+
+/** The output of `recoveryDelete`. */
+export type RecoveryDeleteResponse = void;
+
+/**
+ * Remove the logged-in user's recovery passphrase. `DELETE /api/user/recovery`
+ *
+ * The words log in no more; sessions stay. Asks for the current password or the current words.
+ */
+export function recoveryDelete(
+  client: Client,
+  request: RecoveryDeleteRequest,
+  signal?: AbortSignal,
+): Promise<RecoveryDeleteResponse> {
+  return client.send<RecoveryDeleteResponse>(
+    recoveryDeleteOperation,
+    request,
+    signal,
+  );
+}
+
+/** `PUT /api/user/recovery`. */
+export const recoveryUpdateOperation: Operation = {
+  id: "recovery_update",
+  method: "PUT",
+  path: "/api/user/recovery",
+  templates: [],
+};
+
+/** The input of `recoveryUpdate`. */
+export interface RecoveryUpdateRequest {
+  body: WriteRecoveryRequest;
+}
+
+/** The output of `recoveryUpdate`. */
+export type RecoveryUpdateResponse = IssuedSession;
+
+/**
+ * Set or replace the logged-in user's recovery passphrase. `PUT /api/user/recovery`
+ *
+ * 12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.
+ */
+export function recoveryUpdate(
+  client: Client,
+  request: RecoveryUpdateRequest,
+  signal?: AbortSignal,
+): Promise<RecoveryUpdateResponse> {
+  return client.send<RecoveryUpdateResponse>(
+    recoveryUpdateOperation,
+    request,
+    signal,
+  );
+}
+
+/** `POST /api/session`. */
 export const sessionCreateOperation: Operation = {
   id: "session_create",
   method: "POST",
-  path: "/v1/session",
+  path: "/api/session",
   templates: [],
 };
 
@@ -310,9 +452,9 @@ export interface SessionCreateRequest {
 export type SessionCreateResponse = IssuedSession;
 
 /**
- * Log in. `POST /v1/session`
+ * Log in. `POST /api/session`
  *
- * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
+ * With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
  */
 export function sessionCreate(
   client: Client,
@@ -326,21 +468,18 @@ export function sessionCreate(
   );
 }
 
-/** `DELETE /v1/session`. */
+/** `DELETE /api/session`. */
 export const sessionDeleteOperation: Operation = {
   id: "session_delete",
   method: "DELETE",
-  path: "/v1/session",
+  path: "/api/session",
   query: ["all"],
   templates: [],
 };
 
 /** The input of `sessionDelete`. */
 export interface SessionDeleteRequest {
-  /**
-   * Every session the issuer (the user, or the key) issued until now:
-   * refused.
-   */
+  /** Every session the user and their keys issued until now: refused. */
   all?: boolean;
 }
 
@@ -348,9 +487,9 @@ export interface SessionDeleteRequest {
 export type SessionDeleteResponse = void;
 
 /**
- * Log out. `DELETE /v1/session`
+ * Log out. `DELETE /api/session`
  *
- * Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.
+ * Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.
  */
 export function sessionDelete(
   client: Client,
@@ -364,11 +503,11 @@ export function sessionDelete(
   );
 }
 
-/** `GET /v1/session`. */
+/** `GET /api/session`. */
 export const sessionGetOperation: Operation = {
   id: "session_get",
   method: "GET",
-  path: "/v1/session",
+  path: "/api/session",
   templates: [],
 };
 
@@ -379,9 +518,9 @@ export type SessionGetRequest = Record<string, never>;
 export type SessionGetResponse = SessionRead;
 
 /**
- * Read the caller's session. `GET /v1/session`
+ * Read the caller's session. `GET /api/session`
  *
- * The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.
+ * The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.
  */
 export function sessionGet(
   client: Client,
@@ -391,11 +530,11 @@ export function sessionGet(
   return client.send<SessionGetResponse>(sessionGetOperation, request, signal);
 }
 
-/** `POST /v1/user/2fa/confirm`. */
+/** `POST /api/user/2fa/confirm`. */
 export const twoFactorConfirmOperation: Operation = {
   id: "two_factor_confirm",
   method: "POST",
-  path: "/v1/user/2fa/confirm",
+  path: "/api/user/2fa/confirm",
   templates: [],
 };
 
@@ -406,7 +545,7 @@ export type TwoFactorConfirmRequest = Record<string, never>;
 export type TwoFactorConfirmResponse = void;
 
 /**
- * Confirm two-factor. `POST /v1/user/2fa/confirm`
+ * Confirm two-factor. `POST /api/user/2fa/confirm`
  *
  * Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
@@ -422,11 +561,11 @@ export function twoFactorConfirm(
   );
 }
 
-/** `POST /v1/user/2fa`. */
+/** `POST /api/user/2fa`. */
 export const twoFactorStartOperation: Operation = {
   id: "two_factor_start",
   method: "POST",
-  path: "/v1/user/2fa",
+  path: "/api/user/2fa",
   templates: [],
 };
 
@@ -437,9 +576,9 @@ export type TwoFactorStartRequest = Record<string, never>;
 export type TwoFactorStartResponse = TwoFactorStarted;
 
 /**
- * Start two-factor. `POST /v1/user/2fa`
+ * Start two-factor. `POST /api/user/2fa`
  *
- * A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.
+ * A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.
  */
 export function twoFactorStart(
   client: Client,
@@ -453,11 +592,11 @@ export function twoFactorStart(
   );
 }
 
-/** `DELETE /v1/user/2fa`. */
+/** `DELETE /api/user/2fa`. */
 export const twoFactorStopOperation: Operation = {
   id: "two_factor_stop",
   method: "DELETE",
-  path: "/v1/user/2fa",
+  path: "/api/user/2fa",
   templates: [],
 };
 
@@ -468,7 +607,7 @@ export type TwoFactorStopRequest = Record<string, never>;
 export type TwoFactorStopResponse = void;
 
 /**
- * Turn two-factor off. `DELETE /v1/user/2fa`
+ * Turn two-factor off. `DELETE /api/user/2fa`
  *
  * Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
@@ -484,12 +623,12 @@ export function twoFactorStop(
   );
 }
 
-/** `PATCH /v1/users/{id}`. */
+/** `PATCH /api/org/users/{id}`. */
 export const userUpdateOperation: Operation = {
   id: "user_update",
   method: "PATCH",
-  path: "/v1/users/{id}",
-  templates: ["com.hashinbox.users"],
+  path: "/api/org/users/{id}",
+  templates: ["com.hashinbox.org.users"],
 };
 
 /** The input of `userUpdate`. */
@@ -500,12 +639,12 @@ export interface UserUpdateRequest {
 }
 
 /** The output of `userUpdate`. */
-export type UserUpdateResponse = User;
+export type UserUpdateResponse = OrgUser;
 
 /**
- * Change a user's scopes, or disable it. `PATCH /v1/users/{id}`
+ * Change a user's scopes in the organization, or disable it there. `PATCH /api/org/users/{id}`
  *
- * Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.
+ * Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.
  */
 export function userUpdate(
   client: Client,
@@ -515,12 +654,12 @@ export function userUpdate(
   return client.send<UserUpdateResponse>(userUpdateOperation, request, signal);
 }
 
-/** `POST /v1/users`. */
+/** `POST /api/org/users`. */
 export const usersCreateOperation: Operation = {
   id: "users_create",
   method: "POST",
-  path: "/v1/users",
-  templates: ["com.hashinbox.users"],
+  path: "/api/org/users",
+  templates: ["com.hashinbox.org.users"],
 };
 
 /** The input of `usersCreate`. */
@@ -532,9 +671,9 @@ export interface UsersCreateRequest {
 export type UsersCreateResponse = CreatedUser;
 
 /**
- * Create a user, or the root user on a fresh install. `POST /v1/users`
+ * Create a user, or the root user on a fresh install. `POST /api/org/users`
  *
- * With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.
+ * With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.
  */
 export function usersCreate(
   client: Client,
@@ -548,13 +687,13 @@ export function usersCreate(
   );
 }
 
-/** `GET /v1/users`. */
+/** `GET /api/org/users`. */
 export const usersListOperation: Operation = {
   id: "users_list",
   method: "GET",
-  path: "/v1/users",
+  path: "/api/org/users",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.users:read"],
+  templates: ["com.hashinbox.org.users:read"],
 };
 
 /** The input of `usersList`. */
@@ -566,12 +705,12 @@ export interface UsersListRequest {
 }
 
 /** The output of `usersList`. */
-export type UsersListResponse = UserList;
+export type UsersListResponse = OrgUserList;
 
 /**
- * List the users. `GET /v1/users`
+ * List the organization's users. `GET /api/org/users`
  *
- * Every user, a page in id order; never a password or a secret.
+ * Every user in the organization, a page in id order; never a password or a secret.
  */
 export function usersList(
   client: Client,
@@ -598,7 +737,7 @@ export type HealthGetResponse = Report;
 /**
  * Read readiness and every indexed network's indexing. `GET /health`
  *
- * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.
+ * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
  */
 export function healthGet(
   client: Client,
@@ -608,11 +747,11 @@ export function healthGet(
   return client.send<HealthGetResponse>(healthGetOperation, request, signal);
 }
 
-/** `GET /v1/version`. */
+/** `GET /api/version`. */
 export const versionGetOperation: Operation = {
   id: "version_get",
   method: "GET",
-  path: "/v1/version",
+  path: "/api/version",
   templates: [],
 };
 
@@ -623,9 +762,9 @@ export type VersionGetRequest = Record<string, never>;
 export type VersionGetResponse = Version;
 
 /**
- * Read the server's version. `GET /v1/version`
+ * Read the server's version. `GET /api/version`
  *
- * Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.
+ * Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.
  */
 export function versionGet(
   client: Client,
@@ -635,12 +774,92 @@ export function versionGet(
   return client.send<VersionGetResponse>(versionGetOperation, request, signal);
 }
 
-/** `GET /v1/jobs/{id}`. */
+/** `GET /api/jobs`. */
+export const allJobsListOperation: Operation = {
+  id: "all_jobs_list",
+  method: "GET",
+  path: "/api/jobs",
+  query: ["org", "chain", "network", "kind", "state", "cursor", "limit"],
+  templates: ["com.hashinbox.jobs:read"],
+};
+
+/** The input of `allJobsList`. */
+export interface AllJobsListRequest {
+  /**
+   * Only this organization's, by its id; `none`: only the server's own,
+   * no organization's. Absent: every one.
+   */
+  org?: string;
+  /** Only jobs of this chain; with `network`. */
+  chain?: string;
+  /** Only jobs of this network of `chain`. */
+  network?: string;
+  /** Only this kind (`index`, `triggers`, `broadcast`, `prune`). */
+  kind?: string;
+  /** Only jobs in this state; absent, every state but `idle`. */
+  state?: JobState;
+  /** `next_cursor` of the previous page; absent for the first page. */
+  cursor?: string;
+  /** Page size, 1 to 500. */
+  limit?: number;
+}
+
+/** The output of `allJobsList`. */
+export type AllJobsListResponse = JobList;
+
+/**
+ * List every organization's queued jobs. `GET /api/jobs`
+ *
+ * As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).
+ */
+export function allJobsList(
+  client: Client,
+  request: AllJobsListRequest = {},
+  signal?: AbortSignal,
+): Promise<AllJobsListResponse> {
+  return client.send<AllJobsListResponse>(
+    allJobsListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/jobs/{id}`. */
+export const anyJobGetOperation: Operation = {
+  id: "any_job_get",
+  method: "GET",
+  path: "/api/jobs/{id}",
+  templates: ["com.hashinbox.jobs:read"],
+};
+
+/** The input of `anyJobGet`. */
+export interface AnyJobGetRequest {
+  /** The id a send returned. */
+  id: string;
+}
+
+/** The output of `anyJobGet`. */
+export type AnyJobGetResponse = Job;
+
+/**
+ * Read a queued job of any organization. `GET /api/jobs/{id}`
+ *
+ * As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.
+ */
+export function anyJobGet(
+  client: Client,
+  request: AnyJobGetRequest,
+  signal?: AbortSignal,
+): Promise<AnyJobGetResponse> {
+  return client.send<AnyJobGetResponse>(anyJobGetOperation, request, signal);
+}
+
+/** `GET /api/org/jobs/{id}`. */
 export const jobGetOperation: Operation = {
   id: "job_get",
   method: "GET",
-  path: "/v1/jobs/{id}",
-  templates: ["com.hashinbox.jobs:read"],
+  path: "/api/org/jobs/{id}",
+  templates: ["com.hashinbox.org.jobs:read"],
 };
 
 /** The input of `jobGet`. */
@@ -653,7 +872,7 @@ export interface JobGetRequest {
 export type JobGetResponse = Job;
 
 /**
- * Read a queued job. `GET /v1/jobs/{id}`
+ * Read a queued job. `GET /api/org/jobs/{id}`
  *
  * The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.
  */
@@ -665,13 +884,13 @@ export function jobGet(
   return client.send<JobGetResponse>(jobGetOperation, request, signal);
 }
 
-/** `GET /v1/jobs`. */
+/** `GET /api/org/jobs`. */
 export const jobsListOperation: Operation = {
   id: "jobs_list",
   method: "GET",
-  path: "/v1/jobs",
+  path: "/api/org/jobs",
   query: ["chain", "network", "kind", "state", "cursor", "limit"],
-  templates: ["com.hashinbox.jobs:read"],
+  templates: ["com.hashinbox.org.jobs:read"],
 };
 
 /** The input of `jobsList`. */
@@ -693,7 +912,7 @@ export interface JobsListRequest {
 /** The output of `jobsList`. */
 export type JobsListResponse = JobList;
 
-/** List queued jobs. `GET /v1/jobs` */
+/** List queued jobs. `GET /api/org/jobs` */
 export function jobsList(
   client: Client,
   request: JobsListRequest = {},
@@ -702,74 +921,51 @@ export function jobsList(
   return client.send<JobsListResponse>(jobsListOperation, request, signal);
 }
 
-/** `GET /v1/logs/messages`. */
-export const logMessagesListOperation: Operation = {
-  id: "log_messages_list",
+/** `GET /api/logs/targets`. */
+export const allLogTargetsListOperation: Operation = {
+  id: "all_log_targets_list",
   method: "GET",
-  path: "/v1/logs/messages",
+  path: "/api/logs/targets",
+  query: ["org"],
   templates: ["com.hashinbox.logs:read"],
 };
 
-/** The input of `logMessagesList`. */
-export type LogMessagesListRequest = Record<string, never>;
+/** The input of `allLogTargetsList`. */
+export interface AllLogTargetsListRequest {
+  /**
+   * Only this organization's, by its id; `none`: only the server's own,
+   * no organization's. Absent: every one.
+   */
+  org?: string;
+}
 
-/** The output of `logMessagesList`. */
-export type LogMessagesListResponse = LogMessages;
+/** The output of `allLogTargetsList`. */
+export type AllLogTargetsListResponse = LogTargets;
 
 /**
- * List the log message templates. `GET /v1/logs/messages`
+ * List the events logged for anyone. `GET /api/logs/targets`
  *
- * Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.
+ * As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.
  */
-export function logMessagesList(
+export function allLogTargetsList(
   client: Client,
-  request: LogMessagesListRequest = {},
+  request: AllLogTargetsListRequest = {},
   signal?: AbortSignal,
-): Promise<LogMessagesListResponse> {
-  return client.send<LogMessagesListResponse>(
-    logMessagesListOperation,
+): Promise<AllLogTargetsListResponse> {
+  return client.send<AllLogTargetsListResponse>(
+    allLogTargetsListOperation,
     request,
     signal,
   );
 }
 
-/** `GET /v1/logs/targets`. */
-export const logTargetsListOperation: Operation = {
-  id: "log_targets_list",
+/** `GET /api/logs`. */
+export const allLogsListOperation: Operation = {
+  id: "all_logs_list",
   method: "GET",
-  path: "/v1/logs/targets",
-  templates: ["com.hashinbox.logs:read"],
-};
-
-/** The input of `logTargetsList`. */
-export type LogTargetsListRequest = Record<string, never>;
-
-/** The output of `logTargetsList`. */
-export type LogTargetsListResponse = LogTargets;
-
-/**
- * List the logged events. `GET /v1/logs/targets`
- *
- * Every event (`target`) a kept entry has, each once, in order: the values the `target` filter of the log lists and the stream takes.
- */
-export function logTargetsList(
-  client: Client,
-  request: LogTargetsListRequest = {},
-  signal?: AbortSignal,
-): Promise<LogTargetsListResponse> {
-  return client.send<LogTargetsListResponse>(
-    logTargetsListOperation,
-    request,
-    signal,
-  );
-}
-
-/** `GET /v1/logs`. */
-export const logsListOperation: Operation = {
-  id: "logs_list",
-  method: "GET",
-  path: "/v1/logs",
+  path: "/api/logs",
   query: [
+    "org",
     "network",
     "job_id",
     "wallet_id",
@@ -785,6 +981,224 @@ export const logsListOperation: Operation = {
     "limit",
   ],
   templates: ["com.hashinbox.logs:read"],
+};
+
+/** The input of `allLogsList`. */
+export interface AllLogsListRequest {
+  /**
+   * Only this organization's, by its id; `none`: only the server's own,
+   * no organization's. Absent: every one.
+   */
+  org?: string;
+  /** Only entries of this network, `chain/name` (`bitcoin/regtest`). */
+  network?: string;
+  /** Only entries of this job. */
+  job_id?: number;
+  /** Only entries of this wallet, its id (`{chain}.{network}.{address}`). */
+  wallet_id?: string;
+  /** Only entries of this transaction, its id (`{chain}.{network}.{txid}`). */
+  transaction_id?: string;
+  /** Only entries of this trigger, its id. */
+  trigger_id?: string;
+  /** Only entries of this market, its name (`binance`). */
+  market?: string;
+  /**
+   * Only entries at this level or more severe: `error`, `warn`, `info`,
+   * `debug` or `trace`.
+   */
+  level?: string;
+  /** With `level`: only entries at exactly that level. */
+  only?: boolean;
+  /** Only entries of these events, comma-separated (`rpc.http,index.leg`). */
+  target?: string;
+  /** Only entries from before this Unix ms. */
+  before?: number;
+  /** Only entries from this Unix ms on; a page then lists oldest first. */
+  after?: number;
+  /** `next_cursor` of the previous page; absent for the first page. */
+  cursor?: string;
+  /** Page size, 1 to 500. */
+  limit?: number;
+}
+
+/** The output of `allLogsList`. */
+export type AllLogsListResponse = LogList;
+
+/**
+ * List every organization's kept log entries. `GET /api/logs`
+ *
+ * As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.
+ */
+export function allLogsList(
+  client: Client,
+  request: AllLogsListRequest = {},
+  signal?: AbortSignal,
+): Promise<AllLogsListResponse> {
+  return client.send<AllLogsListResponse>(
+    allLogsListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/logs/stream`. */
+export const allLogsStreamOperation: Operation = {
+  id: "all_logs_stream",
+  method: "GET",
+  path: "/api/logs/stream",
+  query: [
+    "org",
+    "network",
+    "job_id",
+    "wallet_id",
+    "transaction_id",
+    "trigger_id",
+    "market",
+    "level",
+    "only",
+    "target",
+    "before",
+    "after",
+    "cursor",
+  ],
+  templates: ["com.hashinbox.logs:read"],
+};
+
+/** The input of `allLogsStream`. */
+export interface AllLogsStreamRequest {
+  /**
+   * Only this organization's, by its id; `none`: only the server's own,
+   * no organization's. Absent: every one.
+   */
+  org?: string;
+  /** Only entries of this network, `chain/name` (`bitcoin/regtest`). */
+  network?: string;
+  /** Only entries of this job. */
+  job_id?: number;
+  /** Only entries of this wallet, its id (`{chain}.{network}.{address}`). */
+  wallet_id?: string;
+  /** Only entries of this transaction, its id (`{chain}.{network}.{txid}`). */
+  transaction_id?: string;
+  /** Only entries of this trigger, its id. */
+  trigger_id?: string;
+  /** Only entries of this market, its name (`binance`). */
+  market?: string;
+  /**
+   * Only entries at this level or more severe: `error`, `warn`, `info`,
+   * `debug` or `trace`.
+   */
+  level?: string;
+  /** With `level`: only entries at exactly that level. */
+  only?: boolean;
+  /** Only entries of these events, comma-separated (`rpc.http,index.leg`). */
+  target?: string;
+  /** Only entries from before this Unix ms. */
+  before?: number;
+  /** Only entries from this Unix ms on; a page then lists oldest first. */
+  after?: number;
+  /**
+   * The last event `id` read: every entry after it first, then the new
+   * ones; absent, the new ones alone.
+   */
+  cursor?: string;
+}
+
+/**
+ * Stream every organization's new log entries. `GET /api/logs/stream`
+ *
+ * As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.
+ */
+export function allLogsStream(
+  streamer: Streamer,
+  request: AllLogsStreamRequest = {},
+  signal?: AbortSignal,
+): EventStream<RawEvent> {
+  return streamer.stream<RawEvent>(allLogsStreamOperation, request, signal);
+}
+
+/** `GET /api/logs/messages`. */
+export const logMessagesListOperation: Operation = {
+  id: "log_messages_list",
+  method: "GET",
+  path: "/api/logs/messages",
+  templates: [],
+};
+
+/** The input of `logMessagesList`. */
+export type LogMessagesListRequest = Record<string, never>;
+
+/** The output of `logMessagesList`. */
+export type LogMessagesListResponse = LogMessages;
+
+/**
+ * List the log message templates. `GET /api/logs/messages`
+ *
+ * Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.
+ */
+export function logMessagesList(
+  client: Client,
+  request: LogMessagesListRequest = {},
+  signal?: AbortSignal,
+): Promise<LogMessagesListResponse> {
+  return client.send<LogMessagesListResponse>(
+    logMessagesListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/org/logs/targets`. */
+export const logTargetsListOperation: Operation = {
+  id: "log_targets_list",
+  method: "GET",
+  path: "/api/org/logs/targets",
+  templates: ["com.hashinbox.org.logs:read"],
+};
+
+/** The input of `logTargetsList`. */
+export type LogTargetsListRequest = Record<string, never>;
+
+/** The output of `logTargetsList`. */
+export type LogTargetsListResponse = LogTargets;
+
+/**
+ * List the logged events. `GET /api/org/logs/targets`
+ *
+ * Every event (`target`) a kept entry has, each once, in order: the values the `target` filter of the log lists and the stream takes.
+ */
+export function logTargetsList(
+  client: Client,
+  request: LogTargetsListRequest = {},
+  signal?: AbortSignal,
+): Promise<LogTargetsListResponse> {
+  return client.send<LogTargetsListResponse>(
+    logTargetsListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/org/logs`. */
+export const logsListOperation: Operation = {
+  id: "logs_list",
+  method: "GET",
+  path: "/api/org/logs",
+  query: [
+    "network",
+    "job_id",
+    "wallet_id",
+    "transaction_id",
+    "trigger_id",
+    "market",
+    "level",
+    "only",
+    "target",
+    "before",
+    "after",
+    "cursor",
+    "limit",
+  ],
+  templates: ["com.hashinbox.org.logs:read"],
 };
 
 /** The input of `logsList`. */
@@ -824,9 +1238,9 @@ export interface LogsListRequest {
 export type LogsListResponse = LogList;
 
 /**
- * List the kept log entries. `GET /v1/logs`
+ * List the kept log entries. `GET /api/org/logs`
  *
- * The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
+ * The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
  */
 export function logsList(
   client: Client,
@@ -836,11 +1250,11 @@ export function logsList(
   return client.send<LogsListResponse>(logsListOperation, request, signal);
 }
 
-/** `GET /v1/logs/stream`. */
+/** `GET /api/org/logs/stream`. */
 export const logsStreamOperation: Operation = {
   id: "logs_stream",
   method: "GET",
-  path: "/v1/logs/stream",
+  path: "/api/org/logs/stream",
   query: [
     "network",
     "job_id",
@@ -855,7 +1269,7 @@ export const logsStreamOperation: Operation = {
     "after",
     "cursor",
   ],
-  templates: ["com.hashinbox.logs:read"],
+  templates: ["com.hashinbox.org.logs:read"],
 };
 
 /** The input of `logsStream`. */
@@ -893,7 +1307,7 @@ export interface LogsStreamRequest {
 }
 
 /**
- * Stream new log entries. `GET /v1/logs/stream`
+ * Stream new log entries. `GET /api/org/logs/stream`
  *
  * `text/event-stream` of every entry kept from now on that the filters read (those of the list): one event per entry, its `data` a `LogEntry`, its `id` the entry's. A reader too slow for the feed gets `event: missed` with `{"missed": n}`, then the entries after. Comments keep the connection alive. After the stream window (15 s) the answer ends with `event: close`: ask again with the last `id` as `cursor` and every entry since is sent first, none twice.
  */
@@ -905,18 +1319,18 @@ export function logsStream(
   return streamer.stream<RawEvent>(logsStreamOperation, request, signal);
 }
 
-/** `GET /v1/markets/{name}/candles`. */
+/** `GET /api/markets/{name}/candles`. */
 export const marketCandlesListOperation: Operation = {
   id: "market_candles_list",
   method: "GET",
-  path: "/v1/markets/{name}/candles",
+  path: "/api/markets/{name}/candles",
   query: ["asset", "after"],
   templates: [],
 };
 
 /** The input of `marketCandlesList`. */
 export interface MarketCandlesListRequest {
-  /** Its name, as `GET /v1/markets` lists it. */
+  /** Its name, as `GET /api/markets` lists it. */
   name: string;
   /** The asset's ticker (`BTC`). */
   asset: string;
@@ -931,7 +1345,7 @@ export interface MarketCandlesListRequest {
 export type MarketCandlesListResponse = MarketCandles;
 
 /**
- * List a market's hourly candles of an asset. `GET /v1/markets/{name}/candles`
+ * List a market's hourly candles of an asset. `GET /api/markets/{name}/candles`
  *
  * The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.
  */
@@ -947,17 +1361,17 @@ export function marketCandlesList(
   );
 }
 
-/** `PATCH /v1/markets/{name}`. */
+/** `PATCH /api/markets/{name}`. */
 export const marketUpdateOperation: Operation = {
   id: "market_update",
   method: "PATCH",
-  path: "/v1/markets/{name}",
+  path: "/api/markets/{name}",
   templates: ["com.hashinbox.markets"],
 };
 
 /** The input of `marketUpdate`. */
 export interface MarketUpdateRequest {
-  /** Its name, as `GET /v1/markets` lists it. */
+  /** Its name, as `GET /api/markets` lists it. */
   name: string;
   body: SetMarketRequest;
 }
@@ -966,7 +1380,7 @@ export interface MarketUpdateRequest {
 export type MarketUpdateResponse = MarketListing;
 
 /**
- * Turn a market's feed on or off. `PATCH /v1/markets/{name}`
+ * Turn a market's feed on or off. `PATCH /api/markets/{name}`
  *
  * Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).
  */
@@ -982,11 +1396,11 @@ export function marketUpdate(
   );
 }
 
-/** `GET /v1/markets`. */
+/** `GET /api/markets`. */
 export const marketsListOperation: Operation = {
   id: "markets_list",
   method: "GET",
-  path: "/v1/markets",
+  path: "/api/markets",
   templates: [],
 };
 
@@ -997,7 +1411,7 @@ export type MarketsListRequest = Record<string, never>;
 export type MarketsListResponse = MarketList;
 
 /**
- * List the markets and the latest prices. `GET /v1/markets`
+ * List the markets and the latest prices. `GET /api/markets`
  *
  * Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.
  */
@@ -1013,12 +1427,12 @@ export function marketsList(
   );
 }
 
-/** `POST /v1/networks/endpoints`. */
+/** `POST /api/org/networks/endpoints`. */
 export const endpointsCreateOperation: Operation = {
   id: "endpoints_create",
   method: "POST",
-  path: "/v1/networks/endpoints",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/endpoints",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `endpointsCreate`. */
@@ -1030,7 +1444,7 @@ export interface EndpointsCreateRequest {
 export type EndpointsCreateResponse = NetworkEndpointsChanged;
 
 /**
- * Add RPC nodes to one or more networks. `POST /v1/networks/endpoints`
+ * Add RPC nodes to one or more networks. `POST /api/org/networks/endpoints`
  *
  * Appends each node after its network's current ones, stores every changed list in one write (all or none), then sends every later call of those networks to their new lists. A provider's nodes for several networks are added at once this way.
  */
@@ -1046,19 +1460,19 @@ export function endpointsCreate(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/blocks/{position}`. */
+/** `GET /api/org/networks/{chain}/{network}/blocks/{position}`. */
 export const networkBlockGetOperation: Operation = {
   id: "network_block_get",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/blocks/{position}",
-  templates: ["com.hashinbox.networks:read"],
+  path: "/api/org/networks/{chain}/{network}/blocks/{position}",
+  templates: ["com.hashinbox.org.networks:read"],
 };
 
 /** The input of `networkBlockGet`. */
 export interface NetworkBlockGetRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   /** Native position (height or slot). */
   position: number;
@@ -1067,7 +1481,7 @@ export interface NetworkBlockGetRequest {
 /** The output of `networkBlockGet`. */
 export type NetworkBlockGetResponse = Block;
 
-/** Read one kept block of a network. `GET /v1/networks/{chain}/{network}/blocks/{position}` */
+/** Read one kept block of a network. `GET /api/org/networks/{chain}/{network}/blocks/{position}` */
 export function networkBlockGet(
   client: Client,
   request: NetworkBlockGetRequest,
@@ -1080,20 +1494,20 @@ export function networkBlockGet(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`. */
+/** `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`. */
 export const networkBlockTransactionsListOperation: Operation = {
   id: "network_block_transactions_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/blocks/{position}/transactions",
+  path: "/api/org/networks/{chain}/{network}/blocks/{position}/transactions",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.networks.transactions:read"],
+  templates: ["com.hashinbox.org.networks.transactions:read"],
 };
 
 /** The input of `networkBlockTransactionsList`. */
 export interface NetworkBlockTransactionsListRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   /** Native position (height or slot). */
   position: number;
@@ -1106,7 +1520,7 @@ export interface NetworkBlockTransactionsListRequest {
 /** The output of `networkBlockTransactionsList`. */
 export type NetworkBlockTransactionsListResponse = BlockTransactions;
 
-/** List a live block's kept transactions. `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions` */
+/** List a live block's kept transactions. `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions` */
 export function networkBlockTransactionsList(
   client: Client,
   request: NetworkBlockTransactionsListRequest,
@@ -1119,20 +1533,20 @@ export function networkBlockTransactionsList(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/blocks`. */
+/** `GET /api/org/networks/{chain}/{network}/blocks`. */
 export const networkBlocksListOperation: Operation = {
   id: "network_blocks_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/blocks",
+  path: "/api/org/networks/{chain}/{network}/blocks",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.networks:read"],
+  templates: ["com.hashinbox.org.networks:read"],
 };
 
 /** The input of `networkBlocksList`. */
 export interface NetworkBlocksListRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   /** `next_cursor` of the previous page; absent for the first page. */
   cursor?: string;
@@ -1144,7 +1558,7 @@ export interface NetworkBlocksListRequest {
 export type NetworkBlocksListResponse = BlockList;
 
 /**
- * List a network's last kept blocks. `GET /v1/networks/{chain}/{network}/blocks`
+ * List a network's last kept blocks. `GET /api/org/networks/{chain}/{network}/blocks`
  *
  * Live kept blocks, latest first, a page at a time.
  */
@@ -1160,12 +1574,12 @@ export function networkBlocksList(
   );
 }
 
-/** `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`. */
+/** `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`. */
 export const networkEndpointDeleteOperation: Operation = {
   id: "network_endpoint_delete",
   method: "DELETE",
-  path: "/v1/networks/{chain}/{network}/endpoints/{id}",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/{chain}/{network}/endpoints/{id}",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `networkEndpointDelete`. */
@@ -1180,7 +1594,7 @@ export interface NetworkEndpointDeleteRequest {
 export type NetworkEndpointDeleteResponse = NetworkEndpoints;
 
 /**
- * Remove one RPC node of a network. `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`
+ * Remove one RPC node of a network. `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`
  *
  * Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
  */
@@ -1196,13 +1610,13 @@ export function networkEndpointDelete(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`. */
+/** `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`. */
 export const networkEndpointFailuresListOperation: Operation = {
   id: "network_endpoint_failures_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/endpoints/{id}/failures",
+  path: "/api/org/networks/{chain}/{network}/endpoints/{id}/failures",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.networks.endpoints:read"],
+  templates: ["com.hashinbox.org.networks.endpoints:read"],
 };
 
 /** The input of `networkEndpointFailuresList`. */
@@ -1221,7 +1635,7 @@ export interface NetworkEndpointFailuresListRequest {
 export type NetworkEndpointFailuresListResponse = RpcNodeFailureList;
 
 /**
- * List what disabled or enabled one RPC node. `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`
+ * List what disabled or enabled one RPC node. `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`
  *
  * Every failure of the node it cannot recover from (which disabled it: `http_401`, `http_403`, `http_404`, `wrong_chain`, ...) and every disable or enable by hand (`manual`, `enabled`), newest first, a page at a time: when, the kind and why. The newest is its state. A failure it may recover from (a rate limit, a timeout) is in the logs (`rpc.http`).
  */
@@ -1237,12 +1651,12 @@ export function networkEndpointFailuresList(
   );
 }
 
-/** `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`. */
+/** `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`. */
 export const networkEndpointStateUpdateOperation: Operation = {
   id: "network_endpoint_state_update",
   method: "PUT",
-  path: "/v1/networks/{chain}/{network}/endpoints/{id}/state",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/{chain}/{network}/endpoints/{id}/state",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `networkEndpointStateUpdate`. */
@@ -1258,7 +1672,7 @@ export interface NetworkEndpointStateUpdateRequest {
 export type NetworkEndpointStateUpdateResponse = NetworkEndpoints;
 
 /**
- * Enable or disable one RPC node of a network. `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`
+ * Enable or disable one RPC node of a network. `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`
  *
  * Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
  */
@@ -1274,19 +1688,19 @@ export function networkEndpointStateUpdate(
   );
 }
 
-/** `POST /v1/networks/{chain}/{network}/endpoints/test`. */
+/** `POST /api/org/networks/{chain}/{network}/endpoints/test`. */
 export const networkEndpointTestOperation: Operation = {
   id: "network_endpoint_test",
   method: "POST",
-  path: "/v1/networks/{chain}/{network}/endpoints/test",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/{chain}/{network}/endpoints/test",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `networkEndpointTest`. */
 export interface NetworkEndpointTestRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   body: RpcNodeTest;
 }
@@ -1295,7 +1709,7 @@ export interface NetworkEndpointTestRequest {
 export type NetworkEndpointTestResponse = RpcNodeInfo;
 
 /**
- * Test an RPC node against a network, without adding it. `POST /v1/networks/{chain}/{network}/endpoints/test`
+ * Test an RPC node against a network, without adding it. `POST /api/org/networks/{chain}/{network}/endpoints/test`
  *
  * Asks the node its chain and tip once, as adding it would, and answers them; nothing is stored. A node that fails, or serves another chain, is refused with why (its chain id said).
  */
@@ -1311,19 +1725,19 @@ export function networkEndpointTest(
   );
 }
 
-/** `POST /v1/networks/{chain}/{network}/endpoints`. */
+/** `POST /api/org/networks/{chain}/{network}/endpoints`. */
 export const networkEndpointsCreateOperation: Operation = {
   id: "network_endpoints_create",
   method: "POST",
-  path: "/v1/networks/{chain}/{network}/endpoints",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `networkEndpointsCreate`. */
 export interface NetworkEndpointsCreateRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   body: RpcNodes;
 }
@@ -1332,7 +1746,7 @@ export interface NetworkEndpointsCreateRequest {
 export type NetworkEndpointsCreateResponse = NetworkEndpoints;
 
 /**
- * Add RPC nodes to a network. `POST /v1/networks/{chain}/{network}/endpoints`
+ * Add RPC nodes to a network. `POST /api/org/networks/{chain}/{network}/endpoints`
  *
  * Appends the nodes after the network's current ones, stores the list, then sends every later call of the network to it.
  */
@@ -1348,19 +1762,19 @@ export function networkEndpointsCreate(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/endpoints`. */
+/** `GET /api/org/networks/{chain}/{network}/endpoints`. */
 export const networkEndpointsListOperation: Operation = {
   id: "network_endpoints_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/endpoints",
-  templates: ["com.hashinbox.networks.endpoints:read"],
+  path: "/api/org/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.org.networks.endpoints:read"],
 };
 
 /** The input of `networkEndpointsList`. */
 export interface NetworkEndpointsListRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
 }
 
@@ -1368,7 +1782,7 @@ export interface NetworkEndpointsListRequest {
 export type NetworkEndpointsListResponse = NetworkEndpoints;
 
 /**
- * List a network's RPC nodes. `GET /v1/networks/{chain}/{network}/endpoints`
+ * List a network's RPC nodes. `GET /api/org/networks/{chain}/{network}/endpoints`
  *
  * Its stored nodes in stored order: each one's id, URL (as `PUT` takes it) and position, its calls (`stats`, each written as it finishes) and, while disabled, the record that disabled it (`disabled`: its kind and why; null: enabled).
  */
@@ -1384,19 +1798,19 @@ export function networkEndpointsList(
   );
 }
 
-/** `PUT /v1/networks/{chain}/{network}/endpoints`. */
+/** `PUT /api/org/networks/{chain}/{network}/endpoints`. */
 export const networkEndpointsReplaceOperation: Operation = {
   id: "network_endpoints_replace",
   method: "PUT",
-  path: "/v1/networks/{chain}/{network}/endpoints",
-  templates: ["com.hashinbox.networks.endpoints"],
+  path: "/api/org/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.org.networks.endpoints"],
 };
 
 /** The input of `networkEndpointsReplace`. */
 export interface NetworkEndpointsReplaceRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   body: RpcNodes;
 }
@@ -1405,7 +1819,7 @@ export interface NetworkEndpointsReplaceRequest {
 export type NetworkEndpointsReplaceResponse = NetworkEndpoints;
 
 /**
- * Replace a network's RPC nodes. `PUT /v1/networks/{chain}/{network}/endpoints`
+ * Replace a network's RPC nodes. `PUT /api/org/networks/{chain}/{network}/endpoints`
  *
  * Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
  */
@@ -1421,19 +1835,19 @@ export function networkEndpointsReplace(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/routes`. */
+/** `GET /api/org/networks/{chain}/{network}/routes`. */
 export const networkRoutesListOperation: Operation = {
   id: "network_routes_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/routes",
-  templates: ["com.hashinbox.networks.routes:read"],
+  path: "/api/org/networks/{chain}/{network}/routes",
+  templates: ["com.hashinbox.org.networks.routes:read"],
 };
 
 /** The input of `networkRoutesList`. */
 export interface NetworkRoutesListRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
 }
 
@@ -1441,7 +1855,7 @@ export interface NetworkRoutesListRequest {
 export type NetworkRoutesListResponse = NetworkRoutes;
 
 /**
- * List a network's routed methods. `GET /v1/networks/{chain}/{network}/routes`
+ * List a network's routed methods. `GET /api/org/networks/{chain}/{network}/routes`
  *
  * Each routed method and the nodes taking turns serving it, round robin. Every other method goes to the network's healthy node with the highest tip.
  */
@@ -1457,19 +1871,19 @@ export function networkRoutesList(
   );
 }
 
-/** `PUT /v1/networks/{chain}/{network}/routes`. */
+/** `PUT /api/org/networks/{chain}/{network}/routes`. */
 export const networkRoutesReplaceOperation: Operation = {
   id: "network_routes_replace",
   method: "PUT",
-  path: "/v1/networks/{chain}/{network}/routes",
-  templates: ["com.hashinbox.networks.routes"],
+  path: "/api/org/networks/{chain}/{network}/routes",
+  templates: ["com.hashinbox.org.networks.routes"],
 };
 
 /** The input of `networkRoutesReplace`. */
 export interface NetworkRoutesReplaceRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   body: RpcRoutes;
 }
@@ -1478,7 +1892,7 @@ export interface NetworkRoutesReplaceRequest {
 export type NetworkRoutesReplaceResponse = NetworkRoutes;
 
 /**
- * Replace a network's routed methods. `PUT /v1/networks/{chain}/{network}/routes`
+ * Replace a network's routed methods. `PUT /api/org/networks/{chain}/{network}/routes`
  *
  * Stores the routes, then sends each routed method round robin over its nodes, and every other method to the healthy node with the highest tip. A routed call failing retryably moves to the next node, then to the network's other nodes. No node is asked.
  */
@@ -1494,20 +1908,20 @@ export function networkRoutesReplace(
   );
 }
 
-/** `GET /v1/networks/{chain}/{network}/transactions`. */
+/** `GET /api/org/networks/{chain}/{network}/transactions`. */
 export const networkTransactionsListOperation: Operation = {
   id: "network_transactions_list",
   method: "GET",
-  path: "/v1/networks/{chain}/{network}/transactions",
+  path: "/api/org/networks/{chain}/{network}/transactions",
   query: ["pending", "cursor", "limit"],
-  templates: ["com.hashinbox.networks.transactions:read"],
+  templates: ["com.hashinbox.org.networks.transactions:read"],
 };
 
 /** The input of `networkTransactionsList`. */
 export interface NetworkTransactionsListRequest {
-  /** Chain name, as `GET /v1/networks` lists it. */
+  /** Chain name, as `GET /api/org/networks` lists it. */
   chain: string;
-  /** Network name, as `GET /v1/networks` lists it. */
+  /** Network name, as `GET /api/org/networks` lists it. */
   network: string;
   /**
    * Only pending ones (true), oldest sent first; otherwise (the default)
@@ -1523,7 +1937,7 @@ export interface NetworkTransactionsListRequest {
 /** The output of `networkTransactionsList`. */
 export type NetworkTransactionsListResponse = NetworkTransactions;
 
-/** List a network's transactions, or only its pending ones. `GET /v1/networks/{chain}/{network}/transactions` */
+/** List a network's transactions, or only its pending ones. `GET /api/org/networks/{chain}/{network}/transactions` */
 export function networkTransactionsList(
   client: Client,
   request: NetworkTransactionsListRequest,
@@ -1536,12 +1950,12 @@ export function networkTransactionsList(
   );
 }
 
-/** `POST /v1/networks`. */
+/** `POST /api/org/networks`. */
 export const networksCreateOperation: Operation = {
   id: "networks_create",
   method: "POST",
-  path: "/v1/networks",
-  templates: ["com.hashinbox.networks"],
+  path: "/api/org/networks",
+  templates: ["com.hashinbox.org.networks"],
 };
 
 /** The input of `networksCreate`. */
@@ -1553,9 +1967,9 @@ export interface NetworksCreateRequest {
 export type NetworksCreateResponse = ConfiguredNetwork;
 
 /**
- * Add a network. `POST /v1/networks`
+ * Add a network. `POST /api/org/networks`
  *
- * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+ * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
  */
 export function networksCreate(
   client: Client,
@@ -1569,12 +1983,12 @@ export function networksCreate(
   );
 }
 
-/** `GET /v1/networks`. */
+/** `GET /api/org/networks`. */
 export const networksListOperation: Operation = {
   id: "networks_list",
   method: "GET",
-  path: "/v1/networks",
-  templates: ["com.hashinbox.networks:read"],
+  path: "/api/org/networks",
+  templates: ["com.hashinbox.org.networks:read"],
 };
 
 /** The input of `networksList`. */
@@ -1584,7 +1998,7 @@ export type NetworksListRequest = Record<string, never>;
 export type NetworksListResponse = NetworkList;
 
 /**
- * List every network, its assets, its RPC nodes, its indexing and its tip. `GET /v1/networks`
+ * List every network, its assets, its RPC nodes, its indexing and its tip. `GET /api/org/networks`
  *
  * Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
  */
@@ -1627,28 +2041,28 @@ export function openapiGet(
   return client.send<OpenapiGetResponse>(openapiGetOperation, request, signal);
 }
 
-/** `PUT /v1/settings/{key}`. */
+/** `PUT /api/org/settings/{key}`. */
 export const settingUpdateOperation: Operation = {
   id: "setting_update",
   method: "PUT",
-  path: "/v1/settings/{key}",
-  templates: ["com.hashinbox.settings", "com.hashinbox.recovery"],
+  path: "/api/org/settings/{key}",
+  templates: ["com.hashinbox.org.settings"],
 };
 
 /** The input of `settingUpdate`. */
 export interface SettingUpdateRequest {
-  /** Its key, as `GET /v1/settings` lists it. */
+  /** Its key, as `GET /api/org/settings` lists it. */
   key: string;
   body: WriteSettingRequest;
 }
 
 /** The output of `settingUpdate`. */
-export type SettingUpdateResponse = Listed;
+export type SettingUpdateResponse = Setting;
 
 /**
- * Write a setting. `PUT /v1/settings/{key}`
+ * Write a setting. `PUT /api/org/settings/{key}`
  *
- * Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
+ * Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.
  */
 export function settingUpdate(
   client: Client,
@@ -1662,12 +2076,12 @@ export function settingUpdate(
   );
 }
 
-/** `GET /v1/settings`. */
+/** `GET /api/org/settings`. */
 export const settingsListOperation: Operation = {
   id: "settings_list",
   method: "GET",
-  path: "/v1/settings",
-  templates: ["com.hashinbox.settings:read"],
+  path: "/api/org/settings",
+  templates: ["com.hashinbox.org.settings:read"],
 };
 
 /** The input of `settingsList`. */
@@ -1677,9 +2091,9 @@ export type SettingsListRequest = Record<string, never>;
 export type SettingsListResponse = SettingList;
 
 /**
- * List the settings. `GET /v1/settings`
+ * List the settings. `GET /api/org/settings`
  *
- * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
+ * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.
  */
 export function settingsList(
   client: Client,
@@ -1693,12 +2107,50 @@ export function settingsList(
   );
 }
 
-/** `GET /v1/stats`. */
+/** `GET /api/stats`. */
+export const allStatsGetOperation: Operation = {
+  id: "all_stats_get",
+  method: "GET",
+  path: "/api/stats",
+  query: ["org"],
+  templates: ["com.hashinbox.stats:read"],
+};
+
+/** The input of `allStatsGet`. */
+export interface AllStatsGetRequest {
+  /**
+   * Only this organization's, by its id; `none`: only the server's own,
+   * no organization's. Absent: every one.
+   */
+  org?: string;
+}
+
+/** The output of `allStatsGet`. */
+export type AllStatsGetResponse = Stats;
+
+/**
+ * Read what the store holds of every organization. `GET /api/stats`
+ *
+ * As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).
+ */
+export function allStatsGet(
+  client: Client,
+  request: AllStatsGetRequest = {},
+  signal?: AbortSignal,
+): Promise<AllStatsGetResponse> {
+  return client.send<AllStatsGetResponse>(
+    allStatsGetOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/org/stats`. */
 export const statsGetOperation: Operation = {
   id: "stats_get",
   method: "GET",
-  path: "/v1/stats",
-  templates: ["com.hashinbox.stats:read"],
+  path: "/api/org/stats",
+  templates: ["com.hashinbox.org.stats:read"],
 };
 
 /** The input of `statsGet`. */
@@ -1708,7 +2160,7 @@ export type StatsGetRequest = Record<string, never>;
 export type StatsGetResponse = Stats;
 
 /**
- * Read what the store holds and its last day. `GET /v1/stats`
+ * Read what the store holds and its last day. `GET /api/org/stats`
  *
  * Counts across every network, and per hour over the last day: blocks and transactions by chain time (up to the newest kept block), jobs and trigger runs by this server's time.
  */
@@ -1720,12 +2172,12 @@ export function statsGet(
   return client.send<StatsGetResponse>(statsGetOperation, request, signal);
 }
 
-/** `POST /v1/wallets/{id}/transactions`. */
+/** `POST /api/org/wallets/{id}/transactions`. */
 export const walletPaymentSendOperation: Operation = {
   id: "wallet_payment_send",
   method: "POST",
-  path: "/v1/wallets/{id}/transactions",
-  templates: ["com.hashinbox.wallets[{id}].transactions"],
+  path: "/api/org/wallets/{id}/transactions",
+  templates: ["com.hashinbox.org.wallets[{id}].transactions"],
 };
 
 /** The input of `walletPaymentSend`. */
@@ -1739,9 +2191,9 @@ export interface WalletPaymentSendRequest {
 export type WalletPaymentSendResponse = SendAccepted;
 
 /**
- * Enqueue a payment from a wallet. `POST /v1/wallets/{id}/transactions`
+ * Enqueue a payment from a wallet. `POST /api/org/wallets/{id}/transactions`
  *
- * Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
+ * Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
  */
 export function walletPaymentSend(
   client: Client,
@@ -1755,13 +2207,13 @@ export function walletPaymentSend(
   );
 }
 
-/** `GET /v1/wallets/tags`. */
+/** `GET /api/org/wallets/tags`. */
 export const tagsListOperation: Operation = {
   id: "tags_list",
   method: "GET",
-  path: "/v1/wallets/tags",
+  path: "/api/org/wallets/tags",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.wallets.tags:read"],
+  templates: ["com.hashinbox.org.wallets.tags:read"],
 };
 
 /** The input of `tagsList`. */
@@ -1775,7 +2227,7 @@ export interface TagsListRequest {
 /** The output of `tagsList`. */
 export type TagsListResponse = TagList;
 
-/** List the tags in use. `GET /v1/wallets/tags` */
+/** List the tags in use. `GET /api/org/wallets/tags` */
 export function tagsList(
   client: Client,
   request: TagsListRequest = {},
@@ -1784,12 +2236,12 @@ export function tagsList(
   return client.send<TagsListResponse>(tagsListOperation, request, signal);
 }
 
-/** `DELETE /v1/triggers/{id}`. */
+/** `DELETE /api/org/triggers/{id}`. */
 export const triggerDeleteOperation: Operation = {
   id: "trigger_delete",
   method: "DELETE",
-  path: "/v1/triggers/{id}",
-  templates: ["com.hashinbox.triggers"],
+  path: "/api/org/triggers/{id}",
+  templates: ["com.hashinbox.org.triggers"],
 };
 
 /** The input of `triggerDelete`. */
@@ -1801,7 +2253,7 @@ export interface TriggerDeleteRequest {
 /** The output of `triggerDelete`. */
 export type TriggerDeleteResponse = void;
 
-/** Delete a trigger and its runs. `DELETE /v1/triggers/{id}` */
+/** Delete a trigger and its runs. `DELETE /api/org/triggers/{id}` */
 export function triggerDelete(
   client: Client,
   request: TriggerDeleteRequest,
@@ -1814,12 +2266,12 @@ export function triggerDelete(
   );
 }
 
-/** `GET /v1/triggers/{id}`. */
+/** `GET /api/org/triggers/{id}`. */
 export const triggerGetOperation: Operation = {
   id: "trigger_get",
   method: "GET",
-  path: "/v1/triggers/{id}",
-  templates: ["com.hashinbox.triggers:read"],
+  path: "/api/org/triggers/{id}",
+  templates: ["com.hashinbox.org.triggers:read"],
 };
 
 /** The input of `triggerGet`. */
@@ -1831,7 +2283,7 @@ export interface TriggerGetRequest {
 /** The output of `triggerGet`. */
 export type TriggerGetResponse = Trigger;
 
-/** Read a trigger. `GET /v1/triggers/{id}` */
+/** Read a trigger. `GET /api/org/triggers/{id}` */
 export function triggerGet(
   client: Client,
   request: TriggerGetRequest,
@@ -1840,12 +2292,12 @@ export function triggerGet(
   return client.send<TriggerGetResponse>(triggerGetOperation, request, signal);
 }
 
-/** `PUT /v1/triggers/{id}`. */
+/** `PUT /api/org/triggers/{id}`. */
 export const triggerReplaceOperation: Operation = {
   id: "trigger_replace",
   method: "PUT",
-  path: "/v1/triggers/{id}",
-  templates: ["com.hashinbox.triggers"],
+  path: "/api/org/triggers/{id}",
+  templates: ["com.hashinbox.org.triggers"],
 };
 
 /** The input of `triggerReplace`. */
@@ -1859,7 +2311,7 @@ export interface TriggerReplaceRequest {
 export type TriggerReplaceResponse = Trigger;
 
 /**
- * Replace a trigger. `PUT /v1/triggers/{id}`
+ * Replace a trigger. `PUT /api/org/triggers/{id}`
  *
  * Replaces everything but its id and creation time; a body `id` is refused. Setting `enabled` to false pauses it.
  */
@@ -1875,13 +2327,13 @@ export function triggerReplace(
   );
 }
 
-/** `GET /v1/triggers/{id}/runs`. */
+/** `GET /api/org/triggers/{id}/runs`. */
 export const triggerRunsListOperation: Operation = {
   id: "trigger_runs_list",
   method: "GET",
-  path: "/v1/triggers/{id}/runs",
+  path: "/api/org/triggers/{id}/runs",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.triggers.runs:read"],
+  templates: ["com.hashinbox.org.triggers.runs:read"],
 };
 
 /** The input of `triggerRunsList`. */
@@ -1897,7 +2349,7 @@ export interface TriggerRunsListRequest {
 /** The output of `triggerRunsList`. */
 export type TriggerRunsListResponse = TriggerRunList;
 
-/** List a trigger's latest runs. `GET /v1/triggers/{id}/runs` */
+/** List a trigger's latest runs. `GET /api/org/triggers/{id}/runs` */
 export function triggerRunsList(
   client: Client,
   request: TriggerRunsListRequest,
@@ -1910,12 +2362,12 @@ export function triggerRunsList(
   );
 }
 
-/** `POST /v1/triggers`. */
+/** `POST /api/org/triggers`. */
 export const triggersCreateOperation: Operation = {
   id: "triggers_create",
   method: "POST",
-  path: "/v1/triggers",
-  templates: ["com.hashinbox.triggers"],
+  path: "/api/org/triggers",
+  templates: ["com.hashinbox.org.triggers"],
 };
 
 /** The input of `triggersCreate`. */
@@ -1927,7 +2379,7 @@ export interface TriggersCreateRequest {
 export type TriggersCreateResponse = TriggerBatchCreated;
 
 /**
- * Create triggers. `POST /v1/triggers`
+ * Create triggers. `POST /api/org/triggers`
  *
  * Stores every trigger or none, all on one configured network, each with an `id` chosen here that never changes: a template of several triggers (gas funding and sweep) never lands half.
  */
@@ -1943,13 +2395,13 @@ export function triggersCreate(
   );
 }
 
-/** `GET /v1/triggers`. */
+/** `GET /api/org/triggers`. */
 export const triggersListOperation: Operation = {
   id: "triggers_list",
   method: "GET",
-  path: "/v1/triggers",
+  path: "/api/org/triggers",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.triggers:read"],
+  templates: ["com.hashinbox.org.triggers:read"],
 };
 
 /** The input of `triggersList`. */
@@ -1963,7 +2415,7 @@ export interface TriggersListRequest {
 /** The output of `triggersList`. */
 export type TriggersListResponse = TriggerList;
 
-/** List triggers. `GET /v1/triggers` */
+/** List triggers. `GET /api/org/triggers` */
 export function triggersList(
   client: Client,
   request: TriggersListRequest = {},
@@ -1976,12 +2428,12 @@ export function triggersList(
   );
 }
 
-/** `PUT /v1/wallets/{id}/tags/{tag}`. */
+/** `PUT /api/org/wallets/{id}/tags/{tag}`. */
 export const walletTagAddOperation: Operation = {
   id: "wallet_tag_add",
   method: "PUT",
-  path: "/v1/wallets/{id}/tags/{tag}",
-  templates: ["com.hashinbox.wallets[{id}].tags"],
+  path: "/api/org/wallets/{id}/tags/{tag}",
+  templates: ["com.hashinbox.org.wallets[{id}].tags"],
 };
 
 /** The input of `walletTagAdd`. */
@@ -1996,7 +2448,7 @@ export interface WalletTagAddRequest {
 export type WalletTagAddResponse = void;
 
 /**
- * Tag a wallet. `PUT /v1/wallets/{id}/tags/{tag}`
+ * Tag a wallet. `PUT /api/org/wallets/{id}/tags/{tag}`
  *
  * Tags the wallet, keyed or watch-only; tagging twice keeps one tag.
  */
@@ -2012,12 +2464,12 @@ export function walletTagAdd(
   );
 }
 
-/** `DELETE /v1/wallets/{id}/tags/{tag}`. */
+/** `DELETE /api/org/wallets/{id}/tags/{tag}`. */
 export const walletTagRemoveOperation: Operation = {
   id: "wallet_tag_remove",
   method: "DELETE",
-  path: "/v1/wallets/{id}/tags/{tag}",
-  templates: ["com.hashinbox.wallets[{id}].tags"],
+  path: "/api/org/wallets/{id}/tags/{tag}",
+  templates: ["com.hashinbox.org.wallets[{id}].tags"],
 };
 
 /** The input of `walletTagRemove`. */
@@ -2032,7 +2484,7 @@ export interface WalletTagRemoveRequest {
 export type WalletTagRemoveResponse = void;
 
 /**
- * Untag a wallet. `DELETE /v1/wallets/{id}/tags/{tag}`
+ * Untag a wallet. `DELETE /api/org/wallets/{id}/tags/{tag}`
  *
  * Removes the tag from the wallet.
  */
@@ -2048,12 +2500,12 @@ export function walletTagRemove(
   );
 }
 
-/** `GET /v1/wallets/{id}`. */
+/** `GET /api/org/wallets/{id}`. */
 export const walletGetOperation: Operation = {
   id: "wallet_get",
   method: "GET",
-  path: "/v1/wallets/{id}",
-  templates: ["com.hashinbox.wallets[{id}]:read"],
+  path: "/api/org/wallets/{id}",
+  templates: ["com.hashinbox.org.wallets[{id}]:read"],
 };
 
 /** The input of `walletGet`. */
@@ -2066,7 +2518,7 @@ export interface WalletGetRequest {
 export type WalletGetResponse = Wallet;
 
 /**
- * Read one wallet's public metadata. `GET /v1/wallets/{id}`
+ * Read one wallet's public metadata. `GET /api/org/wallets/{id}`
  *
  * The wallet's network, canonical address, whether it is keyed, the assets it is indexed in and how far each is; never its key.
  */
@@ -2078,12 +2530,12 @@ export function walletGet(
   return client.send<WalletGetResponse>(walletGetOperation, request, signal);
 }
 
-/** `DELETE /v1/wallets/{id}/indexes/{asset}`. */
+/** `DELETE /api/org/wallets/{id}/indexes/{asset}`. */
 export const walletIndexDeleteOperation: Operation = {
   id: "wallet_index_delete",
   method: "DELETE",
-  path: "/v1/wallets/{id}/indexes/{asset}",
-  templates: ["com.hashinbox.wallets[{id}].indexes"],
+  path: "/api/org/wallets/{id}/indexes/{asset}",
+  templates: ["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /** The input of `walletIndexDelete`. */
@@ -2098,7 +2550,7 @@ export interface WalletIndexDeleteRequest {
 export type WalletIndexDeleteResponse = void;
 
 /**
- * Stop indexing a wallet in an asset. `DELETE /v1/wallets/{id}/indexes/{asset}`
+ * Stop indexing a wallet in an asset. `DELETE /api/org/wallets/{id}/indexes/{asset}`
  *
  * Forgets the index and its progress: its balance and history are no longer read. Creating it again starts from its new start.
  */
@@ -2114,13 +2566,13 @@ export function walletIndexDelete(
   );
 }
 
-/** `GET /v1/wallets/{id}/indexes/{asset}/legs`. */
+/** `GET /api/org/wallets/{id}/indexes/{asset}/legs`. */
 export const walletIndexLegsListOperation: Operation = {
   id: "wallet_index_legs_list",
   method: "GET",
-  path: "/v1/wallets/{id}/indexes/{asset}/legs",
+  path: "/api/org/wallets/{id}/indexes/{asset}/legs",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.wallets[{id}].indexes:read"],
+  templates: ["com.hashinbox.org.wallets[{id}].indexes:read"],
 };
 
 /** The input of `walletIndexLegsList`. */
@@ -2139,7 +2591,7 @@ export interface WalletIndexLegsListRequest {
 export type WalletIndexLegsListResponse = LegPage;
 
 /**
- * List an index's mined legs. `GET /v1/wallets/{id}/indexes/{asset}/legs`
+ * List an index's mined legs. `GET /api/org/wallets/{id}/indexes/{asset}/legs`
  *
  * The index's legs in live blocks, latest first, each with the balance right after it. Its pending legs are on the index itself.
  */
@@ -2155,12 +2607,12 @@ export function walletIndexLegsList(
   );
 }
 
-/** `POST /v1/wallets/{id}/indexes/{asset}/reconcile`. */
+/** `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`. */
 export const walletIndexReconcileOperation: Operation = {
   id: "wallet_index_reconcile",
   method: "POST",
-  path: "/v1/wallets/{id}/indexes/{asset}/reconcile",
-  templates: ["com.hashinbox.wallets[{id}].indexes"],
+  path: "/api/org/wallets/{id}/indexes/{asset}/reconcile",
+  templates: ["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /** The input of `walletIndexReconcile`. */
@@ -2175,7 +2627,7 @@ export interface WalletIndexReconcileRequest {
 export type WalletIndexReconcileResponse = WalletIndex;
 
 /**
- * Reconcile a wallet's index with the chain's balance. `POST /v1/wallets/{id}/indexes/{asset}/reconcile`
+ * Reconcile a wallet's index with the chain's balance. `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`
  *
  * Deletes the index's mined legs above the chain's final block and unsets its progress: its balances read null until the next indexing step reads the chain's balance at a final block, appends one `adjustment` leg of the difference and reads on from there. Pending legs stay. Corrects what indexing cannot see, such as ether a contract sent. Only on chains that read balances (Solana, Ethereum).
  */
@@ -2191,12 +2643,12 @@ export function walletIndexReconcile(
   );
 }
 
-/** `PATCH /v1/wallets/{id}/indexes/{asset}`. */
+/** `PATCH /api/org/wallets/{id}/indexes/{asset}`. */
 export const walletIndexUpdateOperation: Operation = {
   id: "wallet_index_update",
   method: "PATCH",
-  path: "/v1/wallets/{id}/indexes/{asset}",
-  templates: ["com.hashinbox.wallets[{id}].indexes"],
+  path: "/api/org/wallets/{id}/indexes/{asset}",
+  templates: ["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /** The input of `walletIndexUpdate`. */
@@ -2212,7 +2664,7 @@ export interface WalletIndexUpdateRequest {
 export type WalletIndexUpdateResponse = WalletIndex;
 
 /**
- * Pause or resume a wallet's index. `PATCH /v1/wallets/{id}/indexes/{asset}`
+ * Pause or resume a wallet's index. `PATCH /api/org/wallets/{id}/indexes/{asset}`
  *
  * `paused`: skipped, no facts kept for blocks while paused; what is kept stays. `indexing`: from `paused` or `no_data` (clearing its reason), it continues from its last indexed block, backfilling what it missed. On a chain that reads balances (Solana, Ethereum) one left behind the chain's final block is not read back: its balance is read there and one `adjustment` leg closes the gap.
  */
@@ -2228,12 +2680,12 @@ export function walletIndexUpdate(
   );
 }
 
-/** `POST /v1/wallets/{id}/indexes`. */
+/** `POST /api/org/wallets/{id}/indexes`. */
 export const walletIndexesCreateOperation: Operation = {
   id: "wallet_indexes_create",
   method: "POST",
-  path: "/v1/wallets/{id}/indexes",
-  templates: ["com.hashinbox.wallets[{id}].indexes"],
+  path: "/api/org/wallets/{id}/indexes",
+  templates: ["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /** The input of `walletIndexesCreate`. */
@@ -2247,7 +2699,7 @@ export interface WalletIndexesCreateRequest {
 export type WalletIndexesCreateResponse = WalletIndex;
 
 /**
- * Index a wallet in an asset. `POST /v1/wallets/{id}/indexes`
+ * Index a wallet in an asset. `POST /api/org/wallets/{id}/indexes`
  *
  * Indexes the wallet in `asset` from `start` (absent: the chain's tip), at once (the network's next indexing step picks it). An asset already indexed keeps its first start (200). A `start` above the chain's tip, or below it less the network's `max_depth`, is refused (400). On a chain that reads balances (Solana, Ethereum) the index starts at the chain's final block whatever `start` says (kept as `requested_from`): its balances are null until the chain's balance read there opens it with an `adjustment` leg. A start the node no longer serves moves forward to the first block it serves before indexing begins.
  */
@@ -2263,12 +2715,12 @@ export function walletIndexesCreate(
   );
 }
 
-/** `POST /v1/wallets`. */
+/** `POST /api/org/wallets`. */
 export const walletsCreateOperation: Operation = {
   id: "wallets_create",
   method: "POST",
-  path: "/v1/wallets",
-  templates: ["com.hashinbox.wallets"],
+  path: "/api/org/wallets",
+  templates: ["com.hashinbox.org.wallets"],
 };
 
 /** The input of `walletsCreate`. */
@@ -2280,9 +2732,9 @@ export interface WalletsCreateRequest {
 export type WalletsCreateResponse = Wallet;
 
 /**
- * Import a wallet's key, watch an address, or generate a wallet, in one configured network. `POST /v1/wallets`
+ * Import a wallet's key, watch an address, or generate a wallet, in one configured network. `POST /api/org/wallets`
  *
- * With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
+ * With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
  */
 export function walletsCreate(
   client: Client,
@@ -2296,13 +2748,13 @@ export function walletsCreate(
   );
 }
 
-/** `GET /v1/wallets`. */
+/** `GET /api/org/wallets`. */
 export const walletsListOperation: Operation = {
   id: "wallets_list",
   method: "GET",
-  path: "/v1/wallets",
+  path: "/api/org/wallets",
   query: ["cursor", "limit"],
-  templates: ["com.hashinbox.wallets:read"],
+  templates: ["com.hashinbox.org.wallets:read"],
 };
 
 /** The input of `walletsList`. */
@@ -2317,7 +2769,7 @@ export interface WalletsListRequest {
 export type WalletsListResponse = WalletList;
 
 /**
- * List the wallets. `GET /v1/wallets`
+ * List the wallets. `GET /api/org/wallets`
  *
  * Keyed wallets and watched addresses, a page in wallet ID order, each with its tags and its indexes: their balances (exact atomic units), progress and legs. A caller granted only some wallets reads each by its ID.
  */

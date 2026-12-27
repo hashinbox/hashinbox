@@ -5,18 +5,7 @@
 use std::{env, error::Error, net::SocketAddr};
 
 use error::{Context as _, Kind, Wrap as _, bail, ensure};
-
-use tracing::{Level, Metadata, Subscriber, level_filters::LevelFilter};
-use tracing_subscriber::{
-    EnvFilter, Layer,
-    filter::{FilterExt as _, filter_fn},
-    layer::SubscriberExt as _,
-};
-
-use crate::{
-    db::Db,
-    usecase::logs::{DbLayer, Feed, Line},
-};
+use tracing::level_filters::LevelFilter;
 
 /// This build's version: `HASHINBOX_VERSION` at build time, else
 /// `git describe --tags --always --dirty`, else the crate version (`build.rs`).
@@ -28,32 +17,31 @@ pub(crate) type AnyError = Box<dyn Error + Send + Sync>;
 #[derive(clap::Parser)]
 #[command(
     name = "hashinbox",
-    version = VERSION,
-    args_conflicts_with_subcommands = true
+    version = VERSION
 )]
 pub(crate) struct Cli {
-    /// Print the OpenAPI document instead of serving, so a typed client can
-    /// be generated without a node, a database, or a bound port.
-    #[arg(long)]
-    pub(crate) openapi: bool,
     #[command(subcommand)]
-    pub(crate) command: Option<Command>,
+    pub(crate) command: Command,
 }
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Run the server; an empty database gets its schema first.
+    /// Run the server on a database `migration` made.
     Serve(Serve),
-    /// Create the schema in an empty database and exit.
+    /// Create the schema in the database and exit; once, before `serve`.
     Migration(Storage),
+    /// Print the OpenAPI document and exit, so a typed client can be
+    /// generated without a node, a database, or a bound port.
+    Openapi,
 }
 
 /// The database.
 #[derive(clap::Args)]
 pub(crate) struct Storage {
-    /// The URL of this build's database. SQLite: `sqlite://folder/file.db`
-    /// against the working directory, `sqlite:///folder/file.db` from the
-    /// root. Postgres: `postgres://user:password@host/database`.
+    /// The Postgres database's URL: `postgres://user:password@host/database`.
+    /// With `?embedded=folder` this process runs that Postgres, kept in the
+    /// folder. Its parameters `max_size` and `wait_timeout_ms` set the
+    /// connection pool.
     #[arg(
         long,
         env = "HASHINBOX_DB",
@@ -64,20 +52,18 @@ pub(crate) struct Storage {
 }
 
 /// The database when none is given.
-const DB: &str = dsql::choose!(
-    [sqlite] => "sqlite://.data/hashinbox.db",
-    [pg] => "postgres://localhost/hashinbox",
-);
+const DB: &str = "postgres://localhost/hashinbox?embedded=.data/postgres";
 
 impl Storage {
     /// The database's URL.
     ///
     /// # Errors
     ///
-    /// When it is none; said without its text, which may hold a password.
+    /// When it is no Postgres database's; said without its text, which may hold a password
+    /// (clap's own parser would print it).
     pub(crate) fn url(&self) -> error::Result<dsql::Url> {
-        (self.db.parse::<dsql::Url>())
-            .wrap(Kind::InvalidArgument)
+        dsql::Url::parse(&self.db)
+            .and_then(|url| url.validate().map(|()| url))
             .with_context(|| format!("--db (HASHINBOX_DB) must be a URL, as {DB}"))
     }
 }
@@ -94,20 +80,27 @@ pub(crate) struct Serve {
     /// accepted.
     #[arg(long, env = "HASHINBOX_TLS_TERMINATED_UPSTREAM")]
     tls_terminated_upstream: bool,
+    /// Many organizations, each at its own subdomain of this domain
+    /// (`example.com`): a request names its own with `X-Org`, which the proxy
+    /// in front sets, and one login opens all of a user's. Without it there
+    /// is one, `default`.
+    #[arg(long, env = "HASHINBOX_MULTITENANT", value_name = "DOMAIN")]
+    pub(crate) multitenant: Option<String>,
     /// The least severe event logged: off, error, warn, info, debug or
     /// trace.
     #[arg(long, env = "HASHINBOX_LOG_LEVEL", default_value = "info")]
-    log_level: LevelFilter,
+    pub(crate) log_level: LevelFilter,
     /// One event's own level, `TARGET=LEVEL` (`rpc.http=debug`); repeatable.
     #[arg(long = "log", value_parser = target_level)]
-    log: Vec<(String, LevelFilter)>,
+    pub(crate) log: Vec<(String, LevelFilter)>,
     /// One event's level in the `log` table, `TARGET=LEVEL`; repeatable.
     /// The rest are kept from `debug`; a failed or broken `rpc.http.*` always is.
     #[arg(long = "log-db", value_parser = target_level)]
-    log_db: Vec<(String, LevelFilter)>,
+    pub(crate) log_db: Vec<(String, LevelFilter)>,
     /// A preset for an empty database: inline JSON (starting with `{`) or
-    /// a JSON file's path, `{"root": {email, name, password}, "settings":
-    /// {key: value}}`. Not read once a user exists.
+    /// a JSON file's path, `{"root": {email, name, password,
+    /// recovery_passphrase}, "settings": {key: value}}`, the passphrase
+    /// optional. Not read once a user exists.
     #[arg(long = "config", env = "HASHINBOX_CONFIG", hide_env_values = true)]
     pub(crate) bootstrap: Option<String>,
 }
@@ -124,107 +117,47 @@ fn target_level(text: &str) -> error::Result<(String, LevelFilter)> {
     Ok((target.to_owned(), level))
 }
 
-/// An `EnvFilter` at `level`, each of `targets` at its own, every span
-/// let through so each event keeps its context.
-fn filter<S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>>(
-    level: LevelFilter,
-    targets: &[(String, LevelFilter)],
-) -> Result<impl tracing_subscriber::layer::Filter<S> + use<S>, AnyError> {
-    let mut directives = level.to_string();
-    for (target, level) in targets {
-        directives.push_str(&format!(",{target}={level}"));
-    }
-    let env = EnvFilter::builder().parse(directives)?;
-    Ok(env.or(filter_fn(|metadata: &Metadata<'_>| metadata.is_span())))
-}
-
-/// What `migration` logs, as `serve` does by default: lines on stdout.
-pub(crate) fn stdout() -> impl Subscriber {
-    let lines = tracing_subscriber::fmt::layer().event_format(Line);
-    tracing_subscriber::registry().with(lines.with_filter(LevelFilter::INFO))
-}
-
 impl Serve {
-    /// Where the browser page sends its API calls, from `HASHINBOX_UI_API_BASE`.
-    /// Unset or empty means the page's own origin, which is right whenever
-    /// this server serves the page; set it when a proxy or another origin
-    /// fronts the API.
-    pub(crate) fn api_base() -> Result<String, AnyError> {
-        let base = env::var("HASHINBOX_UI_API_BASE").unwrap_or_default();
-        let base = base.trim().trim_end_matches('/');
-        let absolute = base.starts_with("https://") || base.starts_with("http://");
-        ensure!(
-            base.is_empty() || absolute || base.starts_with('/'),
-            "HASHINBOX_UI_API_BASE must be an http(s) URL or a path starting with /"
-        );
-        Ok(base.to_owned())
-    }
-
-    /// The one subscriber, two layers, each with its own filter: every
-    /// event at `--log-level` (or its `--log` level) as a line on stdout
-    /// ([`Line`]); and every event from `debug` (or its `--log-db` level),
-    /// and every failed or broken `rpc.http.*`, to the `log` table of `db`
-    /// and to `feed` ([`DbLayer`]).
+    /// Refuses a non-loopback `bind` without `--tls-terminated-upstream`,
+    /// and `--multitenant` that is no domain or on an embedded database.
     ///
     /// # Errors
     ///
-    /// A level that does not parse.
-    pub(crate) fn subscriber(
-        &self,
-        db: &Db,
-        feed: Feed,
-    ) -> Result<impl Subscriber + use<>, AnyError> {
-        let stdout = self.stdout()?;
-        let failed_http = filter_fn(|metadata| {
-            [rpc::events::RPC_HTTP_FAILED, rpc::events::RPC_HTTP_BROKEN]
-                .contains(&metadata.target())
-        });
-        // Our events are named (`rpc.http.failed`, `index.step`); a library's are
-        // its module path (`hyper_util::client`): kept from warn only, so
-        // its connection chatter never fills the table.
-        let ours = filter_fn(|metadata| {
-            metadata.is_span()
-                || !metadata.target().contains("::")
-                || *metadata.level() <= Level::WARN
-        });
-        let kept = filter(LevelFilter::DEBUG, &self.log_db)?
-            .and(ours)
-            .or(failed_http);
-        let database = DbLayer::new(db.clone(), feed).with_filter(kept);
-        Ok(tracing_subscriber::registry().with(stdout).with(database))
-    }
-
-    /// [`Serve::subscriber`]'s stdout layer alone: what logs before the
-    /// database, and its `log` table, are open.
-    ///
-    /// # Errors
-    ///
-    /// A level that does not parse.
-    pub(crate) fn stdout_subscriber(&self) -> Result<impl Subscriber + use<>, AnyError> {
-        Ok(tracing_subscriber::registry().with(self.stdout()?))
-    }
-
-    /// Every event at `--log-level` (or its `--log` level) as a line on
-    /// stdout ([`Line`]).
-    fn stdout<S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>>(
-        &self,
-    ) -> Result<impl Layer<S> + use<S>, AnyError> {
-        Ok(tracing_subscriber::fmt::layer()
-            .event_format(Line)
-            .with_writer(std::io::stdout)
-            .with_filter(filter(self.log_level, &self.log)?))
-    }
-
-    /// Refuses a non-loopback `bind` without `--tls-terminated-upstream`.
-    ///
-    /// # Errors
-    ///
-    /// When it is one.
+    /// When it is one, or the database's URL is none.
     pub(crate) fn validate(&self) -> Result<(), AnyError> {
         ensure!(
             self.bind.ip().is_loopback() || self.tls_terminated_upstream,
             "a non-loopback listener requires upstream TLS termination"
         );
+        let Some(domain) = &self.multitenant else {
+            return Ok(());
+        };
+        let known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c);
+        ensure!(
+            domain.contains('.')
+                && domain.chars().all(known)
+                && domain.split('.').all(|label| !label.is_empty()),
+            "--multitenant (HASHINBOX_MULTITENANT) must be a domain, as example.com"
+        );
+        ensure!(
+            self.storage.url()?.embedded()?.is_none(),
+            "--multitenant needs a Postgres of its own, not ?embedded="
+        );
         Ok(())
     }
+}
+
+/// Where the browser page sends its API calls, from `HASHINBOX_UI_API_BASE`.
+/// Unset or empty means the page's own origin, which is right whenever
+/// this server serves the page; set it when a proxy or another origin
+/// fronts the API.
+pub(crate) fn api_base() -> Result<String, AnyError> {
+    let base = env::var("HASHINBOX_UI_API_BASE").unwrap_or_default();
+    let base = base.trim().trim_end_matches('/');
+    let absolute = base.starts_with("https://") || base.starts_with("http://");
+    ensure!(
+        base.is_empty() || absolute || base.starts_with('/'),
+        "HASHINBOX_UI_API_BASE must be an http(s) URL or a path starting with /"
+    );
+    Ok(base.to_owned())
 }

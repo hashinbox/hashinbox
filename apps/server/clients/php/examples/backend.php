@@ -28,10 +28,10 @@ require __DIR__ . '/../vendor/autoload.php';
 
 $secret = Secret::parse((string) getenv('HASHINBOX_KEY_ID'), (string) getenv('HASHINBOX_KEY_SECRET'));
 // The backend's own session (covered by the key's scopes); sign anew before it ends.
-$store = new SessionStore($secret->issue(Scopes::parse('com.hashinbox.wallets'), ttl: 3600));
+$store = new SessionStore($secret->issue(Scopes::parse('com.hashinbox.org.wallets'), ttl: 3600));
 $api = (new HttpClient((string) getenv('HASHINBOX_URL')))->use(Middleware::session($store));
 $body = new CreateWalletRequest(chain: 'ethereum', network: 'mainnet', externalId: 'customer-1');
 $wallet = walletsCreate($api, new WalletsCreateRequest($body));
-$scope = Scope::fill('com.hashinbox.wallets[{id}]:read', ['id' => $wallet->id]);
+$scope = Scope::fill('com.hashinbox.org.wallets[{id}]:read', ['id' => $wallet->id]);
 $token = $secret->issue(Scopes::parse($scope), subject: 'customer-1', ttl: 15 * 60);
 echo $wallet->id, "\n", $token->token, "\n";

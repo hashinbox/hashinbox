@@ -13,7 +13,7 @@ export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export interface Operation {
   id: string;
   method: Method;
-  /** The path template: `/v1/wallets/{id}`. */
+  /** The path template: `/api/org/wallets/{id}`. */
   path: string;
   /** The request's fields that go in the query. */
   query?: readonly string[];

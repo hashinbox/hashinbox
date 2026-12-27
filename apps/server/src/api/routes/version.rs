@@ -1,25 +1,22 @@
-//! `GET /v1/version`: the server's version, what setup still misses, and
-//! its public settings.
+//! `GET /api/version`: the server's version, and what setup still misses.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{Json, extract::State};
 use serde::Serialize;
-use serde_json::Value;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::{
-    api::{AppState, Error},
+    api::{AppState, Error, group::Router},
     config::VERSION,
-    models::setting,
     usecase::users,
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.routes(routes!(read));
 }
 
-/// The server's version, and its public settings.
+/// The server's version.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[schema(as = Version)]
 struct ReadResponse {
@@ -28,18 +25,15 @@ struct ReadResponse {
     /// True on a fresh install (no user yet); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_root: Option<bool>,
-    /// Every public setting's value (its default when never written), by
-    /// key: `{"instance": "hashinbox"}`.
-    settings: BTreeMap<String, Value>,
 }
 
 #[utoipa::path(
     get,
-    path = "/v1/version",
+    path = "/api/version",
     operation_id = "version_get",
     summary = "Read the server's version",
-    description = "Public: the version this server was built as, `missing_root` while no \
-        user exists (`POST /v1/users` creates the root) and every public setting's value. \
+    description = "Public: the version this server was built as, and `missing_root` while \
+        no user exists (`POST /api/org/users` creates the root). \
         A 200 means the server is up and serving.",
     responses(
         (status = 200, description = "The version", body = ReadResponse),
@@ -48,11 +42,12 @@ struct ReadResponse {
     tag = "health"
 )]
 async fn read(State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, Error> {
-    let mut conn = state.db.conn().await?;
-    let root_exists = users::root_exists(&mut conn, &state.root_exists).await?;
+    let exists = dsql::with_conn(&state.db, async |c| {
+        users::root_exists(c, &state.root_exists).await
+    })
+    .await?;
     Ok(Json(ReadResponse {
         version: VERSION.to_owned(),
-        missing_root: (!root_exists).then_some(true),
-        settings: setting::public(&mut conn).await?,
+        missing_root: (!exists).then_some(true),
     }))
 }

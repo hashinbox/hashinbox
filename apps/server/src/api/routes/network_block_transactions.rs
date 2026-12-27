@@ -1,4 +1,4 @@
-//! `/v1/networks/{chain}/{network}/blocks/{position}/transactions`: a live
+//! `/api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a live
 //! block's kept transactions, in block order. Only transactions of indexed
 //! addresses are kept.
 
@@ -10,7 +10,7 @@ use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
 };
 use serde::Serialize;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use diesel::OptionalExtension as _;
 use error::Error;
@@ -20,18 +20,24 @@ use crate::models::Session;
 use super::network_blocks::BlockPath;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     models::{
         block,
+        organization::OrgId,
         transaction::{self, Transaction},
     },
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(list))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+    });
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+/// `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
 /// page of a block's transactions.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = BlockTransactions)]
@@ -46,7 +52,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/blocks/{position}/transactions",
+    path = "/api/org/networks/{chain}/{network}/blocks/{position}/transactions",
     operation_id = "network_block_transactions_list",
     summary = "List a live block's kept transactions",
     params(BlockPath, IndexParams),
@@ -61,12 +67,13 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<BlockPath>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.transactions:read");
+    scope::require!(session, "com.hashinbox.org.networks.transactions:read");
     let Query(index) = index?;
     let (network, position) = path.at()?;
     let page = index.page("transactions")?;
@@ -74,13 +81,13 @@ async fn list(
     // In block order.
     let transactions = dsql::with_conn(&state.db, async |c| {
         dsql::read(c, async |tx| {
-            let Some(block) = block::db::get_by_position(tx, &network, position)
+            let Some(block) = block::db::get_by_position(tx, &org, &network, position)
                 .await
                 .optional()?
             else {
                 return diesel::QueryResult::Ok(None);
             };
-            let page = transaction::db::find_by_block_page(tx, &block.id, page).await?;
+            let page = transaction::db::find_by_block_page(tx, &org, &block.id, page).await?;
             Ok(Some(page))
         })
         .await

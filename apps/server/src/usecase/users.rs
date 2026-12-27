@@ -1,11 +1,12 @@
-//! Users (design 096), what `/v1/users`, `/v1/user` and the bootstrap
-//! share: a user asked for, built (its password hashed) and kept (the root
-//! only while no user exists), whether the root exists (cached once true),
+//! Users (design 096), what `/api/org/users`, `/api/user` and the bootstrap
+//! share: a user asked for, built (its password hashed) and kept, a user
+//! of an organization (the root only while no user exists), whether the root
+//! exists (cached once true), a new password or recovery passphrase saved
 //! and a two-factor code used.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crypto::password;
+use crypto::{mnemonic::Mnemonic, password};
 use dsql::Conn;
 use scope::Scopes;
 
@@ -17,16 +18,22 @@ use super::{
 };
 use crate::{
     auth,
-    models::{User, User2fa, user, user_2fa},
+    db::Db,
+    models::{
+        OrganizationUser, Session, User, User2fa, organization::OrgId, organization_user, user,
+        user_2fa,
+    },
 };
 
-/// A user asked for: `POST /v1/users`.
+/// A user asked for: `POST /api/org/users`.
 pub(crate) struct NewUser {
     pub(crate) email: String,
     pub(crate) name: String,
     /// `None`: no dashboard login.
     pub(crate) password: Option<String>,
-    /// Packed; none when `None` (the root: every scope).
+    /// Its recovery passphrase, 12 BIP39 words; `None`: none.
+    pub(crate) recovery: Option<String>,
+    /// What it may do in the organization, packed; nothing when `None`.
     pub(crate) scopes: Option<Packed>,
 }
 
@@ -43,12 +50,14 @@ impl NewUser {
             email: email.trim().to_owned(),
             name: name.trim().to_owned(),
             password,
+            recovery: None,
             scopes,
         }
     }
 
     /// Checks it, reading nothing: an email with `@`, a name, a password
-    /// of 8 characters at least, scopes this server knows.
+    /// of 8 characters at least, 12 recovery words, scopes of an
+    /// organization.
     ///
     /// # Errors
     ///
@@ -64,11 +73,29 @@ impl NewUser {
         if let Some(password) = &self.password {
             user::check_password(password)?;
         }
+        if let Some(words) = &self.recovery {
+            check_words("recovery_passphrase", words)?;
+        }
         if let Some(scopes) = &self.scopes {
-            auth::unpacked(scopes)?;
+            auth::unpacked_org(scopes)?;
         }
         Ok(())
     }
+}
+
+/// Checks `words`, sent as `field`: 12 BIP39 words, any case and spacing.
+///
+/// # Errors
+///
+/// [`Error::invalid_argument`], naming the field.
+pub(crate) fn check_words(field: &str, words: &str) -> Result<(), Error> {
+    ensure!(
+        Mnemonic::parse(words).is_ok(),
+        InvalidArgument,
+        field = field,
+        "{field} must be 12 BIP39 words"
+    );
+    Ok(())
 }
 
 /// `password`'s argon2id hash, on a blocking thread; the caller checks
@@ -80,54 +107,80 @@ pub(crate) async fn hashed(password: String) -> Result<String, Error> {
         .context("the password hash did not finish")?
 }
 
-/// The user `new` asks for, holding `scopes`, its password hashed.
+/// `words`' argon2id hash in their normal form, what a login checks; the
+/// caller checks them first ([`check_words`]).
+pub(crate) async fn hashed_words(words: &str) -> Result<String, Error> {
+    let words = Mnemonic::parse(words).wrap(Kind::InvalidArgument)?;
+    hashed(words.to_string()).await
+}
+
+/// The user `new` asks for, holding `scopes` everywhere, its password and
+/// words hashed; kept by [`insert`].
 ///
 /// # Errors
 ///
-/// The hash.
+/// The hashes; no randomness.
 pub(crate) async fn user_of(new: NewUser, scopes: Scopes) -> Result<User, Error> {
-    let hash = match new.password {
+    let password = match new.password {
         Some(password) => Some(hashed(password).await?),
         None => None,
     };
-    User::new(new.email, new.name, hash, scopes, now())
+    let recovery = match new.recovery {
+        Some(words) => Some(hashed_words(&words).await?),
+        None => None,
+    };
+    User::new(new.email, new.name, password, recovery, scopes, now())
 }
 
-/// Keeps `user` on `conn` (in the caller's write); already exists when it
-/// is the `root` and a user exists first, or when the email is taken.
+/// Keeps the new `user` on `conn` (in the caller's write) as a user of
+/// `org` with `scopes` there. Already exists when the email is taken: a
+/// person who exists is put in no organization here.
 ///
 /// # Errors
 ///
-/// The store.
+/// [`error::Kind::AlreadyExists`] when the email is taken; the store.
 pub(crate) async fn insert(
     conn: &mut Conn,
     user: &User,
-    root: bool,
-) -> error::Result<Result<(), Error>> {
-    if root && user::db::any(conn).await? {
-        return Ok(Err(Error::already_exists("the root user exists already")));
-    }
+    org: OrgId,
+    scopes: Scopes,
+) -> error::Result<OrganizationUser> {
     match user::db::insert(conn, user).await {
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        )) => return Ok(Err(Error::already_exists("the email is taken"))),
+        )) => bail!(AlreadyExists, "the email is taken"),
         kept => kept?,
     }
-    Ok(Ok(()))
+    let added = OrganizationUser {
+        org_id: org,
+        user_id: user.id.clone(),
+        scopes,
+        disabled_at: None,
+        created_at: user.created_at,
+    };
+    organization_user::db::insert(conn, &added).await?;
+    Ok(added)
 }
 
-/// The root user `new` asks for: every scope, its password hashed; kept
-/// by [`insert`].
+/// Keeps `root`, the first user ([`user_of`] with every scope), as the owner
+/// of `org`, on `conn` (in the caller's write).
 ///
 /// # Errors
 ///
-/// The hash; no randomness.
-pub(crate) async fn root_of(new: NewUser) -> Result<User, Error> {
-    user_of(new, auth::everything()).await
+/// [`error::Kind::AlreadyExists`] when there is a user already; the store.
+pub(crate) async fn insert_root(
+    conn: &mut Conn,
+    root: &User,
+    org: OrgId,
+) -> error::Result<OrganizationUser> {
+    if user::db::any(conn).await? {
+        bail!(AlreadyExists, "the root user exists already");
+    }
+    insert(conn, root, org, auth::organization()).await
 }
 
-/// Whether a user exists: `root_exists` once true, else read (one
+/// Whether there is a user: `root_exists` once true, else read (one
 /// `EXISTS`) and kept in it when true.
 ///
 /// # Errors
@@ -166,4 +219,47 @@ pub(crate) async fn use_code(conn: &mut Conn, user: &User, code: String) -> Resu
         "the code is wrong, or used already"
     );
     Ok(row)
+}
+
+/// What a user signs in with, changed: each the new hash.
+pub(crate) enum Change<'a> {
+    /// A new password.
+    Password(&'a str),
+    /// New recovery words, or none.
+    Recovery(Option<&'a str>),
+}
+
+/// Writes `change` of `session`'s user and, unless it only removes the
+/// words, ends every session of theirs, in one transaction: when (Unix ms).
+/// Read again inside it, so a user disabled or logged out while hashing
+/// changes nothing.
+///
+/// # Errors
+///
+/// Unauthenticated, `session_expired`, when the session is no longer
+/// accepted; the store.
+pub(crate) async fn save(db: &Db, session: &Session, change: Change<'_>) -> Result<i64, Error> {
+    let id = &session.user.id;
+    dsql::with_conn(db, async |c| {
+        dsql::begin(c, async |tx| {
+            let current = user::db::get(tx, id).await.optional()?;
+            ensure!(
+                current.is_some_and(|current| current.accepts(&session.claims)),
+                Unauthenticated,
+                reason = reason::SESSION_EXPIRED,
+                "the session expired or was ended: log in again"
+            );
+            match change {
+                Change::Password(hash) => user::db::update_password_hash(tx, id, hash).await?,
+                Change::Recovery(hash) => user::db::update_recovery_hash(tx, id, hash).await?,
+            };
+            let at = now();
+            if !matches!(change, Change::Recovery(None)) {
+                user::db::invalidate(tx, id, at).await?;
+            }
+            Ok::<_, Error>(at)
+        })
+        .await
+    })
+    .await
 }

@@ -1,4 +1,4 @@
-//! `/v1/networks/{chain}/{network}/blocks`: a network's last kept blocks.
+//! `/api/org/networks/{chain}/{network}/blocks`: a network's last kept blocks.
 
 use dsql::Paged as _;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, Kind, ResultExt as _};
 
@@ -18,17 +18,21 @@ use crate::models::Session;
 use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
-    models::{Block, block, int},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{Block, block, organization::OrgId},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list))
-        .routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+        r.routes(routes!(read));
+    });
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks`: a page of blocks.
+/// `GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = BlockList)]
 struct ListResponse {
@@ -42,7 +46,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/blocks",
+    path = "/api/org/networks/{chain}/{network}/blocks",
     operation_id = "network_blocks_list",
     summary = "List a network's last kept blocks",
     description = "Live kept blocks, latest first, a page at a time.",
@@ -58,21 +62,22 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks:read");
+    scope::require!(session, "com.hashinbox.org.networks:read");
     let Query(index) = index?;
     let page = index.page("blocks")?;
     let limit = page.limit;
     let network = path.network();
     // Not configured here: 404 (`unsupported`), not an empty page.
-    state.container.service(&network)?;
+    state.containers.get(&org).await?.service(&network)?;
     // Live, latest first.
     let blocks = dsql::with_conn(&state.db, async |c| {
-        block::db::find_page(c, &network, page).await
+        block::db::find_page(c, &org, &network, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -85,9 +90,9 @@ async fn list(
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Path)]
 pub(super) struct BlockPath {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     network: String,
     /// Native position (height or slot).
     position: u64,
@@ -97,9 +102,9 @@ impl BlockPath {
     /// The network, when configured (a 404 when not), and the position.
     pub(super) fn at(&self) -> Result<(base::Network, i64), Error> {
         let network = base::Network::new(base::Chain::new(&self.chain), self.network.clone());
-        let position = int(self.position)
+        let position = i64::try_from(self.position)
             .with_kind(Kind::InvalidArgument)
-            .field("position", "above SQLite's integer range")?;
+            .field("position", "above the database's integer range")?;
 
         Ok((network, position))
     }
@@ -107,7 +112,7 @@ impl BlockPath {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/blocks/{position}",
+    path = "/api/org/networks/{chain}/{network}/blocks/{position}",
     operation_id = "network_block_get",
     summary = "Read one kept block of a network",
     params(BlockPath),
@@ -121,14 +126,15 @@ impl BlockPath {
     tag = "networks"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<BlockPath>,
 ) -> Result<Json<Block>, Error> {
-    scope::require!(session, "com.hashinbox.networks:read");
+    scope::require!(session, "com.hashinbox.org.networks:read");
     let (network, position) = path.at()?;
     let found = dsql::with_conn(&state.db, async |c| {
-        block::db::get_by_position(c, &network, position)
+        block::db::get_by_position(c, &org, &network, position)
             .await
             .optional()
     });

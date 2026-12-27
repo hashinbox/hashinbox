@@ -5,7 +5,7 @@ import { shorten } from '@/_components/trim';
 import { mono } from '@/theme';
 import type { Entry } from './entries';
 
-/** Each event's message template, `{key}` filled from the field `key` (`/v1/logs/messages`). */
+/** Each event's message template, `{key}` filled from the field `key` (`/api/logs/messages`). */
 export type Messages = Record<string, string>;
 
 /** The columns of a log row: time, level, event, network, what it is of, summary. */

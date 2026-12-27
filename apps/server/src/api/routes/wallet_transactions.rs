@@ -1,4 +1,4 @@
-//! A send from a wallet (`POST /v1/wallets/{id}/transactions`, one payment,
+//! A send from a wallet (`POST /api/org/wallets/{id}/transactions`, one payment,
 //! a queued job).
 
 use std::sync::Arc;
@@ -10,19 +10,24 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::models::Session;
 
 use crate::{
-    api::AppState,
-    models::wallet::WalletId,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{organization::OrgId, wallet::WalletId},
     usecase::wallets::{self, Transfer},
 };
 use error::Error;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(send))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(send));
+    });
 }
 
 /// The wallet a send is from.
@@ -38,7 +43,7 @@ fn native() -> String {
     "native".to_owned()
 }
 
-/// `POST /v1/wallets/{id}/transactions` body: one payment from the path's
+/// `POST /api/org/wallets/{id}/transactions` body: one payment from the path's
 /// wallet in one asset.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[schema(as = Send)]
@@ -86,19 +91,19 @@ impl From<Fee> for base::FeeLevel {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[schema(as = SendAccepted)]
 struct SendResponse {
-    /// The send job; `GET /v1/jobs/{id}` reports it.
+    /// The send job; `GET /api/org/jobs/{id}` reports it.
     job: String,
 }
 
 #[scope::utoipa(
     post,
-    path = "/v1/wallets/{id}/transactions",
+    path = "/api/org/wallets/{id}/transactions",
     operation_id = "wallet_payment_send",
     summary = "Enqueue a payment from a wallet",
     description = "Enqueues one send job of `asset` from the keyed wallet: one payment, signed \
         as one transaction and broadcast. Several payments are several requests; a wallet's \
         sends run one at a time, in order, and each fails on its own. A 202 response means \
-        queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the \
+        queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the \
         transaction once it is mined, for the assets the wallet is watched in. A watch-only \
         wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of \
         `native`, which pays the fee) is missing: there is no balance to check. A paused \
@@ -119,6 +124,7 @@ struct SendResponse {
     tag = "transactions"
 )]
 async fn send(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
@@ -126,7 +132,7 @@ async fn send(
 ) -> Result<(StatusCode, Json<SendResponse>), Error> {
     scope::require!(
         session,
-        "com.hashinbox.wallets[{id}].transactions",
+        "com.hashinbox.org.wallets[{id}].transactions",
         id = path.id
     );
     let Json(request) = request?;
@@ -136,9 +142,9 @@ async fn send(
         amount: request.amount,
         fee: request.fee.into(),
     };
-    let (container, queue) = (&state.container, &state.queue);
+    let (container, queue) = (&*state.containers.get(&org).await?, &state.queue);
     let job = dsql::with_conn(&state.db, async |c| {
-        wallets::send(container, c, queue, &id, &request.asset, transfer).await
+        wallets::send(container, c, queue, &org, &id, &request.asset, transfer).await
     })
     .await?;
     let job = job.to_string();

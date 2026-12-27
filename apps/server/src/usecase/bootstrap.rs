@@ -1,7 +1,7 @@
 //! The preset an empty database is seeded with (`--config`,
-//! `HASHINBOX_CONFIG`): the root user and settings, in one write, each
-//! checked and stored as `POST /v1/users` and `PUT /v1/settings/{key}`
-//! do. Once a user exists it is not read. Its
+//! `HASHINBOX_CONFIG`): the root user (its recovery passphrase
+//! too, if it has one) and the default organization's settings, in one write, each checked and stored as `POST /api/org/users` and
+//! `PUT /api/org/settings/{key}` do. Once a user exists it is not read. Its
 //! content is never logged; its errors name the field, never the password
 //! or the words.
 
@@ -16,20 +16,20 @@ use super::{
     users::{self, NewUser},
 };
 use crate::{
+    auth,
     db::Db,
     events,
-    models::{setting, user},
+    models::{organization::OrgId, setting, user},
 };
 
 /// The preset: `{"root": {…}, "settings": {…}}`, both optional.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// The root user, as `POST /v1/users` takes it.
+    /// The root user, as `POST /api/org/users` takes it.
     #[serde(default)]
     root: Option<Root>,
-    /// Values by key, as `PUT /v1/settings/{key}` takes each;
-    /// `recovery_passphrase` as its 12 BIP39 words.
+    /// Values by key, as `PUT /api/org/settings/{key}` takes each.
     #[serde(default)]
     settings: BTreeMap<String, Value>,
 }
@@ -41,6 +41,9 @@ struct Root {
     email: String,
     name: String,
     password: Secret,
+    /// Its recovery passphrase, 12 BIP39 words.
+    #[serde(default)]
+    recovery_passphrase: Option<Secret>,
 }
 
 /// A string whose wrong type is refused without echoing the value.
@@ -74,10 +77,10 @@ impl Config {
     }
 }
 
-/// Whether a user exists, once `config` (`--config`'s text) has seeded an
-/// empty database: its root created and its settings kept in one write,
-/// logged. With a user, `config` is not read; without
-/// `config`, nothing changes.
+/// Whether there is a user, once `config`
+/// (`--config`'s text) has seeded an empty database: its root created and
+/// its settings kept in one write, logged. With a user, `config` is not
+/// read; without `config`, nothing changes.
 ///
 /// # Errors
 ///
@@ -98,25 +101,30 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
             "config root: needed while no user exists (settings alone are not applied)"
         );
     };
-    let new = NewUser::new(&root.email, &root.name, Some(root.password.0), None);
+    let new = NewUser {
+        recovery: root.recovery_passphrase.map(|words| words.0),
+        ..NewUser::new(&root.email, &root.name, Some(root.password.0), None)
+    };
     new.validate().context("config root")?;
-    let root = users::root_of(new).await.context("config root")?;
+    let root = users::user_of(new, auth::everything())
+        .await
+        .context("config root")?;
     let keys: Vec<String> = settings.keys().cloned().collect();
     let mut written = Vec::with_capacity(settings.len());
     for (key, value) in settings {
         let context = || format!("config settings.{key}");
         let setting = setting::writable(&key, value).with_context(context)?;
         setting.validate().with_context(context)?;
-        written.push(setting.stored().await.with_context(context)?);
+        written.push(setting);
     }
-    let (email, at) = (root.email.clone(), now());
+    let (org, at) = (OrgId::default_org(), now());
     let mut conn = db.conn().await?;
     dsql::begin(&mut conn, async |tx| {
-        users::insert(tx, &root, true)
-            .await?
+        users::insert_root(tx, &root, org.clone())
+            .await
             .context("config root")?;
         for written in &written {
-            setting::write(tx, written, at)
+            setting::write(tx, &org, written, at)
                 .await
                 .with_context(|| format!("config settings.{}", written.key))?;
         }
@@ -128,6 +136,6 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
     } else {
         keys.join(", ")
     };
-    tracing::info!(target: events::APP_BOOTSTRAP, email, settings);
+    tracing::info!(target: events::APP_BOOTSTRAP, email = root.email, settings);
     Ok(true)
 }

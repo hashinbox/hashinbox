@@ -1,37 +1,40 @@
 // The API: one HttpClient (@hashinbox/client) for the whole app. Pages
 // call its generated operations (`walletGet(api, { id })`) and take their
-// types from its models; it sends the session `useSession` holds.
-import { HttpClient, renew, session, SessionStore, totp } from '@hashinbox/client';
+// types from its models. The browser sends the session: a cookie the server
+// sets, renews and drops.
+import {
+  ApiError,
+  Header,
+  HttpClient,
+  Reason,
+  sessionCreateOperation,
+  SessionStore,
+  totp,
+  type Middleware,
+} from '@hashinbox/client';
 import { settings } from '@/settings';
 import { useSession } from '@/store/session';
 import { askTotp } from '@/store/totp';
 
-export { ApiError, Reason } from '@hashinbox/client';
+export { ApiError, Reason };
 
-const kept = useSession.getState().session;
-
-/** The session `api` sends: the store's. */
-const store = new SessionStore({
-  ...(kept && { session: kept }),
-  // A renewed one (`X-Session`) is kept; one `session` dropped (a 401 for it)
-  // while this tab still held it is gone.
-  onSession: (session) => {
-    const state = useSession.getState();
-    if (session && state.session !== session) state.setSession(session);
-    if (!session && state.session) state.logout(true);
+/**
+ * A 401 that is not about a code or a wrong password is the session's end.
+ */
+const cookie: Middleware = {
+  async after(sent, response) {
+    if (response.status !== 401 || sent.operation.id === sessionCreateOperation.id) return;
+    if (sent.headers.has(Header.Totp)) return;
+    const { reason } = await ApiError.fromResponse(response.clone());
+    if (reason === Reason.TotpRequired || reason === Reason.WrongCredentials) return;
+    const { me, logout } = useSession.getState();
+    logout(!!me);
   },
-  totp: (_sent, error) => askTotp(error),
-});
+};
 
 export const api = new HttpClient(settings.apiBase)
-  .use(totp(store))
-  .use(session(store))
-  .use(renew(store));
-
-// The store's session is the one sent: a login or a logout there reaches here.
-useSession.subscribe(({ session }) => {
-  if (store.session !== session) store.session = session;
-});
+  .use(totp(new SessionStore({ totp: (_sent, error) => askTotp(error) })))
+  .use(cookie);
 
 /** A key's id as its routes take it: without `hip/`. */
 export function keyPath(id: string): string {
@@ -40,8 +43,7 @@ export function keyPath(id: string): string {
 
 const baseUrl = settings.apiBase;
 
-// Raw requests, kept outside the SDK on purpose: the OpenAPI document (read
-// with no session), and the docs console's arbitrary request (any method,
+// Raw requests, kept outside the SDK on purpose: the OpenAPI document (public), and the docs console's arbitrary request (any method,
 // path and body, any status an answer).
 
 /** The server's own OpenAPI document; public, so it needs no token. */
@@ -63,14 +65,13 @@ export interface Exchange {
 }
 
 /**
- * Sends `method path` exactly as the docs console composed it, with this tab's
- * token when it holds one. Any status is an answer, not an error; only a
+ * Sends `method path` exactly as the docs console composed it, with the
+ * browser's session. Any status is an answer, not an error; only a
  * request that never reached the server throws.
  */
 export async function exchange(method: string, path: string, body?: string): Promise<Exchange> {
   const headers = new Headers({ Accept: 'application/json' });
-  if (body !== undefined) headers.set('Content-Type', 'application/json');
-  if (store.session) headers.set('Authorization', `Bearer ${store.session.token}`);
+  if (method.toUpperCase() !== 'GET') headers.set('Content-Type', 'application/json');
   const started = performance.now();
   const response = await fetch(`${baseUrl}${path}`, {
     method: method.toUpperCase(),

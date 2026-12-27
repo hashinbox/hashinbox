@@ -1,9 +1,11 @@
 //! Triggers (docs/design/065-pipes.md, 077): the [`Round`] job, one round
 //! of a network's triggers, queued by the index job at the tip. The round
-//! itself is the `trigger` package's; this worker reads it over SQLite,
-//! writes what it decided, and its actions are [`actions`].
+//! itself is the `trigger` package's; this worker reads it over the database,
+//! writes what it decided, and its actions are [`actions`]. The job is one
+//! organization's: its triggers decide over its wallets.
 //!
-//! A round's topic is the whole network (`chain:network`), so it never runs
+//! A round's topic is the organization's whole network
+//! (`org.chain:network`), so it never runs
 //! beside a broadcast of that network, and the jobs it starts run after it:
 //! every round sees what earlier rounds sent as pending or mined, never in
 //! flight. It is unique: at most one round of a network is pending or
@@ -22,7 +24,7 @@ pub(crate) mod actions;
 use error::Wrap as _;
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
-use ::trigger::{Decision, actions::Registry};
+use ::trigger::Decision;
 use dsql::Conn;
 use error::{ResultExt as _, ensure};
 use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
@@ -31,8 +33,11 @@ use tracing::Instrument as _;
 use super::{TIMEOUT, broadcast::SendIntent, index::Target};
 use crate::{
     db::Db,
-    models::{Json, Task as Row, TriggerRun, int, network_index, task, trigger, trigger_run, uint},
-    usecase::{tasks::Queue, trigger::SqlStore},
+    models::{
+        Json, Task as Row, TriggerRun, network_index, organization::OrgId, task, trigger,
+        trigger_run,
+    },
+    usecase::{Containers, tasks::Queue, trigger::SqlStore},
 };
 
 /// The job kind.
@@ -40,24 +45,17 @@ pub(crate) const KIND: &str = "triggers";
 
 /// Runs a network's triggers: the triggers job.
 pub(crate) struct Round {
-    container: Arc<base::Container<crate::usecase::Transport>>,
+    containers: Arc<Containers>,
     db: Db,
     queue: Queue,
-    actions: Arc<Registry<Job>>,
 }
 
 impl Round {
-    pub(crate) fn new(
-        container: Arc<base::Container<crate::usecase::Transport>>,
-        db: Db,
-        queue: Queue,
-        actions: Arc<Registry<Job>>,
-    ) -> Self {
+    pub(crate) fn new(containers: Arc<Containers>, db: Db, queue: Queue) -> Self {
         Self {
-            container,
+            containers,
             db,
             queue,
-            actions,
         }
     }
 }
@@ -76,9 +74,9 @@ impl Worker for Round {
     type Input = Target;
     type State = ();
 
-    /// `chain:network`: the whole network.
+    /// `org.chain:network`: the whole network.
     fn topic(target: &Target) -> Option<Topic> {
-        Topic::new([target.segment()])
+        Topic::new([target.org.to_string(), target.segment()])
     }
 
     /// One round: every enabled trigger decides at the last kept block, on
@@ -86,25 +84,25 @@ impl Worker for Round {
     /// jobs become one run with them, every run of the round kept in one
     /// write.
     async fn run(&self, cx: tasks::Context<'_, Target, ()>) -> Ack {
-        let network = cx.input().network();
+        let (org, network) = (&cx.input().org, cx.input().network());
         let job = cx.job().clone();
-        let span = crate::usecase::network_span(&network);
+        let span = crate::usecase::network_span(org, &network);
         let round = async {
             let started = Instant::now();
-            let service = self.container.service(&network)?;
+            let service = self.containers.get(org).await?.service(&network)?;
             let fees = service.wallets.factory.fees();
             let now = tasks::now();
             // One read: the confirmed position and the triggers; the
             // connection goes back before the round prices with nodes.
             let read = dsql::with_conn(&self.db, async |c| {
                 dsql::read(c, async |tx| {
-                    let Some(confirmed) = network_index::db::get_confirmed(tx, &network)
+                    let Some(confirmed) = network_index::db::get_confirmed(tx, org, &network)
                         .await
                         .optional()?
                     else {
                         return Ok::<_, error::Error>(None);
                     };
-                    let triggers = trigger::db::find_enabled(tx, &network).await?;
+                    let triggers = trigger::db::find_enabled(tx, org, &network).await?;
                     Ok(Some((confirmed, triggers)))
                 })
                 .await
@@ -112,17 +110,14 @@ impl Worker for Round {
             let Some((confirmed, triggers)) = read.await? else {
                 return Ok::<_, error::Error>(Ack::Idle);
             };
-            let round = ::trigger::Round::new(
-                &self.actions,
-                fees,
-                &service.assets,
-                network.clone(),
-                uint(confirmed)?,
-                now,
-            );
-            // Its wallet reads are pinned to `confirmed`, and the round's
-            // topic keeps the network's broadcasts out: no snapshot needed.
-            let mut store = SqlStore::new(self.db.clone(), network.clone(), confirmed);
+            let at = u64::try_from(confirmed)?;
+            // The store's wallet reads are pinned to `confirmed`, and the
+            // job's topic keeps the network's broadcasts out: no snapshot
+            // needed.
+            let actions = actions::registry(org.clone());
+            let round =
+                ::trigger::Round::new(&actions, fees, &service.assets, network.clone(), at, now);
+            let mut store = SqlStore::new(self.db.clone(), org.clone(), network.clone(), confirmed);
             let decided = round.run(&mut store, triggers).await;
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
             for one in &decided {
@@ -155,13 +150,13 @@ impl Worker for Round {
                 Vec::new()
             } else {
                 let save = async |c: &mut Conn| {
-                    dsql::begin(c, async |tx| save(tx, &job, now, &decided).await).await
+                    dsql::begin(c, async |tx| save(tx, org, &job, now, &decided).await).await
                 };
                 dsql::with_conn(&self.db, save).await?
             };
             let queued = decided.iter().zip(&jobs).flat_map(|(one, ids)| {
                 let effects = one.effects.iter().zip(ids);
-                effects.map(|(effect, id)| (one.trigger.as_str(), effect, *id))
+                effects.map(move |(effect, id)| (one.trigger.as_str(), effect, *id))
             });
             for (trigger_id, effect, job_id) in queued {
                 let send = serde_json::from_value::<SendIntent>(effect.input.clone()).ok();
@@ -200,8 +195,9 @@ impl Worker for Round {
     }
 }
 
-/// Every trigger's last round, and each acting one's jobs and run, at
-/// `now`; each decision's job ids, in effect order. A trigger disabled or
+/// The last round of every trigger of `org`, and each acting one's jobs and
+/// run, at `now`; each decision's job ids, in effect
+/// order. A trigger disabled or
 /// deleted since the round read it keeps nothing and queues nothing (no
 /// ids). The one write to
 /// the queue outside its store, allowed because the jobs are not unique:
@@ -210,14 +206,15 @@ impl Worker for Round {
 /// twice, and a run that lost its claim writes nothing.
 async fn save(
     conn: &mut Conn,
+    org: &OrgId,
     round: &Job,
     now: u64,
     decided: &[Decision<Job>],
 ) -> error::Result<Vec<Vec<i64>>> {
-    let now = int(now)?;
+    let now = i64::try_from(now)?;
     let mut queued = Vec::with_capacity(decided.len());
     for one in decided {
-        let kept = trigger::db::update_last_round(conn, &one.trigger, &one.last).await?;
+        let kept = trigger::db::update_last_round(conn, org, &one.trigger, &one.last).await?;
         if kept == 0 || one.effects.is_empty() {
             queued.push(Vec::new());
             continue;
@@ -229,7 +226,7 @@ async fn save(
         let run = TriggerRun {
             jobs: Json(jobs.iter().map(ToString::to_string).collect()),
             stats: Json(one.last.stats),
-            ..TriggerRun::new(&one.trigger, now)
+            ..TriggerRun::new(org, &one.trigger, now)
         };
         trigger_run::db::insert(conn, &run).await?;
         queued.push(jobs);
@@ -244,7 +241,7 @@ async fn save(
         ..round.clone()
     })?;
     let (id, attempt) = (
-        int(round.id.0)?,
+        i64::try_from(round.id.0)?,
         i32::try_from(round.attempts).wrap(error::Kind::Internal)?,
     );
     ensure!(

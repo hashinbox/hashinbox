@@ -1,7 +1,5 @@
-//! Column types stored the same on every backend: as text, or as a signed
-//! 64-bit integer.
+//! Column types stored as text.
 
-use error::{Context as _, Wrap as _};
 use std::fmt::Debug;
 
 use diesel::{
@@ -13,6 +11,16 @@ use diesel::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::Backend;
+
+/// Binds `text`, made while binding, as a text value.
+///
+/// # Errors
+///
+/// When the text cannot be written.
+pub fn write_text(text: String, out: &mut Output<'_, '_, Backend>) -> serialize::Result {
+    std::io::Write::write_all(out, text.as_bytes())?;
+    Ok(IsNull::No)
+}
 
 /// A value stored as JSON text.
 #[derive(Clone, Debug, PartialEq, Eq, AsExpression, FromSqlRow)]
@@ -34,54 +42,7 @@ impl<T: DeserializeOwned> FromSql<Text, Backend> for Json<T> {
     }
 }
 
-/// Binds `text`, made while binding, as a text value: each backend keeps an
-/// owned value its own way.
-///
-/// # Errors
-///
-/// When the backend cannot take it.
-#[cfg(feature = "sqlite")]
-pub fn write_text(text: String, out: &mut Output<'_, '_, Backend>) -> serialize::Result {
-    out.set_value(text);
-    Ok(IsNull::No)
-}
-
-/// Binds `text`, made while binding, as a text value: each backend keeps an
-/// owned value its own way.
-///
-/// # Errors
-///
-/// When the backend cannot take it.
-#[cfg(feature = "pg")]
-pub fn write_text(text: String, out: &mut Output<'_, '_, Backend>) -> serialize::Result {
-    std::io::Write::write_all(out, text.as_bytes())?;
-    Ok(IsNull::No)
-}
-
-/// `value` as a stored integer.
-///
-/// # Errors
-///
-/// Internal when it is above `i64::MAX`; a request's value is out of range
-/// (`.with_kind`).
-pub fn int(value: u64) -> error::Result<i64> {
-    i64::try_from(value)
-        .wrap(error::Kind::Internal)
-        .context("a value is above the database's integer range")
-}
-
-/// A stored integer as the unsigned value it was written from.
-///
-/// # Errors
-///
-/// Internal when it is negative, which no writer stores.
-pub fn uint(value: i64) -> error::Result<u64> {
-    u64::try_from(value)
-        .wrap(error::Kind::Internal)
-        .context("a stored value is negative")
-}
-
-/// Stores a type as text on every backend, by its `Display` and `FromStr`.
+/// Stores a type as text, by its `Display` and `FromStr`.
 /// The type also derives `AsExpression` and `FromSqlRow` with
 /// `#[diesel(sql_type = Text)]`:
 ///

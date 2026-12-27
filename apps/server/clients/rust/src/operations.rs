@@ -30,7 +30,6 @@ use crate::models::JobList;
 use crate::models::JobState;
 use crate::models::KeyList;
 use crate::models::LegPage;
-use crate::models::Listed;
 use crate::models::LogList;
 use crate::models::LogMessages;
 use crate::models::LogTargets;
@@ -43,6 +42,10 @@ use crate::models::NetworkList;
 use crate::models::NetworkRoutes;
 use crate::models::NetworkTransactions;
 use crate::models::NewNetwork;
+use crate::models::OrgUser;
+use crate::models::OrgUserList;
+use crate::models::OrganizationRead;
+use crate::models::RecoveryProof;
 use crate::models::Report;
 use crate::models::RpcAdditions;
 use crate::models::RpcNodeFailureList;
@@ -55,6 +58,7 @@ use crate::models::SendAccepted;
 use crate::models::SessionRead;
 use crate::models::SetMarketRequest;
 use crate::models::SetRpcNodeState;
+use crate::models::Setting;
 use crate::models::SettingList;
 use crate::models::Stats;
 use crate::models::TagList;
@@ -68,7 +72,6 @@ use crate::models::TwoFactorStarted;
 use crate::models::UpdateOwnUserRequest;
 use crate::models::UpdateUserRequest;
 use crate::models::UpdateWalletIndexRequest;
-use crate::models::User;
 use crate::models::UserKey;
 use crate::models::UserList;
 use crate::models::UserRead;
@@ -76,32 +79,33 @@ use crate::models::Version;
 use crate::models::Wallet;
 use crate::models::WalletIndex;
 use crate::models::WalletList;
+use crate::models::WriteRecoveryRequest;
 use crate::models::WriteSettingRequest;
 
 /// What holding a scope needs beyond its subtree (`x-hashinbox-depends`):
 /// source → targets.
 pub const DEPENDS: &[(&str, &[&str])] = &[
     (
-        "com.hashinbox.networks.endpoints",
-        &["com.hashinbox.networks:read"],
+        "com.hashinbox.org.networks.endpoints",
+        &["com.hashinbox.org.networks:read"],
     ),
     (
-        "com.hashinbox.networks.routes",
-        &["com.hashinbox.networks.endpoints:read"],
+        "com.hashinbox.org.networks.routes",
+        &["com.hashinbox.org.networks.endpoints:read"],
     ),
     (
-        "com.hashinbox.networks.transactions",
-        &["com.hashinbox.networks:read"],
+        "com.hashinbox.org.networks.transactions",
+        &["com.hashinbox.org.networks:read"],
     ),
-    ("com.hashinbox.triggers", &["com.hashinbox.wallets"]),
-    ("com.hashinbox.wallets", &["com.hashinbox.jobs"]),
+    ("com.hashinbox.org.triggers", &["com.hashinbox.org.wallets"]),
+    ("com.hashinbox.org.wallets", &["com.hashinbox.org.jobs"]),
 ];
 
-/// `GET /v1/assets`.
+/// `GET /api/org/assets`.
 pub const ASSETS_LIST: Operation = Operation {
     id: "assets_list",
     method: Method::Get,
-    path: "/v1/assets",
+    path: "/api/org/assets",
     templates: &[],
 };
 
@@ -120,7 +124,7 @@ impl Request for AssetsListRequest {
     }
 }
 
-/// List every configured asset: `GET /v1/assets`.
+/// List every configured asset: `GET /api/org/assets`.
 ///
 /// Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.
 pub async fn assets_list<C: Client>(
@@ -130,12 +134,59 @@ pub async fn assets_list<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/user/keys/{id}`.
+/// `GET /api/users`.
+pub const ALL_USERS_LIST: Operation = Operation {
+    id: "all_users_list",
+    method: Method::Get,
+    path: "/api/users",
+    templates: &["com.hashinbox.users:read"],
+};
+
+/// The input of [`all_users_list`].
+#[derive(Clone, Debug, Default)]
+pub struct AllUsersListRequest {
+    /// `next_cursor` of the previous page; absent for the first page.
+    pub cursor: Option<String>,
+    /// Page size, 1 to 500.
+    pub limit: Option<i64>,
+}
+
+/// The output of [`all_users_list`].
+pub type AllUsersListResponse = UserList;
+
+impl Request for AllUsersListRequest {
+    type Response = AllUsersListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_USERS_LIST
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(cursor) = &self.cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = &self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+    }
+}
+
+/// List every user: `GET /api/users`.
+///
+/// Every user of every organization, or of none, a page in id order; never a password or a secret.
+pub async fn all_users_list<C: Client>(
+    client: &C,
+    request: AllUsersListRequest,
+) -> Result<AllUsersListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `DELETE /api/org/keys/{id}`.
 pub const KEY_REVOKE: Operation = Operation {
     id: "key_revoke",
     method: Method::Delete,
-    path: "/v1/user/keys/{id}",
-    templates: &["com.hashinbox.users.keys"],
+    path: "/api/org/keys/{id}",
+    templates: &["com.hashinbox.org.keys"],
 };
 
 /// The input of [`key_revoke`].
@@ -163,7 +214,7 @@ impl Request for KeyRevokeRequest {
     }
 }
 
-/// Revoke a key: `DELETE /v1/user/keys/{id}`.
+/// Revoke a key: `DELETE /api/org/keys/{id}`.
 ///
 /// Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
 pub async fn key_revoke<C: Client>(
@@ -173,12 +224,12 @@ pub async fn key_revoke<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/user/keys/{id}/rotate`.
+/// `POST /api/org/keys/{id}/rotate`.
 pub const KEY_ROTATE: Operation = Operation {
     id: "key_rotate",
     method: Method::Post,
-    path: "/v1/user/keys/{id}/rotate",
-    templates: &["com.hashinbox.users.keys"],
+    path: "/api/org/keys/{id}/rotate",
+    templates: &["com.hashinbox.org.keys"],
 };
 
 /// The input of [`key_rotate`].
@@ -206,7 +257,7 @@ impl Request for KeyRotateRequest {
     }
 }
 
-/// Rotate a key's sessions: `POST /v1/user/keys/{id}/rotate`.
+/// Rotate a key's sessions: `POST /api/org/keys/{id}/rotate`.
 ///
 /// Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.
 pub async fn key_rotate<C: Client>(
@@ -216,12 +267,12 @@ pub async fn key_rotate<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/user/keys`.
+/// `POST /api/org/keys`.
 pub const KEYS_CREATE: Operation = Operation {
     id: "keys_create",
     method: Method::Post,
-    path: "/v1/user/keys",
-    templates: &["com.hashinbox.users.keys"],
+    path: "/api/org/keys",
+    templates: &["com.hashinbox.org.keys"],
 };
 
 /// The input of [`keys_create`].
@@ -245,7 +296,7 @@ impl Request for KeysCreateRequest {
     }
 }
 
-/// Create a key: `POST /v1/user/keys`.
+/// Create a key: `POST /api/org/keys`.
 ///
 /// A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.
 pub async fn keys_create<C: Client>(
@@ -255,12 +306,12 @@ pub async fn keys_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/user/keys`.
+/// `GET /api/org/keys`.
 pub const KEYS_LIST: Operation = Operation {
     id: "keys_list",
     method: Method::Get,
-    path: "/v1/user/keys",
-    templates: &["com.hashinbox.users.keys:read"],
+    path: "/api/org/keys",
+    templates: &["com.hashinbox.org.keys:read"],
 };
 
 /// The input of [`keys_list`].
@@ -292,7 +343,7 @@ impl Request for KeysListRequest {
     }
 }
 
-/// List the keys: `GET /v1/user/keys`.
+/// List the keys: `GET /api/org/keys`.
 ///
 /// The caller's user's keys, revoked ones too, a page in id order; never a secret.
 pub async fn keys_list<C: Client>(
@@ -302,11 +353,44 @@ pub async fn keys_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/user`.
+/// `GET /api/org`.
+pub const ORGANIZATION_GET: Operation = Operation {
+    id: "organization_get",
+    method: Method::Get,
+    path: "/api/org",
+    templates: &[],
+};
+
+/// The input of [`organization_get`].
+#[derive(Clone, Debug, Default)]
+pub struct OrganizationGetRequest;
+
+/// The output of [`organization_get`].
+pub type OrganizationGetResponse = OrganizationRead;
+
+impl Request for OrganizationGetRequest {
+    type Response = OrganizationGetResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ORGANIZATION_GET
+    }
+}
+
+/// Read the organization: `GET /api/org`.
+///
+/// Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).
+pub async fn organization_get<C: Client>(
+    client: &C,
+    request: OrganizationGetRequest,
+) -> Result<OrganizationGetResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/user`.
 pub const OWN_USER_GET: Operation = Operation {
     id: "own_user_get",
     method: Method::Get,
-    path: "/v1/user",
+    path: "/api/user",
     templates: &[],
 };
 
@@ -325,9 +409,9 @@ impl Request for OwnUserGetRequest {
     }
 }
 
-/// Read the logged-in user: `GET /v1/user`.
+/// Read the logged-in user: `GET /api/user`.
 ///
-/// The caller's user, its scopes and its two-factor; the calling key too, when a key calls.
+/// The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.
 pub async fn own_user_get<C: Client>(
     client: &C,
     request: OwnUserGetRequest,
@@ -335,11 +419,11 @@ pub async fn own_user_get<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/user`.
+/// `PUT /api/user`.
 pub const OWN_USER_UPDATE: Operation = Operation {
     id: "own_user_update",
     method: Method::Put,
-    path: "/v1/user",
+    path: "/api/user",
     templates: &[],
 };
 
@@ -364,9 +448,9 @@ impl Request for OwnUserUpdateRequest {
     }
 }
 
-/// Change the logged-in user's password: `PUT /v1/user`.
+/// Change the logged-in user's password: `PUT /api/user`.
 ///
-/// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.
+/// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
 pub async fn own_user_update<C: Client>(
     client: &C,
     request: OwnUserUpdateRequest,
@@ -374,11 +458,89 @@ pub async fn own_user_update<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/session`.
+/// `DELETE /api/user/recovery`.
+pub const RECOVERY_DELETE: Operation = Operation {
+    id: "recovery_delete",
+    method: Method::Delete,
+    path: "/api/user/recovery",
+    templates: &[],
+};
+
+/// The input of [`recovery_delete`].
+#[derive(Clone, Debug)]
+pub struct RecoveryDeleteRequest {
+    pub body: RecoveryProof,
+}
+
+/// The output of [`recovery_delete`].
+pub type RecoveryDeleteResponse = ();
+
+impl Request for RecoveryDeleteRequest {
+    type Response = RecoveryDeleteResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &RECOVERY_DELETE
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Remove the logged-in user's recovery passphrase: `DELETE /api/user/recovery`.
+///
+/// The words log in no more; sessions stay. Asks for the current password or the current words.
+pub async fn recovery_delete<C: Client>(
+    client: &C,
+    request: RecoveryDeleteRequest,
+) -> Result<RecoveryDeleteResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `PUT /api/user/recovery`.
+pub const RECOVERY_UPDATE: Operation = Operation {
+    id: "recovery_update",
+    method: Method::Put,
+    path: "/api/user/recovery",
+    templates: &[],
+};
+
+/// The input of [`recovery_update`].
+#[derive(Clone, Debug)]
+pub struct RecoveryUpdateRequest {
+    pub body: WriteRecoveryRequest,
+}
+
+/// The output of [`recovery_update`].
+pub type RecoveryUpdateResponse = IssuedSession;
+
+impl Request for RecoveryUpdateRequest {
+    type Response = RecoveryUpdateResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &RECOVERY_UPDATE
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Set or replace the logged-in user's recovery passphrase: `PUT /api/user/recovery`.
+///
+/// 12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.
+pub async fn recovery_update<C: Client>(
+    client: &C,
+    request: RecoveryUpdateRequest,
+) -> Result<RecoveryUpdateResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `POST /api/session`.
 pub const SESSION_CREATE: Operation = Operation {
     id: "session_create",
     method: Method::Post,
-    path: "/v1/session",
+    path: "/api/session",
     templates: &[],
 };
 
@@ -403,9 +565,9 @@ impl Request for SessionCreateRequest {
     }
 }
 
-/// Log in: `POST /v1/session`.
+/// Log in: `POST /api/session`.
 ///
-/// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
+/// With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
 pub async fn session_create<C: Client>(
     client: &C,
     request: SessionCreateRequest,
@@ -413,19 +575,18 @@ pub async fn session_create<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/session`.
+/// `DELETE /api/session`.
 pub const SESSION_DELETE: Operation = Operation {
     id: "session_delete",
     method: Method::Delete,
-    path: "/v1/session",
+    path: "/api/session",
     templates: &[],
 };
 
 /// The input of [`session_delete`].
 #[derive(Clone, Debug, Default)]
 pub struct SessionDeleteRequest {
-    /// Every session the issuer (the user, or the key) issued until now:
-    /// refused.
+    /// Every session the user and their keys issued until now: refused.
     pub all: Option<bool>,
 }
 
@@ -446,9 +607,9 @@ impl Request for SessionDeleteRequest {
     }
 }
 
-/// Log out: `DELETE /v1/session`.
+/// Log out: `DELETE /api/session`.
 ///
-/// Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.
+/// Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.
 pub async fn session_delete<C: Client>(
     client: &C,
     request: SessionDeleteRequest,
@@ -456,11 +617,11 @@ pub async fn session_delete<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/session`.
+/// `GET /api/session`.
 pub const SESSION_GET: Operation = Operation {
     id: "session_get",
     method: Method::Get,
-    path: "/v1/session",
+    path: "/api/session",
     templates: &[],
 };
 
@@ -479,9 +640,9 @@ impl Request for SessionGetRequest {
     }
 }
 
-/// Read the caller's session: `GET /v1/session`.
+/// Read the caller's session: `GET /api/session`.
 ///
-/// The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.
+/// The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.
 pub async fn session_get<C: Client>(
     client: &C,
     request: SessionGetRequest,
@@ -489,11 +650,11 @@ pub async fn session_get<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/user/2fa/confirm`.
+/// `POST /api/user/2fa/confirm`.
 pub const TWO_FACTOR_CONFIRM: Operation = Operation {
     id: "two_factor_confirm",
     method: Method::Post,
-    path: "/v1/user/2fa/confirm",
+    path: "/api/user/2fa/confirm",
     templates: &[],
 };
 
@@ -512,7 +673,7 @@ impl Request for TwoFactorConfirmRequest {
     }
 }
 
-/// Confirm two-factor: `POST /v1/user/2fa/confirm`.
+/// Confirm two-factor: `POST /api/user/2fa/confirm`.
 ///
 /// Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 pub async fn two_factor_confirm<C: Client>(
@@ -522,11 +683,11 @@ pub async fn two_factor_confirm<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/user/2fa`.
+/// `POST /api/user/2fa`.
 pub const TWO_FACTOR_START: Operation = Operation {
     id: "two_factor_start",
     method: Method::Post,
-    path: "/v1/user/2fa",
+    path: "/api/user/2fa",
     templates: &[],
 };
 
@@ -545,9 +706,9 @@ impl Request for TwoFactorStartRequest {
     }
 }
 
-/// Start two-factor: `POST /v1/user/2fa`.
+/// Start two-factor: `POST /api/user/2fa`.
 ///
-/// A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.
+/// A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.
 pub async fn two_factor_start<C: Client>(
     client: &C,
     request: TwoFactorStartRequest,
@@ -555,11 +716,11 @@ pub async fn two_factor_start<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/user/2fa`.
+/// `DELETE /api/user/2fa`.
 pub const TWO_FACTOR_STOP: Operation = Operation {
     id: "two_factor_stop",
     method: Method::Delete,
-    path: "/v1/user/2fa",
+    path: "/api/user/2fa",
     templates: &[],
 };
 
@@ -578,7 +739,7 @@ impl Request for TwoFactorStopRequest {
     }
 }
 
-/// Turn two-factor off: `DELETE /v1/user/2fa`.
+/// Turn two-factor off: `DELETE /api/user/2fa`.
 ///
 /// Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 pub async fn two_factor_stop<C: Client>(
@@ -588,12 +749,12 @@ pub async fn two_factor_stop<C: Client>(
     call(client, &request).await
 }
 
-/// `PATCH /v1/users/{id}`.
+/// `PATCH /api/org/users/{id}`.
 pub const USER_UPDATE: Operation = Operation {
     id: "user_update",
     method: Method::Patch,
-    path: "/v1/users/{id}",
-    templates: &["com.hashinbox.users"],
+    path: "/api/org/users/{id}",
+    templates: &["com.hashinbox.org.users"],
 };
 
 /// The input of [`user_update`].
@@ -605,7 +766,7 @@ pub struct UserUpdateRequest {
 }
 
 /// The output of [`user_update`].
-pub type UserUpdateResponse = User;
+pub type UserUpdateResponse = OrgUser;
 
 impl Request for UserUpdateRequest {
     type Response = UserUpdateResponse;
@@ -626,9 +787,9 @@ impl Request for UserUpdateRequest {
     }
 }
 
-/// Change a user's scopes, or disable it: `PATCH /v1/users/{id}`.
+/// Change a user's scopes in the organization, or disable it there: `PATCH /api/org/users/{id}`.
 ///
-/// Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.
+/// Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.
 pub async fn user_update<C: Client>(
     client: &C,
     request: UserUpdateRequest,
@@ -636,12 +797,12 @@ pub async fn user_update<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/users`.
+/// `POST /api/org/users`.
 pub const USERS_CREATE: Operation = Operation {
     id: "users_create",
     method: Method::Post,
-    path: "/v1/users",
-    templates: &["com.hashinbox.users"],
+    path: "/api/org/users",
+    templates: &["com.hashinbox.org.users"],
 };
 
 /// The input of [`users_create`].
@@ -665,9 +826,9 @@ impl Request for UsersCreateRequest {
     }
 }
 
-/// Create a user, or the root user on a fresh install: `POST /v1/users`.
+/// Create a user, or the root user on a fresh install: `POST /api/org/users`.
 ///
-/// With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.
+/// With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.
 pub async fn users_create<C: Client>(
     client: &C,
     request: UsersCreateRequest,
@@ -675,12 +836,12 @@ pub async fn users_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/users`.
+/// `GET /api/org/users`.
 pub const USERS_LIST: Operation = Operation {
     id: "users_list",
     method: Method::Get,
-    path: "/v1/users",
-    templates: &["com.hashinbox.users:read"],
+    path: "/api/org/users",
+    templates: &["com.hashinbox.org.users:read"],
 };
 
 /// The input of [`users_list`].
@@ -693,7 +854,7 @@ pub struct UsersListRequest {
 }
 
 /// The output of [`users_list`].
-pub type UsersListResponse = UserList;
+pub type UsersListResponse = OrgUserList;
 
 impl Request for UsersListRequest {
     type Response = UsersListResponse;
@@ -712,9 +873,9 @@ impl Request for UsersListRequest {
     }
 }
 
-/// List the users: `GET /v1/users`.
+/// List the organization's users: `GET /api/org/users`.
 ///
-/// Every user, a page in id order; never a password or a secret.
+/// Every user in the organization, a page in id order; never a password or a secret.
 pub async fn users_list<C: Client>(
     client: &C,
     request: UsersListRequest,
@@ -747,7 +908,7 @@ impl Request for HealthGetRequest {
 
 /// Read readiness and every indexed network's indexing: `GET /health`.
 ///
-/// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.
+/// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
 pub async fn health_get<C: Client>(
     client: &C,
     request: HealthGetRequest,
@@ -755,11 +916,11 @@ pub async fn health_get<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/version`.
+/// `GET /api/version`.
 pub const VERSION_GET: Operation = Operation {
     id: "version_get",
     method: Method::Get,
-    path: "/v1/version",
+    path: "/api/version",
     templates: &[],
 };
 
@@ -778,9 +939,9 @@ impl Request for VersionGetRequest {
     }
 }
 
-/// Read the server's version: `GET /v1/version`.
+/// Read the server's version: `GET /api/version`.
 ///
-/// Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.
+/// Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.
 pub async fn version_get<C: Client>(
     client: &C,
     request: VersionGetRequest,
@@ -788,12 +949,128 @@ pub async fn version_get<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/jobs/{id}`.
+/// `GET /api/jobs`.
+pub const ALL_JOBS_LIST: Operation = Operation {
+    id: "all_jobs_list",
+    method: Method::Get,
+    path: "/api/jobs",
+    templates: &["com.hashinbox.jobs:read"],
+};
+
+/// The input of [`all_jobs_list`].
+#[derive(Clone, Debug, Default)]
+pub struct AllJobsListRequest {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    pub org: Option<String>,
+    /// Only jobs of this chain; with `network`.
+    pub chain: Option<String>,
+    /// Only jobs of this network of `chain`.
+    pub network: Option<String>,
+    /// Only this kind (`index`, `triggers`, `broadcast`, `prune`).
+    pub kind: Option<String>,
+    /// Only jobs in this state; absent, every state but `idle`.
+    pub state: Option<JobState>,
+    /// `next_cursor` of the previous page; absent for the first page.
+    pub cursor: Option<String>,
+    /// Page size, 1 to 500.
+    pub limit: Option<i64>,
+}
+
+/// The output of [`all_jobs_list`].
+pub type AllJobsListResponse = JobList;
+
+impl Request for AllJobsListRequest {
+    type Response = AllJobsListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_JOBS_LIST
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(org) = &self.org {
+            query.push(("org", org.to_string()));
+        }
+        if let Some(chain) = &self.chain {
+            query.push(("chain", chain.to_string()));
+        }
+        if let Some(network) = &self.network {
+            query.push(("network", network.to_string()));
+        }
+        if let Some(kind) = &self.kind {
+            query.push(("kind", kind.to_string()));
+        }
+        if let Some(state) = &self.state {
+            query.push(("state", state.to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = &self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+    }
+}
+
+/// List every organization's queued jobs: `GET /api/jobs`.
+///
+/// As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).
+pub async fn all_jobs_list<C: Client>(
+    client: &C,
+    request: AllJobsListRequest,
+) -> Result<AllJobsListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/jobs/{id}`.
+pub const ANY_JOB_GET: Operation = Operation {
+    id: "any_job_get",
+    method: Method::Get,
+    path: "/api/jobs/{id}",
+    templates: &["com.hashinbox.jobs:read"],
+};
+
+/// The input of [`any_job_get`].
+#[derive(Clone, Debug)]
+pub struct AnyJobGetRequest {
+    /// The id a send returned.
+    pub id: String,
+}
+
+/// The output of [`any_job_get`].
+pub type AnyJobGetResponse = Job;
+
+impl Request for AnyJobGetRequest {
+    type Response = AnyJobGetResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ANY_JOB_GET
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "id" => Some(self.id.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Read a queued job of any organization: `GET /api/jobs/{id}`.
+///
+/// As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.
+pub async fn any_job_get<C: Client>(
+    client: &C,
+    request: AnyJobGetRequest,
+) -> Result<AnyJobGetResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/org/jobs/{id}`.
 pub const JOB_GET: Operation = Operation {
     id: "job_get",
     method: Method::Get,
-    path: "/v1/jobs/{id}",
-    templates: &["com.hashinbox.jobs:read"],
+    path: "/api/org/jobs/{id}",
+    templates: &["com.hashinbox.org.jobs:read"],
 };
 
 /// The input of [`job_get`].
@@ -821,7 +1098,7 @@ impl Request for JobGetRequest {
     }
 }
 
-/// Read a queued job: `GET /v1/jobs/{id}`.
+/// Read a queued job: `GET /api/org/jobs/{id}`.
 ///
 /// The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.
 pub async fn job_get<C: Client>(
@@ -831,12 +1108,12 @@ pub async fn job_get<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/jobs`.
+/// `GET /api/org/jobs`.
 pub const JOBS_LIST: Operation = Operation {
     id: "jobs_list",
     method: Method::Get,
-    path: "/v1/jobs",
-    templates: &["com.hashinbox.jobs:read"],
+    path: "/api/org/jobs",
+    templates: &["com.hashinbox.org.jobs:read"],
 };
 
 /// The input of [`jobs_list`].
@@ -888,7 +1165,7 @@ impl Request for JobsListRequest {
     }
 }
 
-/// List queued jobs: `GET /v1/jobs`.
+/// List queued jobs: `GET /api/org/jobs`.
 pub async fn jobs_list<C: Client>(
     client: &C,
     request: JobsListRequest,
@@ -896,12 +1173,266 @@ pub async fn jobs_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/logs/messages`.
+/// `GET /api/logs/targets`.
+pub const ALL_LOG_TARGETS_LIST: Operation = Operation {
+    id: "all_log_targets_list",
+    method: Method::Get,
+    path: "/api/logs/targets",
+    templates: &["com.hashinbox.logs:read"],
+};
+
+/// The input of [`all_log_targets_list`].
+#[derive(Clone, Debug, Default)]
+pub struct AllLogTargetsListRequest {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    pub org: Option<String>,
+}
+
+/// The output of [`all_log_targets_list`].
+pub type AllLogTargetsListResponse = LogTargets;
+
+impl Request for AllLogTargetsListRequest {
+    type Response = AllLogTargetsListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_LOG_TARGETS_LIST
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(org) = &self.org {
+            query.push(("org", org.to_string()));
+        }
+    }
+}
+
+/// List the events logged for anyone: `GET /api/logs/targets`.
+///
+/// As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.
+pub async fn all_log_targets_list<C: Client>(
+    client: &C,
+    request: AllLogTargetsListRequest,
+) -> Result<AllLogTargetsListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/logs`.
+pub const ALL_LOGS_LIST: Operation = Operation {
+    id: "all_logs_list",
+    method: Method::Get,
+    path: "/api/logs",
+    templates: &["com.hashinbox.logs:read"],
+};
+
+/// The input of [`all_logs_list`].
+#[derive(Clone, Debug, Default)]
+pub struct AllLogsListRequest {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    pub org: Option<String>,
+    /// Only entries of this network, `chain/name` (`bitcoin/regtest`).
+    pub network: Option<String>,
+    /// Only entries of this job.
+    pub job_id: Option<i64>,
+    /// Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+    pub wallet_id: Option<String>,
+    /// Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+    pub transaction_id: Option<String>,
+    /// Only entries of this trigger, its id.
+    pub trigger_id: Option<String>,
+    /// Only entries of this market, its name (`binance`).
+    pub market: Option<String>,
+    /// Only entries at this level or more severe: `error`, `warn`, `info`,
+    /// `debug` or `trace`.
+    pub level: Option<String>,
+    /// With `level`: only entries at exactly that level.
+    pub only: Option<bool>,
+    /// Only entries of these events, comma-separated (`rpc.http,index.leg`).
+    pub target: Option<String>,
+    /// Only entries from before this Unix ms.
+    pub before: Option<i64>,
+    /// Only entries from this Unix ms on; a page then lists oldest first.
+    pub after: Option<i64>,
+    /// `next_cursor` of the previous page; absent for the first page.
+    pub cursor: Option<String>,
+    /// Page size, 1 to 500.
+    pub limit: Option<i64>,
+}
+
+/// The output of [`all_logs_list`].
+pub type AllLogsListResponse = LogList;
+
+impl Request for AllLogsListRequest {
+    type Response = AllLogsListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_LOGS_LIST
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(org) = &self.org {
+            query.push(("org", org.to_string()));
+        }
+        if let Some(network) = &self.network {
+            query.push(("network", network.to_string()));
+        }
+        if let Some(job_id) = &self.job_id {
+            query.push(("job_id", job_id.to_string()));
+        }
+        if let Some(wallet_id) = &self.wallet_id {
+            query.push(("wallet_id", wallet_id.to_string()));
+        }
+        if let Some(transaction_id) = &self.transaction_id {
+            query.push(("transaction_id", transaction_id.to_string()));
+        }
+        if let Some(trigger_id) = &self.trigger_id {
+            query.push(("trigger_id", trigger_id.to_string()));
+        }
+        if let Some(market) = &self.market {
+            query.push(("market", market.to_string()));
+        }
+        if let Some(level) = &self.level {
+            query.push(("level", level.to_string()));
+        }
+        if let Some(only) = &self.only {
+            query.push(("only", only.to_string()));
+        }
+        if let Some(target) = &self.target {
+            query.push(("target", target.to_string()));
+        }
+        if let Some(before) = &self.before {
+            query.push(("before", before.to_string()));
+        }
+        if let Some(after) = &self.after {
+            query.push(("after", after.to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = &self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+    }
+}
+
+/// List every organization's kept log entries: `GET /api/logs`.
+///
+/// As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.
+pub async fn all_logs_list<C: Client>(
+    client: &C,
+    request: AllLogsListRequest,
+) -> Result<AllLogsListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/logs/stream`.
+pub const ALL_LOGS_STREAM: Operation = Operation {
+    id: "all_logs_stream",
+    method: Method::Get,
+    path: "/api/logs/stream",
+    templates: &["com.hashinbox.logs:read"],
+};
+
+/// The input of [`all_logs_stream`].
+#[derive(Clone, Debug, Default)]
+pub struct AllLogsStreamRequest {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    pub org: Option<String>,
+    /// Only entries of this network, `chain/name` (`bitcoin/regtest`).
+    pub network: Option<String>,
+    /// Only entries of this job.
+    pub job_id: Option<i64>,
+    /// Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+    pub wallet_id: Option<String>,
+    /// Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+    pub transaction_id: Option<String>,
+    /// Only entries of this trigger, its id.
+    pub trigger_id: Option<String>,
+    /// Only entries of this market, its name (`binance`).
+    pub market: Option<String>,
+    /// Only entries at this level or more severe: `error`, `warn`, `info`,
+    /// `debug` or `trace`.
+    pub level: Option<String>,
+    /// With `level`: only entries at exactly that level.
+    pub only: Option<bool>,
+    /// Only entries of these events, comma-separated (`rpc.http,index.leg`).
+    pub target: Option<String>,
+    /// Only entries from before this Unix ms.
+    pub before: Option<i64>,
+    /// Only entries from this Unix ms on; a page then lists oldest first.
+    pub after: Option<i64>,
+    /// The last event `id` read: every entry after it first, then the new
+    /// ones; absent, the new ones alone.
+    pub cursor: Option<String>,
+}
+
+impl Request for AllLogsStreamRequest {
+    type Response = RawEvent;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_LOGS_STREAM
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(org) = &self.org {
+            query.push(("org", org.to_string()));
+        }
+        if let Some(network) = &self.network {
+            query.push(("network", network.to_string()));
+        }
+        if let Some(job_id) = &self.job_id {
+            query.push(("job_id", job_id.to_string()));
+        }
+        if let Some(wallet_id) = &self.wallet_id {
+            query.push(("wallet_id", wallet_id.to_string()));
+        }
+        if let Some(transaction_id) = &self.transaction_id {
+            query.push(("transaction_id", transaction_id.to_string()));
+        }
+        if let Some(trigger_id) = &self.trigger_id {
+            query.push(("trigger_id", trigger_id.to_string()));
+        }
+        if let Some(market) = &self.market {
+            query.push(("market", market.to_string()));
+        }
+        if let Some(level) = &self.level {
+            query.push(("level", level.to_string()));
+        }
+        if let Some(only) = &self.only {
+            query.push(("only", only.to_string()));
+        }
+        if let Some(target) = &self.target {
+            query.push(("target", target.to_string()));
+        }
+        if let Some(before) = &self.before {
+            query.push(("before", before.to_string()));
+        }
+        if let Some(after) = &self.after {
+            query.push(("after", after.to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+    }
+}
+
+/// Stream every organization's new log entries: `GET /api/logs/stream`.
+///
+/// As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.
+pub async fn all_logs_stream<S: Streamer>(
+    streamer: &S,
+    request: AllLogsStreamRequest,
+) -> Result<Events<'_, RawEvent, S>, Error<S::Error>> {
+    open(streamer, &request).await
+}
+
+/// `GET /api/logs/messages`.
 pub const LOG_MESSAGES_LIST: Operation = Operation {
     id: "log_messages_list",
     method: Method::Get,
-    path: "/v1/logs/messages",
-    templates: &["com.hashinbox.logs:read"],
+    path: "/api/logs/messages",
+    templates: &[],
 };
 
 /// The input of [`log_messages_list`].
@@ -919,9 +1450,9 @@ impl Request for LogMessagesListRequest {
     }
 }
 
-/// List the log message templates: `GET /v1/logs/messages`.
+/// List the log message templates: `GET /api/logs/messages`.
 ///
-/// Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.
+/// Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.
 pub async fn log_messages_list<C: Client>(
     client: &C,
     request: LogMessagesListRequest,
@@ -929,12 +1460,12 @@ pub async fn log_messages_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/logs/targets`.
+/// `GET /api/org/logs/targets`.
 pub const LOG_TARGETS_LIST: Operation = Operation {
     id: "log_targets_list",
     method: Method::Get,
-    path: "/v1/logs/targets",
-    templates: &["com.hashinbox.logs:read"],
+    path: "/api/org/logs/targets",
+    templates: &["com.hashinbox.org.logs:read"],
 };
 
 /// The input of [`log_targets_list`].
@@ -952,7 +1483,7 @@ impl Request for LogTargetsListRequest {
     }
 }
 
-/// List the logged events: `GET /v1/logs/targets`.
+/// List the logged events: `GET /api/org/logs/targets`.
 ///
 /// Every event (`target`) a kept entry has, each once, in order: the values the `target` filter of the log lists and the stream takes.
 pub async fn log_targets_list<C: Client>(
@@ -962,12 +1493,12 @@ pub async fn log_targets_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/logs`.
+/// `GET /api/org/logs`.
 pub const LOGS_LIST: Operation = Operation {
     id: "logs_list",
     method: Method::Get,
-    path: "/v1/logs",
-    templates: &["com.hashinbox.logs:read"],
+    path: "/api/org/logs",
+    templates: &["com.hashinbox.org.logs:read"],
 };
 
 /// The input of [`logs_list`].
@@ -1055,9 +1586,9 @@ impl Request for LogsListRequest {
     }
 }
 
-/// List the kept log entries: `GET /v1/logs`.
+/// List the kept log entries: `GET /api/org/logs`.
 ///
-/// The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
+/// The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
 pub async fn logs_list<C: Client>(
     client: &C,
     request: LogsListRequest,
@@ -1065,12 +1596,12 @@ pub async fn logs_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/logs/stream`.
+/// `GET /api/org/logs/stream`.
 pub const LOGS_STREAM: Operation = Operation {
     id: "logs_stream",
     method: Method::Get,
-    path: "/v1/logs/stream",
-    templates: &["com.hashinbox.logs:read"],
+    path: "/api/org/logs/stream",
+    templates: &["com.hashinbox.org.logs:read"],
 };
 
 /// The input of [`logs_stream`].
@@ -1151,7 +1682,7 @@ impl Request for LogsStreamRequest {
     }
 }
 
-/// Stream new log entries: `GET /v1/logs/stream`.
+/// Stream new log entries: `GET /api/org/logs/stream`.
 ///
 /// `text/event-stream` of every entry kept from now on that the filters read (those of the list): one event per entry, its `data` a `LogEntry`, its `id` the entry's. A reader too slow for the feed gets `event: missed` with `{"missed": n}`, then the entries after. Comments keep the connection alive. After the stream window (15 s) the answer ends with `event: close`: ask again with the last `id` as `cursor` and every entry since is sent first, none twice.
 pub async fn logs_stream<S: Streamer>(
@@ -1161,18 +1692,18 @@ pub async fn logs_stream<S: Streamer>(
     open(streamer, &request).await
 }
 
-/// `GET /v1/markets/{name}/candles`.
+/// `GET /api/markets/{name}/candles`.
 pub const MARKET_CANDLES_LIST: Operation = Operation {
     id: "market_candles_list",
     method: Method::Get,
-    path: "/v1/markets/{name}/candles",
+    path: "/api/markets/{name}/candles",
     templates: &[],
 };
 
 /// The input of [`market_candles_list`].
 #[derive(Clone, Debug)]
 pub struct MarketCandlesListRequest {
-    /// Its name, as `GET /v1/markets` lists it.
+    /// Its name, as `GET /api/markets` lists it.
     pub name: String,
     /// The asset's ticker (`BTC`).
     pub asset: String,
@@ -1206,7 +1737,7 @@ impl Request for MarketCandlesListRequest {
     }
 }
 
-/// List a market's hourly candles of an asset: `GET /v1/markets/{name}/candles`.
+/// List a market's hourly candles of an asset: `GET /api/markets/{name}/candles`.
 ///
 /// The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.
 pub async fn market_candles_list<C: Client>(
@@ -1216,18 +1747,18 @@ pub async fn market_candles_list<C: Client>(
     call(client, &request).await
 }
 
-/// `PATCH /v1/markets/{name}`.
+/// `PATCH /api/markets/{name}`.
 pub const MARKET_UPDATE: Operation = Operation {
     id: "market_update",
     method: Method::Patch,
-    path: "/v1/markets/{name}",
+    path: "/api/markets/{name}",
     templates: &["com.hashinbox.markets"],
 };
 
 /// The input of [`market_update`].
 #[derive(Clone, Debug)]
 pub struct MarketUpdateRequest {
-    /// Its name, as `GET /v1/markets` lists it.
+    /// Its name, as `GET /api/markets` lists it.
     pub name: String,
     pub body: SetMarketRequest,
 }
@@ -1254,7 +1785,7 @@ impl Request for MarketUpdateRequest {
     }
 }
 
-/// Turn a market's feed on or off: `PATCH /v1/markets/{name}`.
+/// Turn a market's feed on or off: `PATCH /api/markets/{name}`.
 ///
 /// Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).
 pub async fn market_update<C: Client>(
@@ -1264,11 +1795,11 @@ pub async fn market_update<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/markets`.
+/// `GET /api/markets`.
 pub const MARKETS_LIST: Operation = Operation {
     id: "markets_list",
     method: Method::Get,
-    path: "/v1/markets",
+    path: "/api/markets",
     templates: &[],
 };
 
@@ -1287,7 +1818,7 @@ impl Request for MarketsListRequest {
     }
 }
 
-/// List the markets and the latest prices: `GET /v1/markets`.
+/// List the markets and the latest prices: `GET /api/markets`.
 ///
 /// Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.
 pub async fn markets_list<C: Client>(
@@ -1297,12 +1828,12 @@ pub async fn markets_list<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/networks/endpoints`.
+/// `POST /api/org/networks/endpoints`.
 pub const ENDPOINTS_CREATE: Operation = Operation {
     id: "endpoints_create",
     method: Method::Post,
-    path: "/v1/networks/endpoints",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/endpoints",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`endpoints_create`].
@@ -1326,7 +1857,7 @@ impl Request for EndpointsCreateRequest {
     }
 }
 
-/// Add RPC nodes to one or more networks: `POST /v1/networks/endpoints`.
+/// Add RPC nodes to one or more networks: `POST /api/org/networks/endpoints`.
 ///
 /// Appends each node after its network's current ones, stores every changed list in one write (all or none), then sends every later call of those networks to their new lists. A provider's nodes for several networks are added at once this way.
 pub async fn endpoints_create<C: Client>(
@@ -1336,20 +1867,20 @@ pub async fn endpoints_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks/{position}`.
+/// `GET /api/org/networks/{chain}/{network}/blocks/{position}`.
 pub const NETWORK_BLOCK_GET: Operation = Operation {
     id: "network_block_get",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/blocks/{position}",
-    templates: &["com.hashinbox.networks:read"],
+    path: "/api/org/networks/{chain}/{network}/blocks/{position}",
+    templates: &["com.hashinbox.org.networks:read"],
 };
 
 /// The input of [`network_block_get`].
 #[derive(Clone, Debug)]
 pub struct NetworkBlockGetRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     /// Native position (height or slot).
     pub position: i64,
@@ -1375,7 +1906,7 @@ impl Request for NetworkBlockGetRequest {
     }
 }
 
-/// Read one kept block of a network: `GET /v1/networks/{chain}/{network}/blocks/{position}`.
+/// Read one kept block of a network: `GET /api/org/networks/{chain}/{network}/blocks/{position}`.
 pub async fn network_block_get<C: Client>(
     client: &C,
     request: NetworkBlockGetRequest,
@@ -1383,20 +1914,20 @@ pub async fn network_block_get<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`.
+/// `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`.
 pub const NETWORK_BLOCK_TRANSACTIONS_LIST: Operation = Operation {
     id: "network_block_transactions_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/blocks/{position}/transactions",
-    templates: &["com.hashinbox.networks.transactions:read"],
+    path: "/api/org/networks/{chain}/{network}/blocks/{position}/transactions",
+    templates: &["com.hashinbox.org.networks.transactions:read"],
 };
 
 /// The input of [`network_block_transactions_list`].
 #[derive(Clone, Debug)]
 pub struct NetworkBlockTransactionsListRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     /// Native position (height or slot).
     pub position: i64,
@@ -1435,7 +1966,7 @@ impl Request for NetworkBlockTransactionsListRequest {
     }
 }
 
-/// List a live block's kept transactions: `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`.
+/// List a live block's kept transactions: `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`.
 pub async fn network_block_transactions_list<C: Client>(
     client: &C,
     request: NetworkBlockTransactionsListRequest,
@@ -1443,20 +1974,20 @@ pub async fn network_block_transactions_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/blocks`.
+/// `GET /api/org/networks/{chain}/{network}/blocks`.
 pub const NETWORK_BLOCKS_LIST: Operation = Operation {
     id: "network_blocks_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/blocks",
-    templates: &["com.hashinbox.networks:read"],
+    path: "/api/org/networks/{chain}/{network}/blocks",
+    templates: &["com.hashinbox.org.networks:read"],
 };
 
 /// The input of [`network_blocks_list`].
 #[derive(Clone, Debug)]
 pub struct NetworkBlocksListRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     /// `next_cursor` of the previous page; absent for the first page.
     pub cursor: Option<String>,
@@ -1492,7 +2023,7 @@ impl Request for NetworkBlocksListRequest {
     }
 }
 
-/// List a network's last kept blocks: `GET /v1/networks/{chain}/{network}/blocks`.
+/// List a network's last kept blocks: `GET /api/org/networks/{chain}/{network}/blocks`.
 ///
 /// Live kept blocks, latest first, a page at a time.
 pub async fn network_blocks_list<C: Client>(
@@ -1502,12 +2033,12 @@ pub async fn network_blocks_list<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+/// `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 pub const NETWORK_ENDPOINT_DELETE: Operation = Operation {
     id: "network_endpoint_delete",
     method: Method::Delete,
-    path: "/v1/networks/{chain}/{network}/endpoints/{id}",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/{chain}/{network}/endpoints/{id}",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`network_endpoint_delete`].
@@ -1539,7 +2070,7 @@ impl Request for NetworkEndpointDeleteRequest {
     }
 }
 
-/// Remove one RPC node of a network: `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+/// Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 ///
 /// Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
 pub async fn network_endpoint_delete<C: Client>(
@@ -1549,12 +2080,12 @@ pub async fn network_endpoint_delete<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+/// `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
 pub const NETWORK_ENDPOINT_FAILURES_LIST: Operation = Operation {
     id: "network_endpoint_failures_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/endpoints/{id}/failures",
-    templates: &["com.hashinbox.networks.endpoints:read"],
+    path: "/api/org/networks/{chain}/{network}/endpoints/{id}/failures",
+    templates: &["com.hashinbox.org.networks.endpoints:read"],
 };
 
 /// The input of [`network_endpoint_failures_list`].
@@ -1599,7 +2130,7 @@ impl Request for NetworkEndpointFailuresListRequest {
     }
 }
 
-/// List what disabled or enabled one RPC node: `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+/// List what disabled or enabled one RPC node: `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
 ///
 /// Every failure of the node it cannot recover from (which disabled it: `http_401`, `http_403`, `http_404`, `wrong_chain`, ...) and every disable or enable by hand (`manual`, `enabled`), newest first, a page at a time: when, the kind and why. The newest is its state. A failure it may recover from (a rate limit, a timeout) is in the logs (`rpc.http`).
 pub async fn network_endpoint_failures_list<C: Client>(
@@ -1609,12 +2140,12 @@ pub async fn network_endpoint_failures_list<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+/// `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 pub const NETWORK_ENDPOINT_STATE_UPDATE: Operation = Operation {
     id: "network_endpoint_state_update",
     method: Method::Put,
-    path: "/v1/networks/{chain}/{network}/endpoints/{id}/state",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/{chain}/{network}/endpoints/{id}/state",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`network_endpoint_state_update`].
@@ -1651,7 +2182,7 @@ impl Request for NetworkEndpointStateUpdateRequest {
     }
 }
 
-/// Enable or disable one RPC node of a network: `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+/// Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 ///
 /// Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
 pub async fn network_endpoint_state_update<C: Client>(
@@ -1661,20 +2192,20 @@ pub async fn network_endpoint_state_update<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/networks/{chain}/{network}/endpoints/test`.
+/// `POST /api/org/networks/{chain}/{network}/endpoints/test`.
 pub const NETWORK_ENDPOINT_TEST: Operation = Operation {
     id: "network_endpoint_test",
     method: Method::Post,
-    path: "/v1/networks/{chain}/{network}/endpoints/test",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/{chain}/{network}/endpoints/test",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`network_endpoint_test`].
 #[derive(Clone, Debug)]
 pub struct NetworkEndpointTestRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     pub body: RpcNodeTest,
 }
@@ -1702,7 +2233,7 @@ impl Request for NetworkEndpointTestRequest {
     }
 }
 
-/// Test an RPC node against a network, without adding it: `POST /v1/networks/{chain}/{network}/endpoints/test`.
+/// Test an RPC node against a network, without adding it: `POST /api/org/networks/{chain}/{network}/endpoints/test`.
 ///
 /// Asks the node its chain and tip once, as adding it would, and answers them; nothing is stored. A node that fails, or serves another chain, is refused with why (its chain id said).
 pub async fn network_endpoint_test<C: Client>(
@@ -1712,20 +2243,20 @@ pub async fn network_endpoint_test<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/networks/{chain}/{network}/endpoints`.
+/// `POST /api/org/networks/{chain}/{network}/endpoints`.
 pub const NETWORK_ENDPOINTS_CREATE: Operation = Operation {
     id: "network_endpoints_create",
     method: Method::Post,
-    path: "/v1/networks/{chain}/{network}/endpoints",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`network_endpoints_create`].
 #[derive(Clone, Debug)]
 pub struct NetworkEndpointsCreateRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     pub body: RpcNodes,
 }
@@ -1753,7 +2284,7 @@ impl Request for NetworkEndpointsCreateRequest {
     }
 }
 
-/// Add RPC nodes to a network: `POST /v1/networks/{chain}/{network}/endpoints`.
+/// Add RPC nodes to a network: `POST /api/org/networks/{chain}/{network}/endpoints`.
 ///
 /// Appends the nodes after the network's current ones, stores the list, then sends every later call of the network to it.
 pub async fn network_endpoints_create<C: Client>(
@@ -1763,20 +2294,20 @@ pub async fn network_endpoints_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/endpoints`.
+/// `GET /api/org/networks/{chain}/{network}/endpoints`.
 pub const NETWORK_ENDPOINTS_LIST: Operation = Operation {
     id: "network_endpoints_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/endpoints",
-    templates: &["com.hashinbox.networks.endpoints:read"],
+    path: "/api/org/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.org.networks.endpoints:read"],
 };
 
 /// The input of [`network_endpoints_list`].
 #[derive(Clone, Debug)]
 pub struct NetworkEndpointsListRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
 }
 
@@ -1799,7 +2330,7 @@ impl Request for NetworkEndpointsListRequest {
     }
 }
 
-/// List a network's RPC nodes: `GET /v1/networks/{chain}/{network}/endpoints`.
+/// List a network's RPC nodes: `GET /api/org/networks/{chain}/{network}/endpoints`.
 ///
 /// Its stored nodes in stored order: each one's id, URL (as `PUT` takes it) and position, its calls (`stats`, each written as it finishes) and, while disabled, the record that disabled it (`disabled`: its kind and why; null: enabled).
 pub async fn network_endpoints_list<C: Client>(
@@ -1809,20 +2340,20 @@ pub async fn network_endpoints_list<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/networks/{chain}/{network}/endpoints`.
+/// `PUT /api/org/networks/{chain}/{network}/endpoints`.
 pub const NETWORK_ENDPOINTS_REPLACE: Operation = Operation {
     id: "network_endpoints_replace",
     method: Method::Put,
-    path: "/v1/networks/{chain}/{network}/endpoints",
-    templates: &["com.hashinbox.networks.endpoints"],
+    path: "/api/org/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.org.networks.endpoints"],
 };
 
 /// The input of [`network_endpoints_replace`].
 #[derive(Clone, Debug)]
 pub struct NetworkEndpointsReplaceRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     pub body: RpcNodes,
 }
@@ -1850,7 +2381,7 @@ impl Request for NetworkEndpointsReplaceRequest {
     }
 }
 
-/// Replace a network's RPC nodes: `PUT /v1/networks/{chain}/{network}/endpoints`.
+/// Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
 ///
 /// Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
 pub async fn network_endpoints_replace<C: Client>(
@@ -1860,20 +2391,20 @@ pub async fn network_endpoints_replace<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/routes`.
+/// `GET /api/org/networks/{chain}/{network}/routes`.
 pub const NETWORK_ROUTES_LIST: Operation = Operation {
     id: "network_routes_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/routes",
-    templates: &["com.hashinbox.networks.routes:read"],
+    path: "/api/org/networks/{chain}/{network}/routes",
+    templates: &["com.hashinbox.org.networks.routes:read"],
 };
 
 /// The input of [`network_routes_list`].
 #[derive(Clone, Debug)]
 pub struct NetworkRoutesListRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
 }
 
@@ -1896,7 +2427,7 @@ impl Request for NetworkRoutesListRequest {
     }
 }
 
-/// List a network's routed methods: `GET /v1/networks/{chain}/{network}/routes`.
+/// List a network's routed methods: `GET /api/org/networks/{chain}/{network}/routes`.
 ///
 /// Each routed method and the nodes taking turns serving it, round robin. Every other method goes to the network's healthy node with the highest tip.
 pub async fn network_routes_list<C: Client>(
@@ -1906,20 +2437,20 @@ pub async fn network_routes_list<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/networks/{chain}/{network}/routes`.
+/// `PUT /api/org/networks/{chain}/{network}/routes`.
 pub const NETWORK_ROUTES_REPLACE: Operation = Operation {
     id: "network_routes_replace",
     method: Method::Put,
-    path: "/v1/networks/{chain}/{network}/routes",
-    templates: &["com.hashinbox.networks.routes"],
+    path: "/api/org/networks/{chain}/{network}/routes",
+    templates: &["com.hashinbox.org.networks.routes"],
 };
 
 /// The input of [`network_routes_replace`].
 #[derive(Clone, Debug)]
 pub struct NetworkRoutesReplaceRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     pub body: RpcRoutes,
 }
@@ -1947,7 +2478,7 @@ impl Request for NetworkRoutesReplaceRequest {
     }
 }
 
-/// Replace a network's routed methods: `PUT /v1/networks/{chain}/{network}/routes`.
+/// Replace a network's routed methods: `PUT /api/org/networks/{chain}/{network}/routes`.
 ///
 /// Stores the routes, then sends each routed method round robin over its nodes, and every other method to the healthy node with the highest tip. A routed call failing retryably moves to the next node, then to the network's other nodes. No node is asked.
 pub async fn network_routes_replace<C: Client>(
@@ -1957,20 +2488,20 @@ pub async fn network_routes_replace<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks/{chain}/{network}/transactions`.
+/// `GET /api/org/networks/{chain}/{network}/transactions`.
 pub const NETWORK_TRANSACTIONS_LIST: Operation = Operation {
     id: "network_transactions_list",
     method: Method::Get,
-    path: "/v1/networks/{chain}/{network}/transactions",
-    templates: &["com.hashinbox.networks.transactions:read"],
+    path: "/api/org/networks/{chain}/{network}/transactions",
+    templates: &["com.hashinbox.org.networks.transactions:read"],
 };
 
 /// The input of [`network_transactions_list`].
 #[derive(Clone, Debug)]
 pub struct NetworkTransactionsListRequest {
-    /// Chain name, as `GET /v1/networks` lists it.
+    /// Chain name, as `GET /api/org/networks` lists it.
     pub chain: String,
-    /// Network name, as `GET /v1/networks` lists it.
+    /// Network name, as `GET /api/org/networks` lists it.
     pub network: String,
     /// Only pending ones (true), oldest sent first; otherwise (the default)
     /// pending and mined in live blocks, newest first.
@@ -2012,7 +2543,7 @@ impl Request for NetworkTransactionsListRequest {
     }
 }
 
-/// List a network's transactions, or only its pending ones: `GET /v1/networks/{chain}/{network}/transactions`.
+/// List a network's transactions, or only its pending ones: `GET /api/org/networks/{chain}/{network}/transactions`.
 pub async fn network_transactions_list<C: Client>(
     client: &C,
     request: NetworkTransactionsListRequest,
@@ -2020,12 +2551,12 @@ pub async fn network_transactions_list<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/networks`.
+/// `POST /api/org/networks`.
 pub const NETWORKS_CREATE: Operation = Operation {
     id: "networks_create",
     method: Method::Post,
-    path: "/v1/networks",
-    templates: &["com.hashinbox.networks"],
+    path: "/api/org/networks",
+    templates: &["com.hashinbox.org.networks"],
 };
 
 /// The input of [`networks_create`].
@@ -2049,9 +2580,9 @@ impl Request for NetworksCreateRequest {
     }
 }
 
-/// Add a network: `POST /v1/networks`.
+/// Add a network: `POST /api/org/networks`.
 ///
-/// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+/// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
 pub async fn networks_create<C: Client>(
     client: &C,
     request: NetworksCreateRequest,
@@ -2059,12 +2590,12 @@ pub async fn networks_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/networks`.
+/// `GET /api/org/networks`.
 pub const NETWORKS_LIST: Operation = Operation {
     id: "networks_list",
     method: Method::Get,
-    path: "/v1/networks",
-    templates: &["com.hashinbox.networks:read"],
+    path: "/api/org/networks",
+    templates: &["com.hashinbox.org.networks:read"],
 };
 
 /// The input of [`networks_list`].
@@ -2082,7 +2613,7 @@ impl Request for NetworksListRequest {
     }
 }
 
-/// List every network, its assets, its RPC nodes, its indexing and its tip: `GET /v1/networks`.
+/// List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
 ///
 /// Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
 pub async fn networks_list<C: Client>(
@@ -2125,24 +2656,24 @@ pub async fn openapi_get<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/settings/{key}`.
+/// `PUT /api/org/settings/{key}`.
 pub const SETTING_UPDATE: Operation = Operation {
     id: "setting_update",
     method: Method::Put,
-    path: "/v1/settings/{key}",
-    templates: &["com.hashinbox.settings", "com.hashinbox.recovery"],
+    path: "/api/org/settings/{key}",
+    templates: &["com.hashinbox.org.settings"],
 };
 
 /// The input of [`setting_update`].
 #[derive(Clone, Debug)]
 pub struct SettingUpdateRequest {
-    /// Its key, as `GET /v1/settings` lists it.
+    /// Its key, as `GET /api/org/settings` lists it.
     pub key: String,
     pub body: WriteSettingRequest,
 }
 
 /// The output of [`setting_update`].
-pub type SettingUpdateResponse = Listed;
+pub type SettingUpdateResponse = Setting;
 
 impl Request for SettingUpdateRequest {
     type Response = SettingUpdateResponse;
@@ -2163,9 +2694,9 @@ impl Request for SettingUpdateRequest {
     }
 }
 
-/// Write a setting: `PUT /v1/settings/{key}`.
+/// Write a setting: `PUT /api/org/settings/{key}`.
 ///
-/// Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
+/// Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.
 pub async fn setting_update<C: Client>(
     client: &C,
     request: SettingUpdateRequest,
@@ -2173,12 +2704,12 @@ pub async fn setting_update<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/settings`.
+/// `GET /api/org/settings`.
 pub const SETTINGS_LIST: Operation = Operation {
     id: "settings_list",
     method: Method::Get,
-    path: "/v1/settings",
-    templates: &["com.hashinbox.settings:read"],
+    path: "/api/org/settings",
+    templates: &["com.hashinbox.org.settings:read"],
 };
 
 /// The input of [`settings_list`].
@@ -2196,9 +2727,9 @@ impl Request for SettingsListRequest {
     }
 }
 
-/// List the settings: `GET /v1/settings`.
+/// List the settings: `GET /api/org/settings`.
 ///
-/// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
+/// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.
 pub async fn settings_list<C: Client>(
     client: &C,
     request: SettingsListRequest,
@@ -2206,12 +2737,55 @@ pub async fn settings_list<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/stats`.
+/// `GET /api/stats`.
+pub const ALL_STATS_GET: Operation = Operation {
+    id: "all_stats_get",
+    method: Method::Get,
+    path: "/api/stats",
+    templates: &["com.hashinbox.stats:read"],
+};
+
+/// The input of [`all_stats_get`].
+#[derive(Clone, Debug, Default)]
+pub struct AllStatsGetRequest {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    pub org: Option<String>,
+}
+
+/// The output of [`all_stats_get`].
+pub type AllStatsGetResponse = Stats;
+
+impl Request for AllStatsGetRequest {
+    type Response = AllStatsGetResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_STATS_GET
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(org) = &self.org {
+            query.push(("org", org.to_string()));
+        }
+    }
+}
+
+/// Read what the store holds of every organization: `GET /api/stats`.
+///
+/// As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).
+pub async fn all_stats_get<C: Client>(
+    client: &C,
+    request: AllStatsGetRequest,
+) -> Result<AllStatsGetResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/org/stats`.
 pub const STATS_GET: Operation = Operation {
     id: "stats_get",
     method: Method::Get,
-    path: "/v1/stats",
-    templates: &["com.hashinbox.stats:read"],
+    path: "/api/org/stats",
+    templates: &["com.hashinbox.org.stats:read"],
 };
 
 /// The input of [`stats_get`].
@@ -2229,7 +2803,7 @@ impl Request for StatsGetRequest {
     }
 }
 
-/// Read what the store holds and its last day: `GET /v1/stats`.
+/// Read what the store holds and its last day: `GET /api/org/stats`.
 ///
 /// Counts across every network, and per hour over the last day: blocks and transactions by chain time (up to the newest kept block), jobs and trigger runs by this server's time.
 pub async fn stats_get<C: Client>(
@@ -2239,12 +2813,12 @@ pub async fn stats_get<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/wallets/{id}/transactions`.
+/// `POST /api/org/wallets/{id}/transactions`.
 pub const WALLET_PAYMENT_SEND: Operation = Operation {
     id: "wallet_payment_send",
     method: Method::Post,
-    path: "/v1/wallets/{id}/transactions",
-    templates: &["com.hashinbox.wallets[{id}].transactions"],
+    path: "/api/org/wallets/{id}/transactions",
+    templates: &["com.hashinbox.org.wallets[{id}].transactions"],
 };
 
 /// The input of [`wallet_payment_send`].
@@ -2277,9 +2851,9 @@ impl Request for WalletPaymentSendRequest {
     }
 }
 
-/// Enqueue a payment from a wallet: `POST /v1/wallets/{id}/transactions`.
+/// Enqueue a payment from a wallet: `POST /api/org/wallets/{id}/transactions`.
 ///
-/// Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
+/// Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
 pub async fn wallet_payment_send<C: Client>(
     client: &C,
     request: WalletPaymentSendRequest,
@@ -2287,12 +2861,12 @@ pub async fn wallet_payment_send<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/wallets/tags`.
+/// `GET /api/org/wallets/tags`.
 pub const TAGS_LIST: Operation = Operation {
     id: "tags_list",
     method: Method::Get,
-    path: "/v1/wallets/tags",
-    templates: &["com.hashinbox.wallets.tags:read"],
+    path: "/api/org/wallets/tags",
+    templates: &["com.hashinbox.org.wallets.tags:read"],
 };
 
 /// The input of [`tags_list`].
@@ -2324,7 +2898,7 @@ impl Request for TagsListRequest {
     }
 }
 
-/// List the tags in use: `GET /v1/wallets/tags`.
+/// List the tags in use: `GET /api/org/wallets/tags`.
 pub async fn tags_list<C: Client>(
     client: &C,
     request: TagsListRequest,
@@ -2332,12 +2906,12 @@ pub async fn tags_list<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/triggers/{id}`.
+/// `DELETE /api/org/triggers/{id}`.
 pub const TRIGGER_DELETE: Operation = Operation {
     id: "trigger_delete",
     method: Method::Delete,
-    path: "/v1/triggers/{id}",
-    templates: &["com.hashinbox.triggers"],
+    path: "/api/org/triggers/{id}",
+    templates: &["com.hashinbox.org.triggers"],
 };
 
 /// The input of [`trigger_delete`].
@@ -2365,7 +2939,7 @@ impl Request for TriggerDeleteRequest {
     }
 }
 
-/// Delete a trigger and its runs: `DELETE /v1/triggers/{id}`.
+/// Delete a trigger and its runs: `DELETE /api/org/triggers/{id}`.
 pub async fn trigger_delete<C: Client>(
     client: &C,
     request: TriggerDeleteRequest,
@@ -2373,12 +2947,12 @@ pub async fn trigger_delete<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/triggers/{id}`.
+/// `GET /api/org/triggers/{id}`.
 pub const TRIGGER_GET: Operation = Operation {
     id: "trigger_get",
     method: Method::Get,
-    path: "/v1/triggers/{id}",
-    templates: &["com.hashinbox.triggers:read"],
+    path: "/api/org/triggers/{id}",
+    templates: &["com.hashinbox.org.triggers:read"],
 };
 
 /// The input of [`trigger_get`].
@@ -2406,7 +2980,7 @@ impl Request for TriggerGetRequest {
     }
 }
 
-/// Read a trigger: `GET /v1/triggers/{id}`.
+/// Read a trigger: `GET /api/org/triggers/{id}`.
 pub async fn trigger_get<C: Client>(
     client: &C,
     request: TriggerGetRequest,
@@ -2414,12 +2988,12 @@ pub async fn trigger_get<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/triggers/{id}`.
+/// `PUT /api/org/triggers/{id}`.
 pub const TRIGGER_REPLACE: Operation = Operation {
     id: "trigger_replace",
     method: Method::Put,
-    path: "/v1/triggers/{id}",
-    templates: &["com.hashinbox.triggers"],
+    path: "/api/org/triggers/{id}",
+    templates: &["com.hashinbox.org.triggers"],
 };
 
 /// The input of [`trigger_replace`].
@@ -2452,7 +3026,7 @@ impl Request for TriggerReplaceRequest {
     }
 }
 
-/// Replace a trigger: `PUT /v1/triggers/{id}`.
+/// Replace a trigger: `PUT /api/org/triggers/{id}`.
 ///
 /// Replaces everything but its id and creation time; a body `id` is refused. Setting `enabled` to false pauses it.
 pub async fn trigger_replace<C: Client>(
@@ -2462,12 +3036,12 @@ pub async fn trigger_replace<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/triggers/{id}/runs`.
+/// `GET /api/org/triggers/{id}/runs`.
 pub const TRIGGER_RUNS_LIST: Operation = Operation {
     id: "trigger_runs_list",
     method: Method::Get,
-    path: "/v1/triggers/{id}/runs",
-    templates: &["com.hashinbox.triggers.runs:read"],
+    path: "/api/org/triggers/{id}/runs",
+    templates: &["com.hashinbox.org.triggers.runs:read"],
 };
 
 /// The input of [`trigger_runs_list`].
@@ -2508,7 +3082,7 @@ impl Request for TriggerRunsListRequest {
     }
 }
 
-/// List a trigger's latest runs: `GET /v1/triggers/{id}/runs`.
+/// List a trigger's latest runs: `GET /api/org/triggers/{id}/runs`.
 pub async fn trigger_runs_list<C: Client>(
     client: &C,
     request: TriggerRunsListRequest,
@@ -2516,12 +3090,12 @@ pub async fn trigger_runs_list<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/triggers`.
+/// `POST /api/org/triggers`.
 pub const TRIGGERS_CREATE: Operation = Operation {
     id: "triggers_create",
     method: Method::Post,
-    path: "/v1/triggers",
-    templates: &["com.hashinbox.triggers"],
+    path: "/api/org/triggers",
+    templates: &["com.hashinbox.org.triggers"],
 };
 
 /// The input of [`triggers_create`].
@@ -2545,7 +3119,7 @@ impl Request for TriggersCreateRequest {
     }
 }
 
-/// Create triggers: `POST /v1/triggers`.
+/// Create triggers: `POST /api/org/triggers`.
 ///
 /// Stores every trigger or none, all on one configured network, each with an `id` chosen here that never changes: a template of several triggers (gas funding and sweep) never lands half.
 pub async fn triggers_create<C: Client>(
@@ -2555,12 +3129,12 @@ pub async fn triggers_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/triggers`.
+/// `GET /api/org/triggers`.
 pub const TRIGGERS_LIST: Operation = Operation {
     id: "triggers_list",
     method: Method::Get,
-    path: "/v1/triggers",
-    templates: &["com.hashinbox.triggers:read"],
+    path: "/api/org/triggers",
+    templates: &["com.hashinbox.org.triggers:read"],
 };
 
 /// The input of [`triggers_list`].
@@ -2592,7 +3166,7 @@ impl Request for TriggersListRequest {
     }
 }
 
-/// List triggers: `GET /v1/triggers`.
+/// List triggers: `GET /api/org/triggers`.
 pub async fn triggers_list<C: Client>(
     client: &C,
     request: TriggersListRequest,
@@ -2600,12 +3174,12 @@ pub async fn triggers_list<C: Client>(
     call(client, &request).await
 }
 
-/// `PUT /v1/wallets/{id}/tags/{tag}`.
+/// `PUT /api/org/wallets/{id}/tags/{tag}`.
 pub const WALLET_TAG_ADD: Operation = Operation {
     id: "wallet_tag_add",
     method: Method::Put,
-    path: "/v1/wallets/{id}/tags/{tag}",
-    templates: &["com.hashinbox.wallets[{id}].tags"],
+    path: "/api/org/wallets/{id}/tags/{tag}",
+    templates: &["com.hashinbox.org.wallets[{id}].tags"],
 };
 
 /// The input of [`wallet_tag_add`].
@@ -2636,7 +3210,7 @@ impl Request for WalletTagAddRequest {
     }
 }
 
-/// Tag a wallet: `PUT /v1/wallets/{id}/tags/{tag}`.
+/// Tag a wallet: `PUT /api/org/wallets/{id}/tags/{tag}`.
 ///
 /// Tags the wallet, keyed or watch-only; tagging twice keeps one tag.
 pub async fn wallet_tag_add<C: Client>(
@@ -2646,12 +3220,12 @@ pub async fn wallet_tag_add<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/wallets/{id}/tags/{tag}`.
+/// `DELETE /api/org/wallets/{id}/tags/{tag}`.
 pub const WALLET_TAG_REMOVE: Operation = Operation {
     id: "wallet_tag_remove",
     method: Method::Delete,
-    path: "/v1/wallets/{id}/tags/{tag}",
-    templates: &["com.hashinbox.wallets[{id}].tags"],
+    path: "/api/org/wallets/{id}/tags/{tag}",
+    templates: &["com.hashinbox.org.wallets[{id}].tags"],
 };
 
 /// The input of [`wallet_tag_remove`].
@@ -2682,7 +3256,7 @@ impl Request for WalletTagRemoveRequest {
     }
 }
 
-/// Untag a wallet: `DELETE /v1/wallets/{id}/tags/{tag}`.
+/// Untag a wallet: `DELETE /api/org/wallets/{id}/tags/{tag}`.
 ///
 /// Removes the tag from the wallet.
 pub async fn wallet_tag_remove<C: Client>(
@@ -2692,12 +3266,12 @@ pub async fn wallet_tag_remove<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/wallets/{id}`.
+/// `GET /api/org/wallets/{id}`.
 pub const WALLET_GET: Operation = Operation {
     id: "wallet_get",
     method: Method::Get,
-    path: "/v1/wallets/{id}",
-    templates: &["com.hashinbox.wallets[{id}]:read"],
+    path: "/api/org/wallets/{id}",
+    templates: &["com.hashinbox.org.wallets[{id}]:read"],
 };
 
 /// The input of [`wallet_get`].
@@ -2725,7 +3299,7 @@ impl Request for WalletGetRequest {
     }
 }
 
-/// Read one wallet's public metadata: `GET /v1/wallets/{id}`.
+/// Read one wallet's public metadata: `GET /api/org/wallets/{id}`.
 ///
 /// The wallet's network, canonical address, whether it is keyed, the assets it is indexed in and how far each is; never its key.
 pub async fn wallet_get<C: Client>(
@@ -2735,12 +3309,12 @@ pub async fn wallet_get<C: Client>(
     call(client, &request).await
 }
 
-/// `DELETE /v1/wallets/{id}/indexes/{asset}`.
+/// `DELETE /api/org/wallets/{id}/indexes/{asset}`.
 pub const WALLET_INDEX_DELETE: Operation = Operation {
     id: "wallet_index_delete",
     method: Method::Delete,
-    path: "/v1/wallets/{id}/indexes/{asset}",
-    templates: &["com.hashinbox.wallets[{id}].indexes"],
+    path: "/api/org/wallets/{id}/indexes/{asset}",
+    templates: &["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /// The input of [`wallet_index_delete`].
@@ -2771,7 +3345,7 @@ impl Request for WalletIndexDeleteRequest {
     }
 }
 
-/// Stop indexing a wallet in an asset: `DELETE /v1/wallets/{id}/indexes/{asset}`.
+/// Stop indexing a wallet in an asset: `DELETE /api/org/wallets/{id}/indexes/{asset}`.
 ///
 /// Forgets the index and its progress: its balance and history are no longer read. Creating it again starts from its new start.
 pub async fn wallet_index_delete<C: Client>(
@@ -2781,12 +3355,12 @@ pub async fn wallet_index_delete<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+/// `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
 pub const WALLET_INDEX_LEGS_LIST: Operation = Operation {
     id: "wallet_index_legs_list",
     method: Method::Get,
-    path: "/v1/wallets/{id}/indexes/{asset}/legs",
-    templates: &["com.hashinbox.wallets[{id}].indexes:read"],
+    path: "/api/org/wallets/{id}/indexes/{asset}/legs",
+    templates: &["com.hashinbox.org.wallets[{id}].indexes:read"],
 };
 
 /// The input of [`wallet_index_legs_list`].
@@ -2830,7 +3404,7 @@ impl Request for WalletIndexLegsListRequest {
     }
 }
 
-/// List an index's mined legs: `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+/// List an index's mined legs: `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
 ///
 /// The index's legs in live blocks, latest first, each with the balance right after it. Its pending legs are on the index itself.
 pub async fn wallet_index_legs_list<C: Client>(
@@ -2840,12 +3414,12 @@ pub async fn wallet_index_legs_list<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+/// `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
 pub const WALLET_INDEX_RECONCILE: Operation = Operation {
     id: "wallet_index_reconcile",
     method: Method::Post,
-    path: "/v1/wallets/{id}/indexes/{asset}/reconcile",
-    templates: &["com.hashinbox.wallets[{id}].indexes"],
+    path: "/api/org/wallets/{id}/indexes/{asset}/reconcile",
+    templates: &["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /// The input of [`wallet_index_reconcile`].
@@ -2876,7 +3450,7 @@ impl Request for WalletIndexReconcileRequest {
     }
 }
 
-/// Reconcile a wallet's index with the chain's balance: `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+/// Reconcile a wallet's index with the chain's balance: `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
 ///
 /// Deletes the index's mined legs above the chain's final block and unsets its progress: its balances read null until the next indexing step reads the chain's balance at a final block, appends one `adjustment` leg of the difference and reads on from there. Pending legs stay. Corrects what indexing cannot see, such as ether a contract sent. Only on chains that read balances (Solana, Ethereum).
 pub async fn wallet_index_reconcile<C: Client>(
@@ -2886,12 +3460,12 @@ pub async fn wallet_index_reconcile<C: Client>(
     call(client, &request).await
 }
 
-/// `PATCH /v1/wallets/{id}/indexes/{asset}`.
+/// `PATCH /api/org/wallets/{id}/indexes/{asset}`.
 pub const WALLET_INDEX_UPDATE: Operation = Operation {
     id: "wallet_index_update",
     method: Method::Patch,
-    path: "/v1/wallets/{id}/indexes/{asset}",
-    templates: &["com.hashinbox.wallets[{id}].indexes"],
+    path: "/api/org/wallets/{id}/indexes/{asset}",
+    templates: &["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /// The input of [`wallet_index_update`].
@@ -2927,7 +3501,7 @@ impl Request for WalletIndexUpdateRequest {
     }
 }
 
-/// Pause or resume a wallet's index: `PATCH /v1/wallets/{id}/indexes/{asset}`.
+/// Pause or resume a wallet's index: `PATCH /api/org/wallets/{id}/indexes/{asset}`.
 ///
 /// `paused`: skipped, no facts kept for blocks while paused; what is kept stays. `indexing`: from `paused` or `no_data` (clearing its reason), it continues from its last indexed block, backfilling what it missed. On a chain that reads balances (Solana, Ethereum) one left behind the chain's final block is not read back: its balance is read there and one `adjustment` leg closes the gap.
 pub async fn wallet_index_update<C: Client>(
@@ -2937,12 +3511,12 @@ pub async fn wallet_index_update<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/wallets/{id}/indexes`.
+/// `POST /api/org/wallets/{id}/indexes`.
 pub const WALLET_INDEXES_CREATE: Operation = Operation {
     id: "wallet_indexes_create",
     method: Method::Post,
-    path: "/v1/wallets/{id}/indexes",
-    templates: &["com.hashinbox.wallets[{id}].indexes"],
+    path: "/api/org/wallets/{id}/indexes",
+    templates: &["com.hashinbox.org.wallets[{id}].indexes"],
 };
 
 /// The input of [`wallet_indexes_create`].
@@ -2975,7 +3549,7 @@ impl Request for WalletIndexesCreateRequest {
     }
 }
 
-/// Index a wallet in an asset: `POST /v1/wallets/{id}/indexes`.
+/// Index a wallet in an asset: `POST /api/org/wallets/{id}/indexes`.
 ///
 /// Indexes the wallet in `asset` from `start` (absent: the chain's tip), at once (the network's next indexing step picks it). An asset already indexed keeps its first start (200). A `start` above the chain's tip, or below it less the network's `max_depth`, is refused (400). On a chain that reads balances (Solana, Ethereum) the index starts at the chain's final block whatever `start` says (kept as `requested_from`): its balances are null until the chain's balance read there opens it with an `adjustment` leg. A start the node no longer serves moves forward to the first block it serves before indexing begins.
 pub async fn wallet_indexes_create<C: Client>(
@@ -2985,12 +3559,12 @@ pub async fn wallet_indexes_create<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /v1/wallets`.
+/// `POST /api/org/wallets`.
 pub const WALLETS_CREATE: Operation = Operation {
     id: "wallets_create",
     method: Method::Post,
-    path: "/v1/wallets",
-    templates: &["com.hashinbox.wallets"],
+    path: "/api/org/wallets",
+    templates: &["com.hashinbox.org.wallets"],
 };
 
 /// The input of [`wallets_create`].
@@ -3014,9 +3588,9 @@ impl Request for WalletsCreateRequest {
     }
 }
 
-/// Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /v1/wallets`.
+/// Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /api/org/wallets`.
 ///
-/// With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
+/// With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
 pub async fn wallets_create<C: Client>(
     client: &C,
     request: WalletsCreateRequest,
@@ -3024,12 +3598,12 @@ pub async fn wallets_create<C: Client>(
     call(client, &request).await
 }
 
-/// `GET /v1/wallets`.
+/// `GET /api/org/wallets`.
 pub const WALLETS_LIST: Operation = Operation {
     id: "wallets_list",
     method: Method::Get,
-    path: "/v1/wallets",
-    templates: &["com.hashinbox.wallets:read"],
+    path: "/api/org/wallets",
+    templates: &["com.hashinbox.org.wallets:read"],
 };
 
 /// The input of [`wallets_list`].
@@ -3061,7 +3635,7 @@ impl Request for WalletsListRequest {
     }
 }
 
-/// List the wallets: `GET /v1/wallets`.
+/// List the wallets: `GET /api/org/wallets`.
 ///
 /// Keyed wallets and watched addresses, a page in wallet ID order, each with its tags and its indexes: their balances (exact atomic units), progress and legs. A caller granted only some wallets reads each by its ID.
 pub async fn wallets_list<C: Client>(

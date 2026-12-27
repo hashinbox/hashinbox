@@ -1,22 +1,25 @@
 // What the whole app shares: the server's setup state and name (`GET
-// /v1/version`), the assets wallets can be made in, and the toast. Pages
+// /api/version`, `GET /api/org`), the assets wallets can be made in, and the toast. Pages
 // read it with selectors (`useApp((s) => s.listings)`) and report with
 // `notify` and `fail`.
 import { create } from 'zustand';
-import { ApiError, type Listing } from '@hashinbox/client';
+import { ApiError, type Listing, type OrganizationRead } from '@hashinbox/client';
 import type { Message } from '@/_components/toast';
 
 /**
- * Where setup stands (`GET /v1/version`): not asked yet, no user (fresh
- * install, until setup is done), or done.
+ * Where setup stands (`GET /api/version`): not asked yet, no user (fresh
+ * install, until setup is done), or done; `lost`: no such organization, or not
+ * the user's.
  */
-export type Root = 'unknown' | 'missing' | 'present';
+export type Root = 'unknown' | 'missing' | 'present' | 'lost';
 
 interface AppState {
   /** The organization's name: the `instance` setting, `hashinbox` when unset. */
   name: string;
   root: Root;
-  /** `GET /v1/assets`: what amounts are denominated in. */
+  /** The organization this dashboard is (`GET /api/org`), once read. */
+  org: OrganizationRead | null;
+  /** `GET /api/org/assets`: what amounts are denominated in. */
   listings: Listing[];
   toast: Message | null;
 }
@@ -24,6 +27,7 @@ interface AppState {
 export const useApp = create<AppState>()(() => ({
   name: 'hashinbox',
   root: 'unknown',
+  org: null,
   listings: [],
   toast: null,
 }));

@@ -39,7 +39,7 @@ struct Times {
 /// signature not checked (the key is its issuer's, known to a later layer:
 /// [`verify`]). No token passes; any other token must be a JWT. Checked in
 /// order: decoded (else [`Rejected::Malformed`]); `nbf`, `iat`; `exp`. A
-/// refusal is answered `reject(why)`.
+/// refusal is answered `reject(why)` ([`BearerMiddleware::refuse`]).
 #[derive(Clone)]
 pub struct JwtMiddleware<C> {
     reject: fn(Rejected) -> Response,
@@ -107,7 +107,7 @@ where
                 request.extensions_mut().insert(parsed);
                 next.run(request).await
             }
-            Err(why) => (self.reject)(why),
+            Err(why) => BearerMiddleware::refuse(&request, (self.reject)(why)),
         }
     }
 }

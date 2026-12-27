@@ -55,7 +55,7 @@ pub struct Operation {
     pub id: &'static str,
     /// Its method.
     pub method: Method,
-    /// Its path template: `/v1/wallets/{id}`.
+    /// Its path template: `/api/org/wallets/{id}`.
     pub path: &'static str,
     /// Its scope templates.
     pub templates: &'static [&'static str],

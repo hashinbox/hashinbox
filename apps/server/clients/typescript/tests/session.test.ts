@@ -110,5 +110,5 @@ test("can() fills each hole, escaped", () => {
 test("a session holds what its scopes depend on, as the server expands them", () => {
   const session = Session.parse(vectors.sessions[1].token);
   assert.equal(session.can(walletsCreateOperation), true, "triggers: wallets");
-  assert.ok(session.scopes.covers("com.hashinbox.jobs"), "wallets: jobs");
+  assert.ok(session.scopes.covers("com.hashinbox.org.jobs"), "wallets: jobs");
 });

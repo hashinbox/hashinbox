@@ -4,7 +4,7 @@
 use diesel::QueryResult;
 use diesel_async::{AsyncConnection, TransactionManager};
 
-use crate::{Conn, driver};
+use crate::{Conn, db};
 
 /// The connection's own transaction manager.
 type Manager = <Conn as AsyncConnection>::TransactionManager;
@@ -14,11 +14,10 @@ type Manager = <Conn as AsyncConnection>::TransactionManager;
 /// transaction, `work` runs in it: no savepoint, the outer one commits or
 /// rolls back all of it.
 ///
-/// It locks nothing by itself: on Postgres another transaction may change
-/// what `work` read before it commits. SQLite runs one write transaction at
-/// a time.
+/// It locks nothing by itself: another transaction may change what `work` read
+/// before it commits.
 ///
-/// `work` must propagate database errors. On Postgres a statement error aborts
+/// `work` must propagate database errors. A statement error aborts
 /// the transaction: swallowing it can make `COMMIT` roll back without reporting
 /// another error.
 ///
@@ -37,13 +36,12 @@ pub async fn begin<T, E>(
 where
     E: From<diesel::result::Error>,
 {
-    run(conn, driver::WRITE, work).await
+    run(conn, db::WRITE, work).await
 }
 
 /// Runs `work` in one read transaction (one snapshot) on `conn`, or reuses the
 /// existing transaction without changing its isolation, as [`begin`].
-/// A [`begin`] inside it passes through:
-/// on SQLite the write then takes the lock midway and may fail busy; start
+/// A [`begin`] inside it passes through, and Postgres refuses its write: start
 /// with [`begin`] when the work writes.
 ///
 /// # Errors
@@ -56,7 +54,7 @@ pub async fn read<T, E>(
 where
     E: From<diesel::result::Error>,
 {
-    run(conn, driver::READ, work).await
+    run(conn, db::READ, work).await
 }
 
 /// Whether `conn` is in a transaction.
@@ -80,7 +78,7 @@ where
     if in_transaction(conn)? {
         return work(conn).await;
     }
-    driver::start(conn, sql).await?;
+    db::start(conn, sql).await?;
     let done = work(conn).await;
     let ended = match &done {
         Ok(_) => Manager::commit_transaction(conn).await,

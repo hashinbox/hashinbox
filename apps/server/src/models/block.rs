@@ -11,7 +11,12 @@ use diesel::{
 };
 
 use super::{
-    Id, IdError, Leg, id::typed_id, int, leg::Legs, schema::block, transaction::Transaction, uint,
+    Id, IdError, Leg,
+    id::typed_id,
+    leg::Legs,
+    organization::{OrgId, Rows, rows_of},
+    schema::block,
+    transaction::Transaction,
 };
 
 /// A block's id: `{chain}.{network}.{hash in hex}`.
@@ -104,17 +109,17 @@ impl TryFrom<&Block> for BlockHeader {
     fn try_from(row: &Block) -> error::Result<Self> {
         let parent = match (row.parent_position, &row.parent_hash) {
             (Some(position), Some(hash)) => Some(BlockParent {
-                position: uint(position)?,
+                position: u64::try_from(position)?,
                 hash: BlockHash(hash.clone()),
             }),
             _ => None,
         };
         Ok(Self {
-            position: uint(row.position)?,
-            height: uint(row.height)?,
+            position: u64::try_from(row.position)?,
+            height: u64::try_from(row.height)?,
             hash: BlockHash(row.hash.clone()),
             parent,
-            timestamp: row.timestamp.map(uint).transpose()?,
+            timestamp: row.timestamp.map(u64::try_from).transpose()?,
         })
     }
 }
@@ -128,7 +133,7 @@ impl TryFrom<&base::Block> for Block {
     fn try_from(block: &base::Block) -> error::Result<Self> {
         let header = &block.header;
         let id = BlockId::new(&block.network, &header.hash)?;
-        let position = int(header.position)?;
+        let position = i64::try_from(header.position)?;
         let mut transactions = block
             .transactions
             .iter()
@@ -156,16 +161,16 @@ impl TryFrom<&base::Block> for Block {
             chain: block.network.chain.to_string(),
             network: block.network.name.clone(),
             position,
-            height: int(header.height)?,
+            height: i64::try_from(header.height)?,
             hash: header.hash.0.clone(),
             parent: None,
             parent_position: header
                 .parent
                 .as_ref()
-                .map(|parent| int(parent.position))
+                .map(|parent| i64::try_from(parent.position))
                 .transpose()?,
             parent_hash: header.parent.as_ref().map(|parent| parent.hash.0.clone()),
-            timestamp: header.timestamp.map(int).transpose()?,
+            timestamp: header.timestamp.map(i64::try_from).transpose()?,
             transactions,
             rewards,
             id,
@@ -284,16 +289,17 @@ pub(crate) mod db {
         }
     }
 
-    /// The blocks of `network`.
+    /// The blocks of `$org` on `$network`.
     macro_rules! of {
-        ($network:expr) => {
+        ($org:expr, $network:expr) => {
             block::table
+                .filter(block::org_id.eq($org))
                 .filter(block::chain.eq($network.chain.as_str()))
                 .filter(block::network.eq($network.name.as_str()))
         };
     }
 
-    /// Keeps `block`'s row, no index moved and none of its facts written:
+    /// Keeps `block`'s row in `org`, no index moved and none of its facts written:
     /// inserts it linked to its kept parent and links a kept child to it;
     /// one with its id already kept is a no-op.
     ///
@@ -301,7 +307,11 @@ pub(crate) mod db {
     ///
     /// When another block of its network is kept at its position, a value
     /// does not decode or a write fails.
-    pub(crate) async fn insert(conn: &mut Conn, block: &mut Block) -> error::Result<()> {
+    pub(crate) async fn insert(
+        conn: &mut Conn,
+        org: &OrgId,
+        block: &mut Block,
+    ) -> error::Result<()> {
         let parent = block
             .parent_hash
             .clone()
@@ -309,7 +319,7 @@ pub(crate) mod db {
             .transpose()?;
         block.parent = match &parent {
             Some(parent) => block::table
-                .find(parent)
+                .find((org, parent))
                 .select(block::id)
                 .first::<BlockId>(conn)
                 .await
@@ -317,8 +327,8 @@ pub(crate) mod db {
             None => None,
         };
         let added = diesel::insert_into(block::table)
-            .values(&*block)
-            .on_conflict(block::id)
+            .values((block::org_id.eq(org), &*block))
+            .on_conflict((block::org_id, block::id))
             .do_nothing()
             .execute(conn)
             .await;
@@ -339,6 +349,7 @@ pub(crate) mod db {
         }
         diesel::update(
             block::table
+                .filter(block::org_id.eq(org))
                 .filter(block::chain.eq(&block.chain))
                 .filter(block::network.eq(&block.network))
                 .filter(block::parent.is_null())
@@ -354,10 +365,11 @@ pub(crate) mod db {
     /// when given, latest first.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         page: Page<i64>,
     ) -> QueryResult<Vec<Block>> {
-        let mut query = of!(network).into_boxed();
+        let mut query = of!(org, network).into_boxed();
         if let Some(before) = page.after {
             query = query.filter(block::position.lt(before));
         }
@@ -373,10 +385,11 @@ pub(crate) mod db {
     /// The block of `network` at `position`; not found unless kept.
     pub(crate) async fn get_by_position(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         position: i64,
     ) -> QueryResult<Block> {
-        let row = of!(network)
+        let row = of!(org, network)
             .filter(block::position.eq(position))
             .select(Row::as_select())
             .first(conn)
@@ -384,23 +397,32 @@ pub(crate) mod db {
         Ok(Block::from(row))
     }
 
-    /// How many blocks of every network are kept.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
-        block::table.count().get_result(conn).await
+    /// How many blocks of every network `rows` takes.
+    pub(crate) async fn count(conn: &mut Conn, rows: &Rows) -> QueryResult<i64> {
+        rows_of!(block::table, block::org_id, rows)
+            .count()
+            .get_result(conn)
+            .await
     }
 
-    /// The stamp (Unix seconds) of the newest block of any network.
-    pub(crate) async fn get_newest_stamp(conn: &mut Conn) -> QueryResult<Option<i64>> {
-        block::table
+    /// The stamp (Unix seconds) of the newest block of any network
+    /// `rows` takes.
+    pub(crate) async fn get_newest_stamp(conn: &mut Conn, rows: &Rows) -> QueryResult<Option<i64>> {
+        rows_of!(block::table, block::org_id, rows)
             .select(diesel::dsl::max(block::timestamp))
             .first(conn)
             .await
     }
 
-    /// How many blocks of every network are stamped in each hour from `since`
-    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
-        block::table
+    /// How many blocks of every network `rows` takes are stamped in
+    /// each hour from `since` (Unix seconds) on, as (hour, count); hour 0
+    /// starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        rows: &Rows,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
+        let blocks = block::table
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
             .select((
@@ -408,19 +430,19 @@ pub(crate) mod db {
                     .bind::<BigInt, _>(since)
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
-            ))
-            .load(conn)
-            .await
+            ));
+        rows_of!(blocks, block::org_id, rows).load(conn).await
     }
 
     /// The block of `network` right below `position`; not found when none is
     /// kept.
     pub(crate) async fn get_below(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         position: i64,
     ) -> QueryResult<Block> {
-        let row = of!(network)
+        let row = of!(org, network)
             .filter(block::position.lt(position))
             .order(block::position.desc())
             .select(Row::as_select())
@@ -433,10 +455,11 @@ pub(crate) mod db {
     /// not found when none is kept.
     pub(crate) async fn get_height_at_or_below(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         position: i64,
     ) -> QueryResult<i64> {
-        of!(network)
+        of!(org, network)
             .filter(block::position.le(position))
             .order(block::position.desc())
             .select(block::height)
@@ -449,10 +472,11 @@ pub(crate) mod db {
     /// with it by cascade), and a kept child's `parent` is set NULL. How many.
     pub(crate) async fn delete_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::delete(of!(network).filter(block::position.ge(from)))
+        diesel::delete(of!(org, network).filter(block::position.ge(from)))
             .execute(conn)
             .await
     }
@@ -463,6 +487,7 @@ pub(crate) mod db {
     /// nothing cascades. How many.
     pub(crate) async fn delete_unused_below(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         below: i64,
     ) -> QueryResult<usize> {
@@ -470,14 +495,19 @@ pub(crate) mod db {
 
         let newest = diesel::alias!(block as newest);
         let top = newest
+            .filter(newest.field(block::org_id).eq(org))
             .filter(newest.field(block::chain).eq(network.chain.as_str()))
             .filter(newest.field(block::network).eq(network.name.as_str()))
             .select(diesel::dsl::max(newest.field(block::position)))
             .single_value();
-        let legs = leg::table.filter(leg::block.eq(block::id.nullable()));
-        let transactions = transactions::table.filter(transactions::block.eq(block::id.nullable()));
+        let legs = leg::table
+            .filter(leg::org_id.eq(block::org_id))
+            .filter(leg::block.eq(block::id.nullable()));
+        let transactions = transactions::table
+            .filter(transactions::org_id.eq(block::org_id))
+            .filter(transactions::block.eq(block::id.nullable()));
         diesel::delete(
-            of!(network)
+            of!(org, network)
                 .filter(block::position.lt(below))
                 .filter(block::position.nullable().lt(top))
                 .filter(diesel::dsl::not(diesel::dsl::exists(legs)))

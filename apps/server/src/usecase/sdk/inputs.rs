@@ -22,7 +22,7 @@ impl InputStore for Stores {
             let mut inputs = Vec::new();
             for (network, values) in &by_network {
                 let values: Vec<&str> = values.iter().map(String::as_str).collect();
-                inputs.extend(leg::db::find_unspent(tx, network, &values).await?);
+                inputs.extend(leg::db::find_unspent(tx, &self.org, network, &values).await?);
             }
             Ok(Inputs::from(inputs))
         })

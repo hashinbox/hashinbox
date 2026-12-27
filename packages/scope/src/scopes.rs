@@ -79,6 +79,23 @@ impl Scopes {
         others.iter().find(|scope| !self.covers(scope))
     }
 
+    /// The scopes both allow: of each two whose paths meet, the deeper path,
+    /// read only when either is; compressed.
+    #[must_use]
+    pub fn common(&self, other: &Self) -> Self {
+        let mut both = Self::new();
+        for ours in &self.0 {
+            for theirs in &other.0 {
+                if ours.reaches(theirs.path()) {
+                    both.push(theirs.read_if(ours.is_read()));
+                } else if theirs.reaches(ours.path()) {
+                    both.push(ours.read_if(theirs.is_read()));
+                }
+            }
+        }
+        both.compress()
+    }
+
     /// [`Self::compress`]ed, then grouped by their shared prefix, the
     /// shortest text for a JWT claim:
     /// `{"com.hashinbox": ["triggers", "wallets[a]:read"]}`. A prefix is
@@ -286,6 +303,22 @@ mod tests {
 
     fn scopes(text: &str) -> Scopes {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_common_scopes_are_what_both_allow() {
+        let held = scopes("a.org a.logs:read b.x[1]");
+        for (asked, common) in [
+            ("a.org.wallets:read", "a.org.wallets:read"),
+            ("a:read", "a.logs:read a.org:read"),
+            ("a.logs", "a.logs:read"),
+            ("b.x", "b.x[1]"),
+            ("b.x[2] c", ""),
+            ("", ""),
+        ] {
+            assert_eq!(held.common(&scopes(asked)), scopes(common), "{asked}");
+            assert_eq!(scopes(asked).common(&held), scopes(common), "{asked}");
+        }
     }
 
     #[test]

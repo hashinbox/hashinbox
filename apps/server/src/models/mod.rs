@@ -1,5 +1,5 @@
 //! The nouns the server uses across its endpoints and its storage, one file
-//! per noun, and one file per table of the schema (`init.*.sql`): the diesel
+//! per noun, and one file per table of the schema (`init.sql`): the diesel
 //! row, every statement that reads or writes it, and its conversions to and
 //! from `base`'s types. The storage traits are implemented on these in
 //! `crate::usecase::sdk` and `crate::usecase::tasks`.
@@ -8,8 +8,8 @@
 //! its constructors, its collection, then `db`, the table's statements, async
 //! (`wallet::db::get(conn, id).await`). A model names no HTTP
 //! framework and no chain. A statement's first parameter is the connection
-//! it runs on; the caller owns the transaction. Rows hold what the file holds (SQLite's
-//! signed integers, exact amount text, raw hash bytes); conversions that can
+//! it runs on; the caller owns the transaction. Rows hold what the database holds
+//! (signed integers, exact amounts, raw hash bytes); conversions that can
 //! refuse return `error::Error`s that never quote a stored secret.
 
 /// A model's collection: its rows in order, read as a slice, owned by
@@ -66,6 +66,8 @@ pub(crate) mod market_quote;
 pub(crate) mod network;
 pub(crate) mod network_asset;
 pub(crate) mod network_index;
+pub(crate) mod organization;
+pub(crate) mod organization_user;
 pub(crate) mod schema;
 pub(crate) mod session;
 pub(crate) mod setting;
@@ -94,6 +96,8 @@ pub(crate) use log::{Log, LogFilter};
 pub(crate) use network::{Index, Network, NetworkName};
 pub(crate) use network_asset::NetworkAsset;
 pub(crate) use network_index::NetworkIndex;
+pub(crate) use organization::Rows;
+pub(crate) use organization_user::OrganizationUser;
 pub(crate) use task::Task;
 
 pub(crate) use session::{Client, Session};
@@ -103,5 +107,3 @@ pub(crate) use user::User;
 pub(crate) use user_2fa::User2fa;
 pub(crate) use user_key::UserKey;
 pub(crate) use wallet::Wallet;
-
-pub(crate) use dsql::{int, uint};

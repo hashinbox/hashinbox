@@ -12,7 +12,7 @@ import { example, type Document, type Endpoint } from './spec';
 interface Props {
   document: Document;
   endpoint: Endpoint;
-  /** Whether this operation, on this server, takes the tab's token. */
+  /** Whether this operation, on this server, takes a session. */
   secured: boolean;
   onNotify: (text: string, bad?: boolean) => void;
 }
@@ -117,7 +117,7 @@ export function Console({ document, endpoint, secured, onNotify }: Props) {
         </Typography>
         {secured && (
           <Typography sx={{ fontFamily: mono, fontSize: 11, color: 'text.secondary' }}>
-            sends this tab’s token
+            sends your session
           </Typography>
         )}
         <Button type="submit" variant="contained" disabled={busy || missing}>

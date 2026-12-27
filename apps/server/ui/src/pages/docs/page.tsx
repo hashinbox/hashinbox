@@ -22,7 +22,7 @@ function linked(): string | null {
 
 interface Props {
   /**
-   * Whether this server asks for a token. The document marks every `/v1`
+   * Whether this server asks for a token. The document marks every `/api`
    * route as bearer-protected, because a token is required whenever the
    * server listens beyond loopback; a server that asked for none shows none.
    */

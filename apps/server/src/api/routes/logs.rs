@@ -1,9 +1,12 @@
-//! The kept log entries (the `log` table), a page at a time (`/v1/logs`),
-//! and each new one, live (`/v1/logs/stream`), both read by the same
+//! The kept log entries (the `log` table), a page at a time (`/api/org/logs`),
+//! and each new one, live (`/api/org/logs/stream`), both read by the same
 //! filters: network, job, wallet, transaction, trigger, market, level,
-//! event and time; and every event's message template (`/v1/logs/messages`).
+//! event and time; and every event's message template (`/api/logs/messages`).
+//! Under `/api/org` a request reads its organization's entries, in
+//! multitenant mode without the server's own text of a failure
+//! ([`Log::redacted`]); under `/api` everyone's and the server's own.
 
-use dsql::{Page, Paged as _};
+use dsql::Paged as _;
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 use axum::{
@@ -15,30 +18,39 @@ use axum::{
         sse::{Event, Sse},
     },
 };
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt as _};
 use httpio::sse::{Codec, Cursor};
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::Error;
 
 use crate::models::Session;
 
-use crate::api::IndexParams;
+use crate::api::{IndexParams, OrgParams};
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     events,
-    models::{Log, LogFilter, log},
+    models::{Log, LogFilter, Rows, log, organization::OrgId},
     usecase::logs::{self, Heard},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list))
-        .routes(routes!(stream))
-        .routes(routes!(list_targets))
-        .routes(routes!(list_messages))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+        r.routes(routes!(stream));
+        r.routes(routes!(list_targets));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(list_all));
+        r.routes(routes!(stream_all));
+        r.routes(routes!(list_all_targets));
+    });
+    r.routes(routes!(list_messages));
 }
 
 /// A page of log entries.
@@ -93,9 +105,9 @@ struct LogQuery {
 }
 
 impl LogQuery {
-    /// As a filter; a 400 for a level that is none, or a network that is
-    /// not `chain/name`.
-    fn filter(self) -> Result<LogFilter, Error> {
+    /// As a filter among `rows`; a 400 for a level that
+    /// is none, or a network that is not `chain/name`.
+    fn filter(self, rows: Rows) -> Result<LogFilter, Error> {
         let level = self
             .level
             .map(|level| level.parse())
@@ -127,24 +139,19 @@ impl LogQuery {
             targets: targets.map(str::to_owned).collect(),
             before: self.before,
             after: self.after,
+            ..LogFilter::of(rows)
         })
     }
 }
 
-/// The page `index` asks for.
-fn page(index: Result<Query<IndexParams>, QueryRejection>) -> Result<Page<i64>, Error> {
-    let Query(index) = index?;
-    index.page("logs")
-}
-
 #[scope::utoipa(
     get,
-    path = "/v1/logs",
+    path = "/api/org/logs",
     operation_id = "logs_list",
     summary = "List the kept log entries",
     description = "The kept entries the filters read, newest first, a page at a time: its \
         level, event (`target`), own message (null: its template's, \
-        `/v1/logs/messages`) and fields, and its network, job, wallet, \
+        `/api/logs/messages`) and fields, and its network, job, wallet, \
         transaction, trigger and market when it has them. With `after`, oldest first from that \
         moment, so a reader can page forward from a time. Debug and trace entries are kept \
         24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's \
@@ -160,20 +167,66 @@ fn page(index: Result<Query<IndexParams>, QueryRejection>) -> Result<Page<i64>, 
     tag = "logs"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<LogQuery>, QueryRejection>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.logs:read");
+    scope::require!(session, "com.hashinbox.org.logs:read");
     let Query(query) = query?;
-    let (filter, page) = (query.filter()?, page(index)?);
+    let mut list = entries(&state, query.filter(Rows::Of(org))?, index).await?;
+    if state.multitenant.is_some() {
+        list.logs = list.logs.into_iter().map(Log::redacted).collect();
+    }
+    Ok(Json(list))
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/logs",
+    operation_id = "all_logs_list",
+    summary = "List every organization's kept log entries",
+    description = "As `GET /api/org/logs`, of every organization and the server's own, of one \
+        organization (`org`), or the server's own alone (`org=none`). An entry's `org` field \
+        names its organization.",
+    params(OrgParams, LogQuery, IndexParams),
+    responses(
+        (status = 200, description = "The entries", body = ListResponse),
+        (status = 400, description = "Malformed query, level, network, cursor, or limit", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "logs"
+)]
+async fn list_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    org: Result<Query<OrgParams>, QueryRejection>,
+    query: Result<Query<LogQuery>, QueryRejection>,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<Json<ListResponse>, Error> {
+    scope::require!(session, "com.hashinbox.logs:read");
+    let (Query(org), Query(query)) = (org?, query?);
+    let list = entries(&state, query.filter(org.rows()?)?, index).await?;
+    Ok(Json(list))
+}
+
+/// The page `index` asks for of the entries `filter` reads.
+async fn entries(
+    state: &AppState,
+    filter: LogFilter,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<ListResponse, Error> {
+    let Query(index) = index?;
+    let page = index.page("logs")?;
     let limit = page.limit;
     let logs = dsql::with_conn(&state.db, async |c| {
         log::db::find_page(c, &filter, page).await
     })
     .await?;
-    Ok(Json(ListResponse::new(logs, limit)))
+    Ok(ListResponse::new(logs, limit))
 }
 
 /// The events log entries are kept of.
@@ -187,7 +240,7 @@ struct TargetsResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/logs/targets",
+    path = "/api/org/logs/targets",
     operation_id = "log_targets_list",
     summary = "List the logged events",
     description = "Every event (`target`) a kept entry has, each once, in order: the values \
@@ -201,12 +254,46 @@ struct TargetsResponse {
     tag = "logs"
 )]
 async fn list_targets(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TargetsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.org.logs:read");
+    targets(&state, &Rows::Of(org)).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/logs/targets",
+    operation_id = "all_log_targets_list",
+    summary = "List the events logged for anyone",
+    description = "As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.",
+    params(OrgParams),
+    responses(
+        (status = 200, description = "The events", body = TargetsResponse),
+        (status = 400, description = "Malformed query", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "logs"
+)]
+async fn list_all_targets(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    org: Result<Query<OrgParams>, QueryRejection>,
+) -> Result<Json<TargetsResponse>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
-    let targets = dsql::with_conn(&state.db, log::db::find_targets).await?;
-    Ok(Json(TargetsResponse { targets }))
+    let Query(org) = org?;
+    targets(&state, &org.rows()?).await
+}
+
+/// The events of `rows`' entries.
+async fn targets(state: &AppState, rows: &Rows) -> Result<Json<TargetsResponse>, Error> {
+    let targets = dsql::with_conn(&state.db, async |c| log::db::find_targets(c, rows).await);
+    Ok(Json(TargetsResponse {
+        targets: targets.await?,
+    }))
 }
 
 /// Every event's message template.
@@ -220,36 +307,33 @@ struct MessagesResponse {
     messages: BTreeMap<String, String>,
 }
 
-#[scope::utoipa(
+#[utoipa::path(
     get,
-    path = "/v1/logs/messages",
+    path = "/api/logs/messages",
     operation_id = "log_messages_list",
     summary = "List the log message templates",
     description = "Every event's (`target`) message template, by which a log entry with no \
         `message` of its own reads: each `{key}` filled from its field `key`. An event \
         without a template reads as its code and its fields. They change only with the \
-        server, so the answer may be cached.",
+        server, so the answer may be cached. Public.",
     responses(
-        (status = 200, description = "The templates", body = MessagesResponse),
-        (status = 401, description = "Missing or invalid bearer token", body = Error),
-        (status = 403, description = "Missing scope", body = Error)
+        (status = 200, description = "The templates", body = MessagesResponse)
     ),
     tag = "logs"
 )]
-async fn list_messages(session: Session) -> Result<impl IntoResponse, Error> {
-    scope::require!(session, "com.hashinbox.logs:read");
+async fn list_messages() -> impl IntoResponse {
     let messages = MessagesResponse {
         messages: events::MESSAGES.clone(),
     };
-    Ok((
-        [(header::CACHE_CONTROL, "private, max-age=3600")],
+    (
+        [(header::CACHE_CONTROL, "public, max-age=3600")],
         Json(messages),
-    ))
+    )
 }
 
 #[scope::utoipa(
     get,
-    path = "/v1/logs/stream",
+    path = "/api/org/logs/stream",
     operation_id = "logs_stream",
     summary = "Stream new log entries",
     description = "`text/event-stream` of every entry kept from now on that the filters \
@@ -271,20 +355,65 @@ async fn list_messages(session: Session) -> Result<impl IntoResponse, Error> {
     tag = "logs"
 )]
 async fn stream(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<LogQuery>, QueryRejection>,
     Cursor(cursor): Cursor,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Error> {
-    scope::require!(session, "com.hashinbox.logs:read");
+    scope::require!(session, "com.hashinbox.org.logs:read");
     let Query(query) = query?;
-    let filter = query.filter()?;
+    let heard = heard(&state, query.filter(Rows::Of(org))?, cursor).await?;
+    let hides = state.multitenant.is_some();
+    let heard = heard.map(move |heard| match heard {
+        Heard::Entry(log) if hides => Heard::Entry(Box::new(log.redacted())),
+        heard => heard,
+    });
+    Ok(state.stream.respond(heard))
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/logs/stream",
+    operation_id = "all_logs_stream",
+    summary = "Stream every organization's new log entries",
+    description = "As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.",
+    params(OrgParams, LogQuery, ("cursor" = Option<String>, Query,
+        description = "The last event `id` read: every entry after it first, then the new\n\
+            ones; absent, the new ones alone.")),
+    responses(
+        (status = 200, description = "The entries, as they are kept",
+            content_type = "text/event-stream", body = String),
+        (status = 400, description = "Malformed query, level, network, or cursor", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error)
+    ),
+    tag = "logs"
+)]
+async fn stream_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    org: Result<Query<OrgParams>, QueryRejection>,
+    query: Result<Query<LogQuery>, QueryRejection>,
+    Cursor(cursor): Cursor,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Error> {
+    scope::require!(session, "com.hashinbox.logs:read");
+    let (Query(org), Query(query)) = (org?, query?);
+    let heard = heard(&state, query.filter(org.rows()?)?, cursor).await?;
+    Ok(state.stream.respond(heard))
+}
+
+/// What `filter` reads from `cursor` (an entry's id) on, else from now on.
+async fn heard(
+    state: &AppState,
+    filter: LogFilter,
+    cursor: Option<String>,
+) -> Result<impl Stream<Item = Heard> + use<>, Error> {
     let after = cursor.as_deref().map(str::parse).transpose().map_err(|_| {
         Error::invalid_argument("logs cursor is invalid").field("cursor", "invalid")
     })?;
     let conn = state.db.conn().await?;
-    let heard = logs::listen(conn, &state.logs, filter, after);
-    Ok(state.stream.respond(heard))
+    Ok(logs::listen(conn, &state.logs, filter, after))
 }
 
 /// An entry is a plain event, its id the cursor; a lag is `missed`.

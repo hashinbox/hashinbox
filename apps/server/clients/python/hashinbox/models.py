@@ -62,7 +62,7 @@ class Asset:
 
 @dataclass(frozen=True, kw_only=True)
 class AssetList:
-    """`GET /v1/assets`: every configured asset."""
+    """`GET /api/org/assets`: every configured asset."""
 
     # Assets in network, then id, order.
     assets: list[Listing]
@@ -133,7 +133,7 @@ class Block:
 
 @dataclass(frozen=True, kw_only=True)
 class BlockList:
-    """`GET /v1/networks/{chain}/{network}/blocks`: a page of blocks."""
+    """`GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks."""
 
     # Live kept blocks, latest first.
     blocks: list[Block]
@@ -154,7 +154,7 @@ class BlockList:
 
 @dataclass(frozen=True, kw_only=True)
 class BlockTransactions:
-    """`GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+    """`GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
     page of a block's transactions.
     """
 
@@ -291,14 +291,14 @@ class ConfiguredNetwork:
 
 @dataclass(frozen=True, kw_only=True)
 class CreateKeyRequest:
-    """`POST /v1/user/keys` body."""
+    """`POST /api/org/keys` body."""
 
     # Unix ms it stops working; never when absent.
     expires_at: int | None = None
     # What it is for, 1 to 128 characters: `shop backend`.
     name: str
-    # Its scopes, packed, covered by the caller's; the caller's when
-    # absent.
+    # Its scopes, packed, `com.hashinbox.org` or below, covered by the
+    # caller's; the caller's in the organization when absent.
     scopes: dict[str, ScopeGroup] | None = None
 
     @classmethod
@@ -323,20 +323,20 @@ class CreateKeyRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class CreateSessionRequest:
-    """`POST /v1/session` body: `email` and `password` or `passphrase` (and
+    """`POST /api/session` body: `email` and `password` or `passphrase` (and
     the `X-Totp` header) log in.
     """
 
     # A login: the user's email.
     email: str | None = None
-    # A login: the recovery passphrase (12 words, any spacing or case),
-    # for any user; or `password`, not both.
+    # A login: the user's recovery passphrase (12 words, any spacing or
+    # case); or `password`, not both.
     passphrase: str | None = None
     # A login: the user's password; or `passphrase`, not both.
     password: str | None = None
-    # Fewer scopes than the user's, packed
-    # (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-    # absent.
+    # Fewer scopes than the user's, everywhere or in any organization,
+    # packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+    # they change, when absent.
     scopes: dict[str, ScopeGroup] | None = None
     # Seconds it lasts, 1 or more; 43200 when absent.
     ttl: int | None = None
@@ -371,7 +371,7 @@ class CreateSessionRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class CreateUserRequest:
-    """`POST /v1/users` body."""
+    """`POST /api/org/users` body."""
 
     # Its login, unique.
     email: str
@@ -380,8 +380,9 @@ class CreateUserRequest:
     # Its password, 8 characters at least; absent: no dashboard login
     # (the root user needs one).
     password: str | None = None
-    # Its scopes, packed, covered by the creator's; none when absent.
-    # The root user holds every scope.
+    # Its scopes in the organization, packed, `com.hashinbox.org` or below,
+    # covered by the creator's; none when absent. The root user holds every
+    # scope.
     scopes: dict[str, ScopeGroup] | None = None
 
     @classmethod
@@ -407,7 +408,7 @@ class CreateUserRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class CreateWalletIndexRequest:
-    """`POST /v1/wallets/{id}/indexes` body."""
+    """`POST /api/org/wallets/{id}/indexes` body."""
 
     # The asset id to index the wallet in.
     asset: str
@@ -430,7 +431,7 @@ class CreateWalletIndexRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class CreateWalletRequest:
-    """`POST /v1/wallets` body: a wallet in one network, created without
+    """`POST /api/org/wallets` body: a wallet in one network, created without
     indexes. With `secret`, its key is imported and kept; else with
     `address`, the address is watched without a key; with neither, a new key
     is generated and kept.
@@ -439,12 +440,12 @@ class CreateWalletRequest:
     # Address text in any form the chain accepts; with `secret`, the
     # address the key must derive.
     address: str | None = None
-    # Chain name, as `GET /v1/assets` lists it.
+    # Chain name, as `GET /api/org/assets` lists it.
     chain: str
     # Your own reference for the wallet (e.g. your customer id), 1 to 128
     # characters once trimmed; not unique.
     external_id: str | None = None
-    # Network name, as `GET /v1/assets` lists it.
+    # Network name, as `GET /api/org/assets` lists it.
     network: str
     # A raw private key in the chain's import format: Ethereum hex, Solana
     # Base58 secret or keypair, Bitcoin WIF.
@@ -499,15 +500,15 @@ class CreatedUser:
     # The root user's session (a fresh install only): send it as
     # `Authorization: Bearer …`.
     token: str | None = None
-    # The user.
-    user: User
+    # The user, in the organization.
+    user: OrgUser
 
     @classmethod
     def from_json(cls, data: Any) -> CreatedUser:
         return cls(
             expires_at=data.get("expires_at"),
             token=data.get("token"),
-            user=User.from_json(data["user"]),
+            user=OrgUser.from_json(data["user"]),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -624,38 +625,35 @@ class IssuedSession:
 
     # Unix seconds it expires.
     expires_at: int
-    # What it may do, packed.
-    scopes: dict[str, ScopeGroup]
+    # The fewer scopes it asked for, packed; absent: all the user's, as they
+    # change.
+    scopes: dict[str, ScopeGroup] | None = None
     # The JWT: send it as `Authorization: Bearer …`.
     token: str
-    # The logged-in user (a login only).
-    user: User | None = None
+    # The logged-in user.
+    user: User
 
     @classmethod
     def from_json(cls, data: Any) -> IssuedSession:
         return cls(
             expires_at=data["expires_at"],
-            scopes=mapping(scope_group_from_json, data["scopes"]),
+            scopes=optional(
+                lambda value: mapping(scope_group_from_json, value),
+                data.get("scopes"),
+            ),
             token=data["token"],
-            user=optional(User.from_json, data.get("user")),
+            user=User.from_json(data["user"]),
         )
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {
             "expires_at": self.expires_at,
-            "scopes": encode(self.scopes),
             "token": self.token,
+            "user": encode(self.user),
         }
-        if self.user is not None:
-            data["user"] = encode(self.user)
+        if self.scopes is not None:
+            data["scopes"] = encode(self.scopes)
         return data
-
-
-class Issuer(StrEnum):
-    """Who issued a session."""
-
-    USER = "user"
-    KEY = "key"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -760,7 +758,7 @@ class JobCounts:
 
 @dataclass(frozen=True, kw_only=True)
 class JobList:
-    """`GET /v1/jobs`: a page of jobs."""
+    """`GET /api/org/jobs`: a page of jobs."""
 
     # The jobs last written, latest first.
     jobs: list[Job]
@@ -792,7 +790,7 @@ class JobState(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class KeyList:
-    """`GET /v1/user/keys`: a page of keys."""
+    """`GET /api/org/keys`: a page of keys."""
 
     # The caller's user's keys, in id order.
     keys: list[UserKey]
@@ -994,7 +992,7 @@ class Leg:
 
 @dataclass(frozen=True, kw_only=True)
 class LegPage:
-    """`GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs."""
+    """`GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs."""
 
     # Live mined legs, latest first, each with the balance after it
     # (`total`) and its transaction's txid and state (null for a reward).
@@ -1012,17 +1010,6 @@ class LegPage:
 
     def to_json(self) -> dict[str, Any]:
         return {"legs": encode(self.legs), "next_cursor": self.next_cursor}
-
-
-# A setting as listed: its value, or for a secret one only whether it is
-# set.
-Listed: TypeAlias = "Setting | SecretSetting"
-
-
-def listed_from_json(data: Any) -> Listed:
-    """The first variant of `Listed` `data` decodes as."""
-    value: Listed = first(data, Setting.from_json, SecretSetting.from_json)
-    return value
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1081,7 +1068,7 @@ class LogEntry:
     # Its fields and its spans' (`network`, `node`, …), as text.
     fields: dict[str, str]
     # Its id, newest highest: given as it is kept, so the same on the live
-    # stream (`/v1/logs/stream`) as stored.
+    # stream (`/api/org/logs/stream`) as stored.
     id: int
     # The job it ran in; always present, null: none.
     job_id: int | None
@@ -1095,7 +1082,7 @@ class LogEntry:
     # Its network's name; always present, null: no network's.
     network: str | None
     # The event's code: `rpc.http.failed`, `index.step`, … Its message is
-    # its template (`GET /v1/logs/messages`) filled from `fields`.
+    # its template (`GET /api/logs/messages`) filled from `fields`.
     target: str
     # The transaction it concerns (`{chain}.{network}.{txid}`); always
     # present, null: none.
@@ -1244,7 +1231,7 @@ class MarketCandle1h:
 
 @dataclass(frozen=True, kw_only=True)
 class MarketCandles:
-    """`GET /v1/markets/{name}/candles`."""
+    """`GET /api/markets/{name}/candles`."""
 
     # The market's hourly candles of the asset, oldest first.
     candles: list[MarketCandle1h]
@@ -1259,7 +1246,7 @@ class MarketCandles:
 
 @dataclass(frozen=True, kw_only=True)
 class MarketList:
-    """`GET /v1/markets`."""
+    """`GET /api/markets`."""
 
     # Every market, by name.
     markets: list[MarketListing]
@@ -1641,7 +1628,7 @@ class NetworkIndexing:
 class NetworkList:
     """Every stored network."""
 
-    # Every chain this server runs, which `POST /v1/networks` takes.
+    # Every chain this server runs, which `POST /api/org/networks` takes.
     chains: list[str]
     # Networks in chain, then name, order.
     networks: list[ConfiguredNetwork]
@@ -1699,7 +1686,7 @@ class NetworkRoutes:
 
 @dataclass(frozen=True, kw_only=True)
 class NetworkTransactions:
-    """`GET /v1/networks/{chain}/{network}/transactions`: a page of transactions."""
+    """`GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
@@ -1723,11 +1710,11 @@ class NetworkTransactions:
 
 @dataclass(frozen=True, kw_only=True)
 class NewNetwork:
-    """`POST /v1/networks` body."""
+    """`POST /api/org/networks` body."""
 
     # The chain's block (slot) time, in milliseconds.
     block_time_ms: int
-    # A chain of `GET /v1/networks`' `chains`.
+    # A chain of `GET /api/org/networks`' `chains`.
     chain: str
     # The chain's own id of the network, as its nodes report it: the EVM
     # chain id, the Solana or Tron genesis hash; null or empty for
@@ -1770,6 +1757,122 @@ class NewNetwork:
 
 
 @dataclass(frozen=True, kw_only=True)
+class OrgUser:
+    """A user as their organization lists them: the person, and what they may do there."""
+
+    # Unix ms they were added.
+    created_at: int
+    # Unix ms they were disabled in this organization: they and their keys
+    # refused there.
+    disabled_at: int | None = None
+    # Their login, unique.
+    email: str
+    # The user's id, a uuid v7.
+    id: str
+    # Whether they have a password.
+    login: bool
+    # Their name, as shown.
+    name: str
+    # What they may do in this organization, packed in JSON
+    # (`{"com.hashinbox": "org.wallets:read"}`); `com.hashinbox.org` or
+    # below.
+    scopes: dict[str, ScopeGroup]
+
+    @classmethod
+    def from_json(cls, data: Any) -> OrgUser:
+        return cls(
+            created_at=data["created_at"],
+            disabled_at=data.get("disabled_at"),
+            email=data["email"],
+            id=data["id"],
+            login=data["login"],
+            name=data["name"],
+            scopes=mapping(scope_group_from_json, data["scopes"]),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "created_at": self.created_at,
+            "email": self.email,
+            "id": self.id,
+            "login": self.login,
+            "name": self.name,
+            "scopes": encode(self.scopes),
+        }
+        if self.disabled_at is not None:
+            data["disabled_at"] = self.disabled_at
+        return data
+
+
+@dataclass(frozen=True, kw_only=True)
+class OrgUserList:
+    """`GET /api/org/users`: a page of the organization's users."""
+
+    # Pass as `cursor` for the next page; null on the last page. Always
+    # present.
+    next_cursor: str | None
+    # Users in id order, each with the scopes it holds there.
+    users: list[OrgUser]
+
+    @classmethod
+    def from_json(cls, data: Any) -> OrgUserList:
+        return cls(
+            next_cursor=data["next_cursor"],
+            users=array(OrgUser.from_json, data["users"]),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {"next_cursor": self.next_cursor, "users": encode(self.users)}
+
+
+@dataclass(frozen=True, kw_only=True)
+class OrganizationRead:
+    """The request's organization."""
+
+    # Its id, also its subdomain.
+    id: str
+    # Its name.
+    name: str
+    # Every public setting's value (its default when never written), by
+    # key: `{"instance": "hashinbox"}`.
+    settings: dict[str, Any]
+
+    @classmethod
+    def from_json(cls, data: Any) -> OrganizationRead:
+        return cls(id=data["id"], name=data["name"], settings=data["settings"])
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "settings": self.settings}
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecoveryProof:
+    """Who asks to change the recovery passphrase, proved again: the current
+    password or the current words, exactly one.
+    """
+
+    # The current 12 words; or `current_password`, not both.
+    current_passphrase: str | None = None
+    # The current password; or `current_passphrase`, not both.
+    current_password: str | None = None
+
+    @classmethod
+    def from_json(cls, data: Any) -> RecoveryProof:
+        return cls(
+            current_passphrase=data.get("current_passphrase"),
+            current_password=data.get("current_password"),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if self.current_passphrase is not None:
+            data["current_passphrase"] = self.current_passphrase
+        if self.current_password is not None:
+            data["current_password"] = self.current_password
+        return data
+
+
+@dataclass(frozen=True, kw_only=True)
 class Report:
     """The health of every indexed network."""
 
@@ -1791,7 +1894,7 @@ class Report:
 
 @dataclass(frozen=True, kw_only=True)
 class RpcAdditions:
-    """`POST /v1/networks/endpoints` body."""
+    """`POST /api/org/networks/endpoints` body."""
 
     # Nodes to append, each after its network's current ones, in order.
     nodes: list[NetworkNode]
@@ -1878,7 +1981,7 @@ class RpcNodeFailure:
 
 @dataclass(frozen=True, kw_only=True)
 class RpcNodeFailureList:
-    """`GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+    """`GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
     what disabled or enabled a node.
     """
 
@@ -1958,7 +2061,7 @@ class RpcNodeStats:
 
 @dataclass(frozen=True, kw_only=True)
 class RpcNodeTest:
-    """`POST /v1/networks/{chain}/{network}/endpoints/test` body."""
+    """`POST /api/org/networks/{chain}/{network}/endpoints/test` body."""
 
     # The node's URL, written as `endpoints` writes one.
     url: str
@@ -1973,7 +2076,7 @@ class RpcNodeTest:
 
 @dataclass(frozen=True, kw_only=True)
 class RpcNodes:
-    """`POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body."""
+    """`POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body."""
 
     # One to 16 distinct node URLs, in failover order. A URL carries everything:
     # userinfo (HTTP Basic), query keys, a key in the path,
@@ -2009,7 +2112,7 @@ class RpcRoute:
 
 @dataclass(frozen=True, kw_only=True)
 class RpcRoutes:
-    """`PUT /v1/networks/{chain}/{network}/routes` body."""
+    """`PUT /api/org/networks/{chain}/{network}/routes` body."""
 
     # Every route of the network; empty: none. A method appears once, over
     # one or more of the network's node ids, each once.
@@ -2027,7 +2130,7 @@ class RpcRoutes:
 class RunJob:
     """One send job of a run."""
 
-    # The job id: `GET /v1/jobs/{id}` reads it.
+    # The job id: `GET /api/org/jobs/{id}` reads it.
     id: str
     # Why it failed, or why its last attempt is being retried; always
     # present.
@@ -2063,41 +2166,8 @@ def scope_group_from_json(data: Any) -> ScopeGroup:
 
 
 @dataclass(frozen=True, kw_only=True)
-class SecretSetting:
-    """A secret setting as listed: never its value or default."""
-
-    # What it is for: its declaration's doc comment.
-    description: str
-    # Its name: `recovery_passphrase`.
-    key: str
-    # Whether it has been set.
-    set: bool
-    # When it was last set (Unix ms); absent when not set.
-    updated_at: int | None = None
-
-    @classmethod
-    def from_json(cls, data: Any) -> SecretSetting:
-        return cls(
-            description=data["description"],
-            key=data["key"],
-            set=data["set"],
-            updated_at=data.get("updated_at"),
-        )
-
-    def to_json(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "description": self.description,
-            "key": self.key,
-            "set": self.set,
-        }
-        if self.updated_at is not None:
-            data["updated_at"] = self.updated_at
-        return data
-
-
-@dataclass(frozen=True, kw_only=True)
 class Send:
-    """`POST /v1/wallets/{id}/transactions` body: one payment from the path's
+    """`POST /api/org/wallets/{id}/transactions` body: one payment from the path's
     wallet in one asset.
     """
 
@@ -2133,7 +2203,7 @@ class Send:
 class SendAccepted:
     """An enqueued send."""
 
-    # The send job; `GET /v1/jobs/{id}` reports it.
+    # The send job; `GET /api/org/jobs/{id}` reports it.
     job: str
 
     @classmethod
@@ -2179,21 +2249,14 @@ class ServerHour:
 class SessionRead:
     """The caller's session, decoded and checked."""
 
-    # How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-    # empty for a key's.
+    # How its login proved who it is (`pwd` or `passphrase`, then `otp`).
     amr: list[Amr]
     # Unix seconds.
     expires_at: int
     # Unix seconds.
     issued_at: int
-    # Its key, when a key issued it.
-    key: UserKey | None = None
-    # Who issued it.
-    kind: Issuer
-    # What it may do, packed.
+    # What it may do above organizations, packed.
     scopes: dict[str, ScopeGroup]
-    # Who it is for; always present, null: not said.
-    sub: str | None
     # Its user.
     user: User
 
@@ -2203,31 +2266,23 @@ class SessionRead:
             amr=array(Amr, data["amr"]),
             expires_at=data["expires_at"],
             issued_at=data["issued_at"],
-            key=optional(UserKey.from_json, data.get("key")),
-            kind=Issuer(data["kind"]),
             scopes=mapping(scope_group_from_json, data["scopes"]),
-            sub=data["sub"],
             user=User.from_json(data["user"]),
         )
 
     def to_json(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
+        return {
             "amr": self.amr,
             "expires_at": self.expires_at,
             "issued_at": self.issued_at,
-            "kind": self.kind,
             "scopes": encode(self.scopes),
-            "sub": self.sub,
             "user": encode(self.user),
         }
-        if self.key is not None:
-            data["key"] = encode(self.key)
-        return data
 
 
 @dataclass(frozen=True, kw_only=True)
 class SetMarketRequest:
-    """`PATCH /v1/markets/{name}` body."""
+    """`PATCH /api/markets/{name}` body."""
 
     # Whether it is asked for quotes.
     feed: bool
@@ -2242,7 +2297,7 @@ class SetMarketRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class SetRpcNodeState:
-    """`PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body."""
+    """`PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body."""
 
     # Why, kept in its records (`failures`); none: `by hand`.
     reason: str | None = None
@@ -2303,15 +2358,14 @@ class Setting:
 
 @dataclass(frozen=True, kw_only=True)
 class SettingList:
-    """`GET /v1/settings`."""
+    """`GET /api/org/settings`."""
 
-    # Every setting, in declaration order: a secret one as `{key, set,
-    # description}` only.
-    settings: list[Listed]
+    # Every setting, in declaration order.
+    settings: list[Setting]
 
     @classmethod
     def from_json(cls, data: Any) -> SettingList:
-        return cls(settings=array(listed_from_json, data["settings"]))
+        return cls(settings=array(Setting.from_json, data["settings"]))
 
     def to_json(self) -> dict[str, Any]:
         return {"settings": encode(self.settings)}
@@ -2319,7 +2373,7 @@ class SettingList:
 
 @dataclass(frozen=True, kw_only=True)
 class Stats:
-    """`GET /v1/stats`."""
+    """`GET /api/org/stats`."""
 
     # Distinct addresses indexed, keyed or watch-only.
     addresses: int
@@ -2471,13 +2525,13 @@ class StoredNetwork:
 
 @dataclass(frozen=True, kw_only=True)
 class TagList:
-    """`GET /v1/wallets/tags`: a page of tags."""
+    """`GET /api/org/wallets/tags`: a page of tags."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
     next_cursor: str | None
     # Tags in use on any wallet, sorted, each once. A wallet's own tags are
-    # on it (`GET /v1/wallets`).
+    # on it (`GET /api/org/wallets`).
     tags: list[str]
 
     @classmethod
@@ -2491,8 +2545,8 @@ class TagList:
 @dataclass(frozen=True, kw_only=True)
 class Transaction:
     """A kept transaction: its `transaction` row and its kept legs. The API
-    shows it as is. Read in one query: its legs come as a JSON array SQLite
-    builds (`legs`).
+    shows it as is. Read in one query: its legs come as a JSON array the
+    database builds (`legs`).
     """
 
     # Its block; null while pending.
@@ -2564,7 +2618,7 @@ class Trigger:
     # What it does: `{"name": "send", "input": {"source": target, "asset":
     # id, "destination": target, "amount": amount}}`.
     action: Any
-    # Chain name, as `GET /v1/assets` lists it.
+    # Chain name, as `GET /api/org/assets` lists it.
     chain: str
     # When it acts: `{"since": {"seconds": …}}` and compares under
     # `all`/`any`/`not`.
@@ -2581,7 +2635,7 @@ class Trigger:
     # Its slug: 1 to 64 of `[a-z0-9-]`.
     id: str
     last_round: LastRound | None
-    # Network name, as `GET /v1/assets` lists it.
+    # Network name, as `GET /api/org/assets` lists it.
     network: str
     # Which wallet indexes it acts on: `{"ids": […]}`, `{"asset": "…"}`,
     # `{"tag": "…"}`, `{"untagged": {}}`, `{"all": […]}`, `{"any": […]}`, `{"not": …}`.
@@ -2627,7 +2681,7 @@ class Trigger:
 
 @dataclass(frozen=True, kw_only=True)
 class TriggerBatch:
-    """`POST /v1/triggers` body: triggers of one network stored together, all or none."""
+    """`POST /api/org/triggers` body: triggers of one network stored together, all or none."""
 
     # One to 16 triggers, each with its `id`.
     triggers: list[TriggerDefinition]
@@ -2642,7 +2696,7 @@ class TriggerBatch:
 
 @dataclass(frozen=True, kw_only=True)
 class TriggerBatchCreated:
-    """`POST /v1/triggers`: the triggers created."""
+    """`POST /api/org/triggers`: the triggers created."""
 
     # The batch's triggers, in its order.
     triggers: list[Trigger]
@@ -2702,7 +2756,7 @@ class TriggerDefinition:
 
 @dataclass(frozen=True, kw_only=True)
 class TriggerList:
-    """`GET /v1/triggers`: a page of triggers."""
+    """`GET /api/org/triggers`: a page of triggers."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
@@ -2756,7 +2810,7 @@ class TriggerRun:
 
 @dataclass(frozen=True, kw_only=True)
 class TriggerRunList:
-    """`GET /v1/triggers/{id}/runs`: a page of runs."""
+    """`GET /api/org/triggers/{id}/runs`: a page of runs."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
@@ -2829,7 +2883,7 @@ class TwoFactor:
 
 @dataclass(frozen=True, kw_only=True)
 class TwoFactorStarted:
-    """`POST /v1/user/2fa`."""
+    """`POST /api/user/2fa`."""
 
     # The `otpauth://` URI for an authenticator app (its QR code).
     uri: str
@@ -2844,7 +2898,7 @@ class TwoFactorStarted:
 
 @dataclass(frozen=True, kw_only=True)
 class UpdateOwnUserRequest:
-    """`PUT /v1/user` body: what changes."""
+    """`PUT /api/user` body: what changes."""
 
     # The new password, 8 characters at least; the current one is not
     # asked.
@@ -2860,11 +2914,13 @@ class UpdateOwnUserRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class UpdateUserRequest:
-    """`PATCH /v1/users/{id}` body: what changes."""
+    """`PATCH /api/org/users/{id}` body: what changes."""
 
-    # Disabled (it, its keys and every session refused), or enabled again.
+    # Disabled in the organization (as if not in it, its keys refused), or
+    # enabled again.
     disabled: bool | None = None
-    # Its new scopes, packed, covered by the caller's.
+    # Its new scopes in the organization, packed, `com.hashinbox.org` or
+    # below, covered by the caller's.
     scopes: dict[str, ScopeGroup] | None = None
 
     @classmethod
@@ -2888,7 +2944,7 @@ class UpdateUserRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class UpdateWalletIndexRequest:
-    """`PATCH /v1/wallets/{id}/indexes/{asset}` body."""
+    """`PATCH /api/org/wallets/{id}/indexes/{asset}` body."""
 
     # `paused`: skipped, no facts kept for blocks while paused; `indexing`:
     # resumed from `paused` or `no_data` (clearing its reason), backfilling
@@ -2905,8 +2961,8 @@ class UpdateWalletIndexRequest:
 
 @dataclass(frozen=True, kw_only=True)
 class User:
-    """One `user` row. Its JSON shows neither the password hash (only whether
-    it has one, `login`) nor the session secret.
+    """One `user` row. Its JSON shows no hash (only whether it has one: `login`,
+    `recovery`) nor the session secret.
     """
 
     # Unix ms.
@@ -2919,13 +2975,17 @@ class User:
     id: str
     # Unix ms; every session issued in its second or before is refused.
     invalidated_at: int | None = None
-    # The argon2id hash of its password; `None`: no dashboard login. In
+    # The argon2id hash of its password; `None`: no password login. In
     # JSON, `login`: whether it has one.
     login: bool
     # Its name, as shown.
     name: str
-    # The widest scopes it may issue, packed in JSON
-    # (`{"com.hashinbox": ["wallets:read"]}`).
+    # The argon2id hash of its recovery passphrase's words. In JSON,
+    # `recovery`: whether it has one.
+    recovery: bool
+    # What it may do everywhere, packed in JSON
+    # (`{"com.hashinbox": "logs:read"}`); in one organization, that one's
+    # scopes besides.
     scopes: dict[str, ScopeGroup]
 
     @classmethod
@@ -2938,6 +2998,7 @@ class User:
             invalidated_at=data.get("invalidated_at"),
             login=data["login"],
             name=data["name"],
+            recovery=data["recovery"],
             scopes=mapping(scope_group_from_json, data["scopes"]),
         )
 
@@ -2948,6 +3009,7 @@ class User:
             "id": self.id,
             "login": self.login,
             "name": self.name,
+            "recovery": self.recovery,
             "scopes": encode(self.scopes),
         }
         if self.disabled_at is not None:
@@ -2976,7 +3038,8 @@ class UserKey:
     name: str
     # Unix ms it was revoked: it and its sessions refused for good.
     revoked_at: int | None = None
-    # What it may do, covered by its user's; packed in JSON.
+    # What it may do in its organization, packed in JSON; never more than
+    # its user may there.
     scopes: dict[str, ScopeGroup]
     # The user that issued it.
     user_id: str
@@ -3016,12 +3079,12 @@ class UserKey:
 
 @dataclass(frozen=True, kw_only=True)
 class UserList:
-    """`GET /v1/users`: a page of users."""
+    """`GET /api/users`: a page of users."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
     next_cursor: str | None
-    # Users in id (creation) order.
+    # Users in id order, each with the scopes it holds everywhere.
     users: list[User]
 
     @classmethod
@@ -3036,11 +3099,35 @@ class UserList:
 
 
 @dataclass(frozen=True, kw_only=True)
-class UserRead:
-    """`GET /v1/user`."""
+class UserOrganization:
+    """An organization a user is in."""
 
-    # The calling key, when a key calls.
-    key: UserKey | None = None
+    # The organization's id.
+    id: str
+    # Its name.
+    name: str
+    # What the user may do there besides their own scopes, packed.
+    scopes: dict[str, ScopeGroup]
+
+    @classmethod
+    def from_json(cls, data: Any) -> UserOrganization:
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            scopes=mapping(scope_group_from_json, data["scopes"]),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "scopes": encode(self.scopes)}
+
+
+@dataclass(frozen=True, kw_only=True)
+class UserRead:
+    """`GET /api/user`."""
+
+    # The organizations it is in, by id, and what it may do in each besides
+    # its own scopes.
+    organizations: list[UserOrganization]
     two_factor: TwoFactor | None
     # The caller's user.
     user: User
@@ -3048,43 +3135,34 @@ class UserRead:
     @classmethod
     def from_json(cls, data: Any) -> UserRead:
         return cls(
-            key=optional(UserKey.from_json, data.get("key")),
+            organizations=array(UserOrganization.from_json, data["organizations"]),
             two_factor=optional(TwoFactor.from_json, data["two_factor"]),
             user=User.from_json(data["user"]),
         )
 
     def to_json(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
+        return {
+            "organizations": encode(self.organizations),
             "two_factor": encode(self.two_factor),
             "user": encode(self.user),
         }
-        if self.key is not None:
-            data["key"] = encode(self.key)
-        return data
 
 
 @dataclass(frozen=True, kw_only=True)
 class Version:
-    """The server's version, and its public settings."""
+    """The server's version."""
 
     # True on a fresh install (no user yet); absent otherwise.
     missing_root: bool | None = None
-    # Every public setting's value (its default when never written), by
-    # key: `{"instance": "hashinbox"}`.
-    settings: dict[str, Any]
     # The build's version: its git tag description, or the crate version.
     version: str
 
     @classmethod
     def from_json(cls, data: Any) -> Version:
-        return cls(
-            missing_root=data.get("missing_root"),
-            settings=data["settings"],
-            version=data["version"],
-        )
+        return cls(missing_root=data.get("missing_root"), version=data["version"])
 
     def to_json(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"settings": self.settings, "version": self.version}
+        data: dict[str, Any] = {"version": self.version}
         if self.missing_root is not None:
             data["missing_root"] = self.missing_root
         return data
@@ -3256,7 +3334,7 @@ class WalletIndex:
 
 @dataclass(frozen=True, kw_only=True)
 class WalletList:
-    """`GET /v1/wallets`: a page of wallets."""
+    """`GET /api/org/wallets`: a page of wallets."""
 
     # Pass as `cursor` for the next page; null on the last page. Always
     # present.
@@ -3276,8 +3354,36 @@ class WalletList:
 
 
 @dataclass(frozen=True, kw_only=True)
+class WriteRecoveryRequest:
+    """`PUT /api/user/recovery` body."""
+
+    # The current 12 words; or `current_password`, not both.
+    current_passphrase: str | None = None
+    # The current password; or `current_passphrase`, not both.
+    current_password: str | None = None
+    # The new words: 12 BIP39 words, any case and spacing.
+    passphrase: str
+
+    @classmethod
+    def from_json(cls, data: Any) -> WriteRecoveryRequest:
+        return cls(
+            current_passphrase=data.get("current_passphrase"),
+            current_password=data.get("current_password"),
+            passphrase=data["passphrase"],
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"passphrase": self.passphrase}
+        if self.current_passphrase is not None:
+            data["current_passphrase"] = self.current_passphrase
+        if self.current_password is not None:
+            data["current_password"] = self.current_password
+        return data
+
+
+@dataclass(frozen=True, kw_only=True)
 class WriteSettingRequest:
-    """`PUT /v1/settings/{key}` body."""
+    """`PUT /api/org/settings/{key}` body."""
 
     # Its new value: JSON of the setting's type; `null`, where the type
     # takes it, back to its default.

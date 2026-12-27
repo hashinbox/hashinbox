@@ -1,20 +1,22 @@
 //! Authentication: the [`Session`] a session JWT names (its user, or key),
 //! checked against the store.
 
-use std::sync::Arc;
-
-use axum::{extract::Request, middleware::Next, response::Response};
-use httpio::middleware::{HasExtensions, Middleware, jwt};
+use axum::{
+    extract::Request,
+    middleware::Next,
+    response::{IntoResponse as _, Response},
+};
+use httpio::middleware::{BearerMiddleware, HasExtensions, Middleware, Parsed, jwt};
 
 use error::{Error, bail, ensure};
 
-use super::SessionJwt;
+use super::{OrgMiddleware, SessionJwt};
 use crate::{
     api::AppState,
-    auth,
     models::{
         Session,
-        session::{self, Claimed},
+        organization::OrgId,
+        session::{self, Claimed, Claims},
     },
     usecase::{
         self,
@@ -27,20 +29,42 @@ use crate::{
 struct Found(Session);
 
 /// Claims to session: the parsed session JWT ([`SessionJwt`]) read as its
-/// [`Session`] (one read, its own connection), its signature checked with
-/// the session's secret, it accepted, its scopes expanded
-/// (`auth::DEPENDS`), its `session`, `user`, `key` and `sub` recorded on
-/// the request's span ([`super::SpanMiddleware`]). No JWT passes (a handler needing a session answers
-/// 401); refused is 401, `session_expired` when no longer accepted.
+/// [`Session`], in the request's organization if it has one
+/// ([`OrgMiddleware`]; one read, its own connection), its signature checked
+/// with the session's secret, it accepted, its `session`, `user`, `key` and
+/// `sub` recorded on the request's span ([`super::SpanMiddleware`]). No JWT
+/// passes (a handler needing a session answers 401); refused is 401,
+/// `session_expired` when no longer accepted; the
+/// cookie it came in is cleared ([`BearerMiddleware::refuse`]).
 #[derive(Clone)]
-pub(crate) struct AuthMiddleware {
-    state: Arc<AppState>,
-}
+pub(crate) struct AuthMiddleware;
 
 impl AuthMiddleware {
-    /// Reads `state`'s store.
-    pub(crate) const fn new(state: Arc<AppState>) -> Self {
-        Self { state }
+    /// The session `parsed` is, in `org` if the request has one, checked.
+    async fn find(
+        state: &AppState,
+        parsed: &Parsed<Claims>,
+        org: Option<&OrgId>,
+    ) -> Result<Session, Error> {
+        let Some(claims) = Claimed::parse(parsed) else {
+            bail!(Unauthenticated, "{BEARER_REQUIRED}");
+        };
+        let found = dsql::with_conn(&state.db, async |c| session::db::get(c, org, claims).await);
+        let Some(session) = found.await? else {
+            bail!(Unauthenticated, "{BEARER_REQUIRED}");
+        };
+        ensure!(
+            jwt::verify(&parsed.token, session.secret()),
+            Unauthenticated,
+            "{BEARER_REQUIRED}"
+        );
+        ensure!(
+            session.accepts(usecase::now()),
+            Unauthenticated,
+            reason = reason::SESSION_EXPIRED,
+            "the session expired or was ended: log in again"
+        );
+        Ok(session)
     }
 
     /// The checked session.
@@ -57,25 +81,12 @@ impl Middleware for AuthMiddleware {
         let Some(parsed) = SessionJwt::get(&request).cloned() else {
             return Ok(next.run(request).await);
         };
-        let Some(claims) = Claimed::parse(&parsed) else {
-            bail!(Unauthenticated, "{BEARER_REQUIRED}");
+        let org = OrgMiddleware::get(&request).map(|org| org.id.clone());
+        let state = AppState::of(&request)?;
+        let session = match Self::find(&state, &parsed, org.as_ref()).await {
+            Ok(session) => session,
+            Err(error) => return Ok(BearerMiddleware::refuse(&request, error.into_response())),
         };
-        let found = dsql::with_conn(&self.state.db, async |c| session::db::get(c, claims).await);
-        let Some(mut session) = found.await? else {
-            bail!(Unauthenticated, "{BEARER_REQUIRED}");
-        };
-        ensure!(
-            jwt::verify(&parsed.token, session.secret()),
-            Unauthenticated,
-            "{BEARER_REQUIRED}"
-        );
-        ensure!(
-            session.accepts(usecase::now()),
-            Unauthenticated,
-            reason = reason::SESSION_EXPIRED,
-            "the session expired or was ended: log in again"
-        );
-        session.claims.scopes = auth::expanded(&session.claims.scopes);
         record(&session);
         request.extensions_mut().insert(Found(session));
         Ok(next.run(request).await)

@@ -50,9 +50,10 @@ fn depends(out: &mut String, spec: &Spec) {
             .map(|target| RustName(target).literal())
             .collect();
         let array = format!("&[{}]", targets.join(", "));
-        let tuple = format!("({source}, {array})");
+        // What rustfmt measures is between the parentheses.
+        let tuple = format!("{source}, {array}");
         if tuple.len() <= WIDTH {
-            let _ = writeln!(out, "    {tuple},");
+            let _ = writeln!(out, "    ({tuple}),");
         } else if array.len() <= WIDTH {
             let _ = writeln!(out, "    (\n        {source},\n        {array},\n    ),");
         } else {

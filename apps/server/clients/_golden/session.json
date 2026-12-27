@@ -6,17 +6,17 @@
       "exp": 1700000900,
       "iat": 1700000000,
       "jti": "7Hq2mX9pLr4TbN3k",
-      "scopes": "com.hashinbox.wallets[ethereum.mainnet.0xabc]:read",
+      "scopes": "com.hashinbox.org.wallets[ethereum.mainnet.0xabc]:read",
       "sub": null,
-      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDA5MDAsImp0aSI6IjdIcTJtWDlwTHI0VGJOM2siLCJzY29wZXMiOnsiY29tLmhhc2hpbmJveCI6IndhbGxldHNbZXRoZXJldW0ubWFpbm5ldC4weGFiY106cmVhZCJ9fQ.4OhN-9aV1IM-seLzkS7iVqNXNlmp52UjD3CbdpV6HNc"
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDA5MDAsImp0aSI6IjdIcTJtWDlwTHI0VGJOM2siLCJzY29wZXMiOnsiY29tLmhhc2hpbmJveC5vcmciOiJ3YWxsZXRzW2V0aGVyZXVtLm1haW5uZXQuMHhhYmNdOnJlYWQifX0.OEr0m2WqFhcZxwY7Tcq7NAPBLVt_umB2lJQW0CFGHZw"
     },
     {
       "exp": 1700086400,
       "iat": 1700000000,
       "jti": "Ac8Fz2Pq9WxLm4Rt",
-      "scopes": "com.hashinbox.wallets[a,b%5D%20c%25d]:read com.hashinbox.triggers com.hashinbox.wallets[é].tags:read other.thing 123.a:read",
+      "scopes": "com.hashinbox.org.wallets[a,b%5D%20c%25d]:read com.hashinbox.org.triggers com.hashinbox.org.wallets[é].tags:read other.thing 123.a:read",
       "sub": "customer-1",
-      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiY3VzdG9tZXItMSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDg2NDAwLCJqdGkiOiJBYzhGejJQcTlXeExtNFJ0Iiwic2NvcGVzIjp7IjEyMy5hIjoiKjpyZWFkIiwiY29tLmhhc2hpbmJveCI6WyJ0cmlnZ2VycyIsIndhbGxldHNbYSxiJTVEJTIwYyUyNWRdOnJlYWQiLCJ3YWxsZXRzW8OpXS50YWdzOnJlYWQiXSwib3RoZXIudGhpbmciOiIqIn19.tWlx__iBjhX983bzgeV7JMg_2OdbxYeRuuO4ByVeOHU"
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiY3VzdG9tZXItMSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDg2NDAwLCJqdGkiOiJBYzhGejJQcTlXeExtNFJ0Iiwic2NvcGVzIjp7IjEyMy5hIjoiKjpyZWFkIiwiY29tLmhhc2hpbmJveC5vcmciOlsidHJpZ2dlcnMiLCJ3YWxsZXRzW2EsYiU1RCUyMGMlMjVkXTpyZWFkIiwid2FsbGV0c1vDqV0udGFnczpyZWFkIl0sIm90aGVyLnRoaW5nIjoiKiJ9fQ.lDVUGSWY1kk7r3i5RMv7Lhu0FL264w09ohAR5yFR1ak"
     },
     {
       "exp": 1700000060,

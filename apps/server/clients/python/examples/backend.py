@@ -28,14 +28,14 @@ async def main() -> None:
     )
     # The backend's own session (covered by the key's scopes); sign anew
     # before it ends.
-    store = SessionStore(session=secret.issue("com.hashinbox.wallets", ttl=3600))
+    store = SessionStore(session=secret.issue("com.hashinbox.org.wallets", ttl=3600))
     api = HttpClient(os.environ["HASHINBOX_URL"]).use(session(store))
     async with api:
         body = CreateWalletRequest(
             chain="ethereum", network="mainnet", external_id="customer-1"
         )
         wallet = await wallets_create(api, WalletsCreateRequest(body=body))
-    scope = f"com.hashinbox.wallets[{escape_id(wallet.id)}]:read"
+    scope = f"com.hashinbox.org.wallets[{escape_id(wallet.id)}]:read"
     token = secret.issue(scope, subject="customer-1", ttl=15 * 60)
     print(wallet.id)
     print(token.token)

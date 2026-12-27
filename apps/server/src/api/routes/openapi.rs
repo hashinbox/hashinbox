@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use axum::{Extension, Json};
 use utoipa::openapi::OpenApi;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Context as _, Error, Kind, Wrap as _};
 
-use crate::api::AppState;
+use crate::api::group::Router;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.routes(routes!(read));
 }
 
 #[utoipa::path(

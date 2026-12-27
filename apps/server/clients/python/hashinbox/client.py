@@ -48,7 +48,7 @@ class Operation:
 
     id: str
     method: str
-    # The path template: `/v1/wallets/{id}`.
+    # The path template: `/api/org/wallets/{id}`.
     path: str
     # The scope templates.
     templates: tuple[str, ...] = ()

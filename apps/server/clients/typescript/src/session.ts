@@ -14,7 +14,11 @@ export class Session {
   readonly issuer: string;
   /** `sub`: a user's id, or who a key's session is for. */
   readonly subject: string | undefined;
-  /** What it may do: unpacked and expanded with `DEPENDS`, as the server checks it. */
+  /**
+   * What it may do: unpacked and expanded with `DEPENDS`, as the server
+   * checks it. Empty for a session that claims none: a login's, which may do
+   * what its user may (`GET /api/user`).
+   */
   readonly scopes: Scopes;
   /** `iat`, Unix seconds. */
   readonly issuedAt: number;
@@ -27,7 +31,7 @@ export class Session {
     this.token = token;
     this.issuer = claims.iss;
     this.subject = claims.sub;
-    this.scopes = Scopes.parse(claims.scopes).expand(DEPENDS);
+    this.scopes = Scopes.parse(claims.scopes ?? {}).expand(DEPENDS);
     this.issuedAt = claims.iat;
     this.expiresAt = claims.exp;
     this.amr = claims.amr ?? [];
@@ -64,7 +68,7 @@ interface Claims {
   sub?: string;
   iat: number;
   exp: number;
-  scopes: Packed;
+  scopes?: Packed;
   amr?: Amr[];
 }
 
