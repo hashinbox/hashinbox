@@ -7,7 +7,7 @@ use error::Context as _;
 use error::Wrap as _;
 use tasks::{Id, Job, Status, Topic};
 
-use super::{int, schema::q, uint};
+use super::schema::q;
 
 /// One queued job as written; its id is the row's.
 #[derive(Debug, Queryable, Selectable, Insertable, AsChangeset)]
@@ -58,8 +58,8 @@ pub(crate) const fn status_of(status: i32) -> Status {
     }
 }
 
-/// The row of a job. Fails when a time or the attempts are above SQLite's
-/// integer range.
+/// The row of a job. Fails when a time or the attempts are above the
+/// database's integer range.
 impl TryFrom<&Job> for Task {
     type Error = error::Error;
 
@@ -68,8 +68,8 @@ impl TryFrom<&Job> for Task {
             topic: job.topic.to_string(),
             kind: job.kind.clone(),
             status: status(job.status),
-            run_at: int(job.run_at)?,
-            deadline: job.deadline.map(int).transpose()?,
+            run_at: i64::try_from(job.run_at)?,
+            deadline: job.deadline.map(i64::try_from).transpose()?,
             attempts: i32::try_from(job.attempts)
                 .wrap(error::Kind::Internal)
                 .context("attempts are above range")?,
@@ -85,12 +85,12 @@ impl Task {
     pub(crate) fn into_job(self, id: i64) -> error::Result<Job> {
         let row = self;
         Ok(Job {
-            id: Id(uint(id)?),
+            id: Id(u64::try_from(id)?),
             topic: Topic::parse(&row.topic).context("stored topic")?,
             kind: row.kind,
             status: status_of(row.status),
-            run_at: uint(row.run_at)?,
-            deadline: row.deadline.map(uint).transpose()?,
+            run_at: u64::try_from(row.run_at)?,
+            deadline: row.deadline.map(u64::try_from).transpose()?,
             attempts: u32::try_from(row.attempts)
                 .wrap(error::Kind::Internal)
                 .context("stored attempts are negative")?,
@@ -209,16 +209,16 @@ pub(crate) mod db {
             blocker: Option<i64>,
         }
 
-        let due: Vec<Due> = dsql::sql_query(
+        let due: Vec<Due> = diesel::sql_query(
             "SELECT
                 job.id,
                 (SELECT MIN(other.id) FROM q other
                  WHERE other.status IN (0, 1)
                    AND CONFLICTS(other.topic, job.topic)
-                   AND BLOCKS(other.id, other.status, other.run_at, other.attempts, job.id, ?2)
+                   AND BLOCKS(other.id, other.status, other.run_at, other.attempts, job.id, $2)
                 ) AS blocker
              FROM q job
-             WHERE job.kind = ?1 AND job.status IN (0, 1) AND job.run_at <= ?2
+             WHERE job.kind = $1 AND job.status IN (0, 1) AND job.run_at <= $2
              ORDER BY job.id",
         )
         .bind::<Text, _>(kind)
@@ -343,18 +343,12 @@ pub(crate) mod db {
         if let Some(network) = filter.network {
             query = query
                 .filter(
-                    sql::<Bool>(dsql::choose!(
-                        [sqlite] => "json_extract(input, '$.chain') = ",
-                        [pg] => "input::json ->> 'chain' = ",
-                    ))
-                    .bind::<Text, _>(network.chain.to_string()),
+                    sql::<Bool>("input::json ->> 'chain' = ")
+                        .bind::<Text, _>(network.chain.to_string()),
                 )
                 .filter(
-                    sql::<Bool>(dsql::choose!(
-                        [sqlite] => "json_extract(input, '$.network') = ",
-                        [pg] => "input::json ->> 'network' = ",
-                    ))
-                    .bind::<Text, _>(network.name.clone()),
+                    sql::<Bool>("input::json ->> 'network' = ")
+                        .bind::<Text, _>(network.name.clone()),
                 );
         }
         if let Some(kind) = filter.kind {

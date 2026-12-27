@@ -5,7 +5,7 @@ use base::Decimal;
 use dsql::Conn;
 
 use crate::models::{
-    Leg, int,
+    Leg,
     leg::{self, Legs},
     wallet_index::WalletIndexId,
 };
@@ -27,12 +27,12 @@ pub(crate) async fn write_off(
     birthday: u64,
 ) -> error::Result<()> {
     dsql::begin(conn, async |conn| {
-        let line = int(birthday)?;
+        let line = i64::try_from(birthday)?;
         let Some(archived) = leg::db::archive(conn, id, line).await? else {
             return Ok(());
         };
         let last = leg::db::get_last_position(conn, id, line).await?;
-        let position = int(at)?.max(last.unwrap_or(i64::MIN));
+        let position = i64::try_from(at)?.max(last.unwrap_or(i64::MIN));
         let adjustment = Leg::adjustment(position, id, 1, &(Decimal::zero() - archived))?;
         leg::db::append(conn, &mut Legs::from(vec![adjustment]), position).await
     })

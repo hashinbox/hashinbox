@@ -113,7 +113,7 @@ impl utoipa::Modify for Depends {
 
 /// The complete OpenAPI 3 document, without binding a listener.
 ///
-/// `hashinbox --openapi` prints exactly this, and `docs/openapi.json`
+/// `hashinbox openapi` prints exactly this, and `docs/openapi.json`
 /// holds the committed copy typed clients are generated from.
 #[must_use]
 pub(crate) fn openapi() -> utoipa::openapi::OpenApi {

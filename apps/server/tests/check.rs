@@ -1,5 +1,5 @@
 //! The broadcast job's checks (designs 084, 085, 087) over the scripted
-//! network on SQLite, each by the payment's transaction index alone: a sent
+//! network on a test database, each by the payment's transaction index alone: a sent
 //! payment holds its funds and coins whatever its age and is sent again at
 //! each check whatever the answer, until it is found in a final block; one
 //! mined above it waits, and a reorg of its block puts it back, its spend

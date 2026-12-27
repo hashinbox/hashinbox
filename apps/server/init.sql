@@ -1,15 +1,15 @@
--- The hashinbox server's one SQLite file, created by `hashinbox serve`
--- on a new file (`Db::open`, embedded from here), with its starting rows at
--- the end. No migrations: a schema
--- change means a fresh file.
+-- The hashinbox server's PostgreSQL schema and its starting rows. Applied once to an empty database, as one batch in
+-- the caller's open transaction, into the first schema of `search_path`. No
+-- migrations: a schema change means a fresh database.
 
 -- The SDK schema: what `base`'s stores keep (BlockStore, TransactionStore,
--- InputStore, WalletStore, WalletIndexStore), in the one SQLite file. Applied
--- once to a new file by the caller (`hashinbox serve`); no migrations.
--- Enable foreign_keys on every connection.
+-- InputStore, WalletStore, WalletIndexStore), in the one database. Applied
+-- once to an empty database by the caller; no migrations.
 --
--- A network is (chain, network). Positions and heights are SQLite integers;
--- amounts are exact decimal TEXT, never summed in SQL.
+-- A network is (chain, network). Positions and heights are BIGINT; amounts
+-- are exact decimals (`monetary`: numeric), added in SQL by `SUM_DECIMAL`.
+-- Text is `COLLATE "C"`: compared and ordered by its bytes.
+-- JSON is kept as TEXT.
 --
 -- Blocks are kept up to the produced tip. A reorg deletes the blocks the
 -- chain took back in one write (design 087): their facts go by cascade, this
@@ -33,27 +33,59 @@
 -- asset ids and txids; the server refuses a part with a dot (or an empty one)
 -- when it builds an id (`models::key`).
 
+-- An exact amount.
+CREATE DOMAIN monetary AS numeric;
+
+-- The exact sum of amounts, nulls skipped; 0 over no row
+-- (`dsql::sum_decimal`).
+CREATE AGGREGATE SUM_DECIMAL(numeric)
+    (SFUNC = numeric_add, STYPE = numeric, INITCOND = '0');
+
+-- Whether two job topics may not run at once (`tasks::Topic::conflicts`): one
+-- is the other, or a prefix of it at a dot. False when either is not a topic
+-- (`tasks::Topic::parse`): empty, or with an empty segment.
+CREATE FUNCTION CONFLICTS(a text, b text) RETURNS boolean
+LANGUAGE sql IMMUTABLE
+AS $$
+    SELECT a <> '' AND left(a, 1) <> '.' AND right(a, 1) <> '.' AND strpos(a, '..') = 0
+       AND b <> '' AND left(b, 1) <> '.' AND right(b, 1) <> '.' AND strpos(b, '..') = 0
+       AND (a = b OR starts_with(a, b || '.') OR starts_with(b, a || '.'))
+$$;
+
+-- Whether job `id` (`status`, `run_at`, `attempts`) blocks job `job` at
+-- `now`, their topics conflicting (`tasks::blocks`): it runs, or it is
+-- pending ahead of `job` and due or retried.
+CREATE FUNCTION BLOCKS(id bigint, status integer, run_at bigint, attempts integer, job bigint, now bigint)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE
+AS $$
+    SELECT id <> job
+       AND (status = 1 OR (status = 0 AND id < job AND (run_at <= now OR attempts > 0)))
+$$;
+
 -- id: "{chain}.{network}.{hash}". Kept again, it is not inserted twice.
 CREATE TABLE block (
-    id              TEXT    NOT NULL PRIMARY KEY,
-    chain           TEXT    NOT NULL,
-    network         TEXT    NOT NULL,
-    position        INTEGER NOT NULL, -- Native coordinate (height or slot).
-    height          INTEGER NOT NULL, -- Produced-block count.
-    hash            BLOB    NOT NULL,
+    id              TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    chain           TEXT COLLATE "C" NOT NULL,
+    network         TEXT COLLATE "C" NOT NULL,
+    position        BIGINT  NOT NULL, -- Native coordinate (height or slot).
+    height          BIGINT  NOT NULL, -- Produced-block count.
+    hash            BYTEA   NOT NULL,
     -- The parent block's id once it is stored: NULL for the first stored
     -- block of a run, set in the write that later stores the parent; NULL
     -- again once the parent is pruned.
-    parent          TEXT    REFERENCES block (id) ON DELETE SET NULL,
+    parent          TEXT COLLATE "C" REFERENCES block (id) ON DELETE SET NULL,
     -- The parent as reported; the position is kept because the header is
     -- read back whole while `parent` is still NULL.
-    parent_position INTEGER,          -- NULL exactly for genesis.
-    parent_hash     BLOB,
-    timestamp       INTEGER,          -- Unix seconds, when reported.
-    CHECK (id = chain || '.' || network || '.' || lower(hex(hash))),
+    parent_position BIGINT,           -- NULL exactly for genesis.
+    parent_hash     BYTEA,
+    timestamp       BIGINT,           -- Unix seconds, when reported.
+    CHECK (id = chain || '.' || network || '.' || encode(hash, 'hex')),
     CHECK ((parent_position IS NULL) = (parent_hash IS NULL)),
+    -- A parent with no `parent_hash` is refused.
     CHECK (parent IS NULL
-        OR parent = chain || '.' || network || '.' || lower(hex(parent_hash)))
+        OR (parent_hash IS NOT NULL
+            AND parent = chain || '.' || network || '.' || encode(parent_hash, 'hex')))
 );
 -- At most one block per position.
 CREATE UNIQUE INDEX block_position ON block (chain, network, position);
@@ -77,17 +109,17 @@ CREATE INDEX block_parent ON block (parent);
 -- its cascade never reaches a transaction.
 -- id: "{chain}.{network}.{txid}".
 CREATE TABLE "transaction" (
-    id      TEXT    NOT NULL PRIMARY KEY,
-    block   TEXT    REFERENCES block (id) ON DELETE CASCADE, -- NULL: pending, not mined.
-    chain   TEXT    NOT NULL,
-    network TEXT    NOT NULL,
-    txid    TEXT    NOT NULL,          -- Chain-native id.
-    "order" INTEGER,                   -- Position in the block.
+    id      TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    block   TEXT COLLATE "C" REFERENCES block (id) ON DELETE CASCADE, -- NULL: pending, not mined.
+    chain   TEXT COLLATE "C" NOT NULL,
+    network TEXT COLLATE "C" NOT NULL,
+    txid    TEXT COLLATE "C" NOT NULL, -- Chain-native id.
+    "order" BIGINT,                    -- Position in the block.
     state   INTEGER NOT NULL,          -- 0 pending, 1 succeeded, 2 reverted.
-    reason  TEXT,                      -- JSON Reason; reverted only.
-    bytes   BLOB    NOT NULL,
-    broadcasted_at INTEGER,            -- Unix ms this server recorded it, before its first broadcast; NULL: not ours.
-    position INTEGER,                  -- Its block's; NULL while pending.
+    reason  TEXT COLLATE "C",          -- JSON Reason; reverted only.
+    bytes   BYTEA   NOT NULL,
+    broadcasted_at BIGINT,             -- Unix ms this server recorded it, before its first broadcast; NULL: not ours.
+    position BIGINT,                   -- Its block's; NULL while pending.
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2)),
     CHECK (state = 2 OR reason IS NULL)
@@ -127,34 +159,35 @@ CREATE INDEX transaction_block ON "transaction" (block);
 -- "{block}.reward.{leg_index}", or
 -- "{wallet_index_id}.adjustment.{position}.{leg_index}".
 CREATE TABLE leg (
-    id            TEXT    NOT NULL PRIMARY KEY,
-    block         TEXT    REFERENCES block (id) ON DELETE CASCADE, -- NULL: of a pending transaction, or an adjustment.
-    "transaction" TEXT    REFERENCES "transaction" (id) ON DELETE CASCADE, -- NULL: a reward or an adjustment.
-    leg_index     INTEGER NOT NULL, -- In its transaction, or the block's rewards; an adjustment's 0 or 1.
+    id            TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    block         TEXT COLLATE "C" REFERENCES block (id) ON DELETE CASCADE, -- NULL: of a pending transaction, or an adjustment.
+    "transaction" TEXT COLLATE "C" REFERENCES "transaction" (id) ON DELETE CASCADE, -- NULL: a reward or an adjustment.
+    leg_index     BIGINT  NOT NULL, -- In its transaction, or the block's rewards; an adjustment's 0 or 1.
     kind          INTEGER NOT NULL, -- 0 received, 1 spent, 2 burned, 3 minted, 4 fee, 5 reward, 6 adjustment.
-    address       TEXT    NOT NULL,
-    asset         TEXT    NOT NULL,
-    amount        TEXT    NOT NULL, -- Exact atomic decimal.
-    coin_txid     TEXT,             -- The UTXO created (received) or consumed (spent).
-    coin_index    INTEGER,
-    wallet_index_id TEXT NOT NULL REFERENCES wallet_index (id) ON DELETE CASCADE,
-    position      INTEGER,          -- The block's, or an adjustment's own; NULL while pending.
-    seq           INTEGER,          -- Per index, never reused; NULL while pending.
-    total         TEXT,             -- Exact decimal, signed; NULL while pending.
-    total_received TEXT,            -- Exact decimal; NULL while pending.
-    total_sent    TEXT,             -- Exact decimal; NULL while pending.
-    archived_at   INTEGER,          -- A received coin: the jump line that wrote it off.
+    address       TEXT COLLATE "C" NOT NULL,
+    asset         TEXT COLLATE "C" NOT NULL,
+    amount        monetary NOT NULL, -- Exact atomic decimal.
+    coin_txid     TEXT COLLATE "C", -- The UTXO created (received) or consumed (spent).
+    coin_index    BIGINT,
+    -- References wallet_index (id) ON DELETE CASCADE: added below it.
+    wallet_index_id TEXT COLLATE "C" NOT NULL,
+    position      BIGINT,           -- The block's, or an adjustment's own; NULL while pending.
+    seq           BIGINT,           -- Per index, never reused; NULL while pending.
+    total         monetary,         -- Exact decimal, signed; NULL while pending.
+    total_received monetary,        -- Exact decimal; NULL while pending.
+    total_sent    monetary,         -- Exact decimal; NULL while pending.
+    archived_at   BIGINT,           -- A received coin: the jump line that wrote it off.
     -- Exact decimal USD, signed as the leg adds to its balance (negative
     -- for a spend, burn or fee): amount (in display units) times
     -- its asset's latest USD price when it was kept: the median close of
     -- the markets' newest hour of the asset (the market job's, in
     -- memory). NULL when there was none, and for a pending leg or an
     -- adjustment; never filled later.
-    amount_usd    TEXT,
+    amount_usd    monetary,
     -- As total_received and total_sent, in USD: each leg's amount_usd (none:
     -- 0) added. NULL while pending.
-    total_received_usd TEXT,
-    total_sent_usd TEXT,
+    total_received_usd monetary,
+    total_sent_usd monetary,
     CHECK (kind BETWEEN 0 AND 6),
     CHECK (("transaction" IS NULL) = (kind IN (5, 6))),
     CHECK (kind <> 6 OR leg_index IN (0, 1)),
@@ -174,13 +207,14 @@ CREATE INDEX leg_block ON leg (block);
 CREATE INDEX leg_coin ON leg (coin_txid, coin_index) WHERE coin_txid IS NOT NULL;
 
 -- A transaction with its legs (`legs`, JSON as the `Leg` model serializes them, by
--- leg_index): what every transaction read answers.
+-- leg_index; an amount is its plain decimal text): what every transaction
+-- read answers.
 CREATE VIEW transaction_with_legs AS
 SELECT
     t.*,
     COALESCE((
-        SELECT json_group_array(
-            json_object(
+        SELECT json_agg(
+            json_build_object(
                 'id', l.id,
                 'block', l.block,
                 'transaction', l."transaction",
@@ -188,25 +222,25 @@ SELECT
                 'kind', l.kind,
                 'address', l.address,
                 'asset', l.asset,
-                'amount', l.amount,
+                'amount', trim_scale(l.amount)::text,
                 'coin_txid', l.coin_txid,
                 'coin_index', l.coin_index,
                 'wallet_index_id', l.wallet_index_id,
                 'position', l.position,
                 'seq', l.seq,
-                'total', l.total,
-                'total_received', l.total_received,
-                'total_sent', l.total_sent,
+                'total', trim_scale(l.total)::text,
+                'total_received', trim_scale(l.total_received)::text,
+                'total_sent', trim_scale(l.total_sent)::text,
                 'archived_at', l.archived_at,
-                'amount_usd', l.amount_usd,
-                'total_received_usd', l.total_received_usd,
-                'total_sent_usd', l.total_sent_usd
+                'amount_usd', trim_scale(l.amount_usd)::text,
+                'total_received_usd', trim_scale(l.total_received_usd)::text,
+                'total_sent_usd', trim_scale(l.total_sent_usd)::text
             )
             ORDER BY l.leg_index
-        )
+        )::text
         FROM leg l
         WHERE l."transaction" = t.id
-    ), '[]') AS legs
+    ), '[]') COLLATE "C" AS legs
 FROM "transaction" t;
 
 -- Every address the server knows on a network, keyed or watch-only: its
@@ -214,22 +248,22 @@ FROM "transaction" t;
 -- (pipes' labels), a JSON list kept sorted, each once, each [a-z0-9-]{1,64}.
 -- id: "{chain}.{network}.{address}".
 CREATE TABLE wallet (
-    id      TEXT NOT NULL PRIMARY KEY,
-    chain   TEXT NOT NULL,
-    network TEXT NOT NULL,
-    address TEXT NOT NULL,
-    curve   TEXT,            -- NULL: watch-only (no key kept)
-    secret  BLOB,            -- NULL: watch-only
-    tags    TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+    id      TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    chain   TEXT COLLATE "C" NOT NULL,
+    network TEXT COLLATE "C" NOT NULL,
+    address TEXT COLLATE "C" NOT NULL,
+    curve   TEXT COLLATE "C", -- NULL: watch-only (no key kept)
+    secret  BYTEA,            -- NULL: watch-only
+    tags    TEXT COLLATE "C" NOT NULL DEFAULT '[]' CHECK (tags IS JSON),
     -- The caller's own reference (e.g. their customer id); not unique.
-    external_id TEXT CHECK (external_id IS NULL OR length(external_id) BETWEEN 1 AND 128),
+    external_id TEXT COLLATE "C" CHECK (external_id IS NULL OR length(external_id) BETWEEN 1 AND 128),
     CHECK (id = chain || '.' || network || '.' || address),
     CHECK ((curve IS NULL) = (secret IS NULL)),
     CHECK (curve IS NULL OR curve IN ('secp256k1', 'ed25519'))
 );
 CREATE INDEX wallet_network ON wallet (chain, network);
--- Tag reads (the tags in use, the tag selectors) scan this, not the rows.
-CREATE INDEX wallet_tags ON wallet (tags);
+-- No index on `tags`: a btree row holds
+-- at most 2704 bytes, so a wallet with many tags would be refused.
 
 -- One asset of one wallet being indexed; its chain, network and address are
 -- the wallet's. Facts are kept for every block from birthday through
@@ -241,19 +275,20 @@ CREATE INDEX wallet_tags ON wallet (tags);
 -- it needs; reason says which). Only indexing indexes are scanned.
 -- id: "{wallet_id}.{asset}".
 CREATE TABLE wallet_index (
-    id             TEXT    NOT NULL PRIMARY KEY,
-    wallet_id      TEXT    NOT NULL REFERENCES wallet (id) ON DELETE CASCADE,
-    asset          TEXT    NOT NULL,
-    requested_from INTEGER NOT NULL,
-    birthday       INTEGER NOT NULL,
-    indexed_at     INTEGER,
+    id             TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    wallet_id      TEXT COLLATE "C" NOT NULL REFERENCES wallet (id) ON DELETE CASCADE,
+    asset          TEXT COLLATE "C" NOT NULL,
+    requested_from BIGINT  NOT NULL,
+    birthday       BIGINT  NOT NULL,
+    indexed_at     BIGINT,
     state          INTEGER NOT NULL,
-    reason         TEXT,
+    reason         TEXT COLLATE "C",
     CHECK (id = wallet_id || '.' || asset),
     CHECK (state IN (0, 1, 2))
 );
 CREATE INDEX wallet_index_wallet ON wallet_index (wallet_id);
 CREATE INDEX wallet_index_progress ON wallet_index (indexed_at);
+ALTER TABLE leg ADD FOREIGN KEY (wallet_index_id) REFERENCES wallet_index (id) ON DELETE CASCADE;
 
 -- One sent transaction being looked for (design 085): the blocks from
 -- `broadcasted_at` (the tip it was broadcast at) through `indexed_at` (a
@@ -270,21 +305,125 @@ CREATE INDEX wallet_index_progress ON wallet_index (indexed_at);
 -- broadcast job deletes it once done.
 -- id: the transaction's, "{chain}.{network}.{txid}".
 CREATE TABLE transaction_index (
-    id             TEXT    NOT NULL PRIMARY KEY,
-    chain          TEXT    NOT NULL,
-    network        TEXT    NOT NULL,
-    txid           TEXT    NOT NULL,
-    broadcasted_at INTEGER NOT NULL,
-    expires_height INTEGER,
-    indexed_at     INTEGER,
-    found_at       INTEGER,
+    id             TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    chain          TEXT COLLATE "C" NOT NULL,
+    network        TEXT COLLATE "C" NOT NULL,
+    txid           TEXT COLLATE "C" NOT NULL,
+    broadcasted_at BIGINT  NOT NULL,
+    expires_height BIGINT,
+    indexed_at     BIGINT,
+    found_at       BIGINT,
     state          INTEGER NOT NULL,
-    reason         TEXT,
+    reason         TEXT COLLATE "C",
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2))
 );
 CREATE INDEX transaction_index_network ON transaction_index (chain, network);
 CREATE INDEX transaction_index_progress ON transaction_index (indexed_at);
+
+
+-- The hashinbox server's own tables.
+--
+-- Wallets are the SDK's `wallet` rows, their tags included; the server keeps
+-- no wallet table of its own. It may read the SDK's tables; it writes only
+-- its own, and a wallet's tags.
+
+-- One row per network the server knows: what does not change while it
+-- runs. `chain_id`, the chain's own id of it (Ethereum chain id, Solana
+-- genesis hash; NULL where the name is enough). `block_time_ms`, the chain's
+-- block (slot) time. `confirmations`, positions below the tip before a block
+-- counts as confirmed. `max_depth`, how many positions below the tip a
+-- wallet's start may be (NULL: no limit); at least `confirmations`; NULL on
+-- a chain that reads balances (its line is its final block).
+-- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
+-- `{tx}` filled in (NULL: none). `settings`, the chain's own knobs as a JSON
+-- object (fee limits, poll interval, ...); an absent key is the chain's
+-- default. Seeded below.
+CREATE TABLE network (
+    chain                TEXT COLLATE "C" NOT NULL,
+    network              TEXT COLLATE "C" NOT NULL,
+    chain_id             TEXT COLLATE "C",
+    testnet              BOOLEAN NOT NULL,
+    enabled              BOOLEAN NOT NULL,
+    block_time_ms        BIGINT  NOT NULL,
+    confirmations        BIGINT  NOT NULL,
+    max_depth            BIGINT,
+    explorer_address     TEXT COLLATE "C",
+    explorer_transaction TEXT COLLATE "C",
+    settings             TEXT COLLATE "C" NOT NULL DEFAULT '{}',
+    PRIMARY KEY (chain, network)
+);
+
+-- Every asset of a network: its native currency (`kind` 'native', `asset`
+-- 'native', no contract) and its tokens (`kind` 'contract', `asset` the
+-- contract or mint). `display_decimals`: fractional digits a view shows
+-- (NULL: all).
+CREATE TABLE network_asset (
+    chain            TEXT COLLATE "C" NOT NULL,
+    network          TEXT COLLATE "C" NOT NULL,
+    asset            TEXT COLLATE "C" NOT NULL,
+    kind             TEXT COLLATE "C" NOT NULL,
+    contract         TEXT COLLATE "C",
+    ticker           TEXT COLLATE "C" NOT NULL,
+    decimals         BIGINT  NOT NULL,
+    display_decimals BIGINT,
+    PRIMARY KEY (chain, network, asset),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
+);
+
+-- A source of market data, and later of swaps: one row per implementation
+-- (`usecase::market`: binance, kraken, coinbase, bitstamp, coingecko),
+-- seeded (below). feed: the market job asks it for quotes
+-- (market_candle_1h); the user can turn one off. updated_at: Unix ms it was
+-- last changed.
+CREATE TABLE market (
+    name       TEXT COLLATE "C" PRIMARY KEY,
+    feed       BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at BIGINT  NOT NULL
+);
+
+-- One market's hour of one asset's USD price (the market job, asking
+-- every 10 s): asset, a `network_asset` ticker (`BTC`); start, the hour,
+-- Unix seconds, hour-aligned; open, high, low, close, exact decimal USD:
+-- the hour's first quote, its extremes and its latest; updated_at, Unix ms
+-- its last quote answered. What an asset was worth in an hour is the
+-- median close of its candles. A USDT quote counts as USD 1:1 for a
+-- non-stable asset; a stablecoin is quoted in USD only.
+CREATE TABLE market_candle_1h (
+    market     TEXT COLLATE "C" NOT NULL REFERENCES market (name),
+    asset      TEXT COLLATE "C" NOT NULL,
+    start      BIGINT   NOT NULL,
+    open       monetary NOT NULL,
+    high       monetary NOT NULL,
+    low        monetary NOT NULL,
+    close      monetary NOT NULL,
+    updated_at BIGINT   NOT NULL,
+    PRIMARY KEY (market, asset, start),
+    CHECK (start % 3600 = 0)
+);
+-- Every market's candles of an hour (and asset): one seek.
+CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
+
+-- What each network's indexer last wrote, written the first time its tip is
+-- known (no row: no tip yet; the server indexes every `enabled` network):
+-- `tip`, the node's newest block; `confirmed`, `tip - confirmations`
+-- (saturating), written with it; `indexed`, the last kept block (NULL: none
+-- yet); `checked_at`, Unix ms of the last step whose tip moved. `blocks`
+-- (kept), `reorgs` and `failures` count since the row was made. Why a step
+-- failed is the index job's `q.reason`.
+CREATE TABLE network_index (
+    chain      TEXT COLLATE "C" NOT NULL,
+    network    TEXT COLLATE "C" NOT NULL,
+    tip        BIGINT  NOT NULL,
+    confirmed  BIGINT  NOT NULL,
+    indexed    BIGINT,
+    checked_at BIGINT,
+    blocks     BIGINT  NOT NULL DEFAULT 0,
+    reorgs     BIGINT  NOT NULL DEFAULT 0,
+    failures   BIGINT  NOT NULL DEFAULT 0,
+    PRIMARY KEY (chain, network),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
+);
 
 -- A wallet index with its wallet's network, address and tags, whether its
 -- key is kept, the position it is indexed through and how far that is
@@ -294,17 +433,18 @@ CREATE INDEX transaction_index_progress ON transaction_index (indexed_at);
 -- Its confirmed balances, NULL while that is unknown
 -- (no `network_index` confirmed position): `balance_confirmed`,
 -- `balance_confirmed_received`, `balance_confirmed_sent`, the totals of its
--- last mined leg at or below `finality_at` (`c`; '0': none), and
+-- last mined leg at or below `finality_at` (`c`; 0: none), and
 -- `balance_confirmed_received_usd`, `balance_confirmed_sent_usd`, that
 -- leg's `total_received_usd` and `total_sent_usd`;
 -- `balance_confirmed_spendable`, `balance_confirmed` less its outgoing legs
 -- (spent, burned, fee) not yet in it: pending (no block), or mined in a
 -- block above `finality_at`. `balance_pending`: what it will hold once
 -- every pending transaction lands: the total of its newest mined leg,
--- any block (`n`; '0': none), with its pending legs (what this server sent,
+-- any block (`n`; 0: none), with its pending legs (what this server sent,
 -- not mined yet), in and out. Each
--- leg is one seek of `leg_wallet_index`. `SUM_DECIMAL` is `dsql`'s:
--- read only through its connections.
+-- leg is one seek of `leg_wallet_index`.
+-- Here, not above with `wallet_index`: it reads `network_index`, and a view's
+-- tables must exist when it is made.
 CREATE VIEW wallet_index_with_balance AS
 SELECT
     wi.*,
@@ -314,44 +454,44 @@ SELECT
     w.tags,
     w.secret IS NOT NULL AS keyed,
     wi.indexed_at AS indexed_through,
-    MAX(i.tip - wi.indexed_at, 0) AS behind_tip,
+    CASE WHEN i.tip - wi.indexed_at < 0 THEN 0 ELSE i.tip - wi.indexed_at END AS behind_tip,
     i.confirmed AS finality_at,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total, '0')) AS balance_confirmed,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received, '0')) AS balance_confirmed_received,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent, '0')) AS balance_confirmed_sent,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_received_usd, '0')) AS balance_confirmed_received_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, COALESCE(c.total_sent_usd, '0')) AS balance_confirmed_sent_usd,
-    IIF(i.confirmed IS NULL OR wi.indexed_at IS NULL, NULL, (
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE COALESCE(c.total, 0) END AS balance_confirmed,
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE COALESCE(c.total_received, 0) END AS balance_confirmed_received,
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE COALESCE(c.total_sent, 0) END AS balance_confirmed_sent,
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE COALESCE(c.total_received_usd, 0) END AS balance_confirmed_received_usd,
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE COALESCE(c.total_sent_usd, 0) END AS balance_confirmed_sent_usd,
+    CASE WHEN i.confirmed IS NULL OR wi.indexed_at IS NULL THEN NULL ELSE (
         SELECT SUM_DECIMAL(v)
         FROM (
-            SELECT COALESCE(c.total, '0') AS v
+            SELECT COALESCE(c.total, 0) AS v
             UNION ALL
             -- Same as `block IS NULL` (CHECK); lets `leg_wallet_index` seek
             -- straight to the pending legs.
-            SELECT '-' || p.amount
+            SELECT -p.amount
             FROM leg p
             WHERE p.wallet_index_id = wi.id
               AND p.position IS NULL
               AND p.kind IN (1, 2, 4)
             UNION ALL
-            SELECT '-' || m.amount
+            SELECT -m.amount
             FROM leg m
             WHERE m.wallet_index_id = wi.id
               AND m.position > i.confirmed
               AND m.kind IN (1, 2, 4)
-        )
-    )) AS balance_confirmed_spendable,
-    IIF(wi.indexed_at IS NULL, NULL, (
+        ) AS movements
+    ) END AS balance_confirmed_spendable,
+    CASE WHEN wi.indexed_at IS NULL THEN NULL ELSE (
         SELECT SUM_DECIMAL(v)
         FROM (
-            SELECT COALESCE(n.total, '0') AS v
+            SELECT COALESCE(n.total, 0) AS v
             UNION ALL
-            SELECT IIF(p.kind IN (1, 2, 4), '-' || p.amount, p.amount)
+            SELECT CASE WHEN p.kind IN (1, 2, 4) THEN -p.amount ELSE p.amount END
             FROM leg p
             WHERE p.wallet_index_id = wi.id
               AND p.position IS NULL
-        )
-    )) AS balance_pending
+        ) AS movements
+    ) END AS balance_pending
 FROM wallet_index wi
 JOIN wallet w ON w.id = wi.wallet_id
 LEFT JOIN network_index i ON i.chain = w.chain
@@ -373,120 +513,16 @@ LEFT JOIN leg n ON n.id = (
     LIMIT 1
 );
 
-
--- The hashinbox server's own tables.
---
--- Wallets are the SDK's `wallet` rows, their tags included; the server keeps
--- no wallet table of its own. It may read the SDK's tables; it writes only
--- its own, and a wallet's tags.
-
--- One row per network the server knows: what does not change while it
--- runs. `chain_id`, the chain's own id of it (Ethereum chain id, Solana
--- genesis hash; NULL where the name is enough). `block_time_ms`, the chain's
--- block (slot) time. `confirmations`, positions below the tip before a block
--- counts as confirmed. `max_depth`, how many positions below the tip a
--- wallet's start may be (NULL: no limit); at least `confirmations`; NULL on
--- a chain that reads balances (its line is its final block).
--- `explorer_address` / `explorer_transaction`, page URLs with `{address}` /
--- `{tx}` filled in (NULL: none). `settings`, the chain's own knobs as a JSON
--- object (fee limits, poll interval, ...); an absent key is the chain's
--- default. Seeded at the end.
-CREATE TABLE network (
-    chain                TEXT    NOT NULL,
-    network              TEXT    NOT NULL,
-    chain_id             TEXT,
-    testnet              INTEGER NOT NULL,
-    enabled              INTEGER NOT NULL,
-    block_time_ms        INTEGER NOT NULL,
-    confirmations        INTEGER NOT NULL,
-    max_depth         INTEGER,
-    explorer_address     TEXT,
-    explorer_transaction TEXT,
-    settings             TEXT    NOT NULL DEFAULT '{}',
-    PRIMARY KEY (chain, network)
-);
-
--- Every asset of a network: its native currency (`kind` 'native', `asset`
--- 'native', no contract) and its tokens (`kind` 'contract', `asset` the
--- contract or mint). `display_decimals`: fractional digits a view shows
--- (NULL: all).
-CREATE TABLE network_asset (
-    chain            TEXT    NOT NULL,
-    network          TEXT    NOT NULL,
-    asset            TEXT    NOT NULL,
-    kind             TEXT    NOT NULL,
-    contract         TEXT,
-    ticker           TEXT    NOT NULL,
-    decimals         INTEGER NOT NULL,
-    display_decimals INTEGER,
-    PRIMARY KEY (chain, network, asset),
-    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
-);
-
--- A source of market data, and later of swaps: one row per implementation
--- (`usecase::market`: binance, kraken, coinbase, bitstamp, coingecko),
--- seeded (at the end). feed: the market job asks it for quotes
--- (market_candle_1h); the user can turn one off. updated_at: Unix ms it was
--- last changed.
-CREATE TABLE market (
-    name       TEXT    PRIMARY KEY,
-    feed       INTEGER NOT NULL DEFAULT 1 CHECK (feed IN (0, 1)),
-    updated_at INTEGER NOT NULL
-);
-
--- One market's hour of one asset's USD price (the market job, asking
--- every 10 s): asset, a `network_asset` ticker (`BTC`); start, the hour,
--- Unix seconds, hour-aligned; open, high, low, close, exact decimal USD:
--- the hour's first quote, its extremes and its latest; updated_at, Unix ms
--- its last quote answered. What an asset was worth in an hour is the
--- median close of its candles. A USDT quote counts as USD 1:1 for a
--- non-stable asset; a stablecoin is quoted in USD only.
-CREATE TABLE market_candle_1h (
-    market     TEXT    NOT NULL REFERENCES market (name),
-    asset      TEXT    NOT NULL,
-    start      INTEGER NOT NULL,
-    open       TEXT    NOT NULL,
-    high       TEXT    NOT NULL,
-    low        TEXT    NOT NULL,
-    close      TEXT    NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (market, asset, start),
-    CHECK (start % 3600 = 0)
-);
--- Every market's candles of an hour (and asset): one seek.
-CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
-
--- What each network's indexer last wrote, written the first time its tip is
--- known (no row: no tip yet; the server indexes every `enabled` network):
--- `tip`, the node's newest block; `confirmed`, `tip - confirmations`
--- (saturating), written with it; `indexed`, the last kept block (NULL: none
--- yet); `checked_at`, Unix ms of the last step whose tip moved. `blocks`
--- (kept), `reorgs` and `failures` count since the row was made. Why a step
--- failed is the index job's `q.reason`.
-CREATE TABLE network_index (
-    chain      TEXT    NOT NULL,
-    network    TEXT    NOT NULL,
-    tip        INTEGER NOT NULL,
-    confirmed  INTEGER NOT NULL,
-    indexed    INTEGER,
-    checked_at INTEGER,
-    blocks     INTEGER NOT NULL DEFAULT 0,
-    reorgs     INTEGER NOT NULL DEFAULT 0,
-    failures   INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (chain, network),
-    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
-);
-
 -- One RPC node of a network: its URL (keys, headers and `rpc.` settings
--- written in it), failing over by `position`, lowest first. Seeded by
--- the seed at the end, changed by verified edits. `id` is an integer, unlike the
+-- written in it), failing over by `position`, lowest first. Seeded below,
+-- changed by verified edits. `id` is an integer, unlike the
 -- natural TEXT keys above: a URL holds dots and secrets.
 CREATE TABLE network_endpoint (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    chain    TEXT    NOT NULL,
-    network  TEXT    NOT NULL,
-    url      TEXT    NOT NULL,
-    position INTEGER NOT NULL,
+    id       BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    chain    TEXT COLLATE "C" NOT NULL,
+    network  TEXT COLLATE "C" NOT NULL,
+    url      TEXT COLLATE "C" NOT NULL,
+    position BIGINT  NOT NULL,
     UNIQUE (chain, network, url),
     FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
@@ -495,28 +531,35 @@ CREATE TABLE network_endpoint (
 -- robin over those endpoints; every other method goes to the cluster of all
 -- the network's endpoints.
 CREATE TABLE network_endpoint_route (
-    endpoint_id INTEGER NOT NULL REFERENCES network_endpoint (id) ON DELETE CASCADE,
-    method      TEXT    NOT NULL,
+    endpoint_id BIGINT  NOT NULL REFERENCES network_endpoint (id) ON DELETE CASCADE,
+    method      TEXT COLLATE "C" NOT NULL,
     PRIMARY KEY (endpoint_id, method)
-) WITHOUT ROWID;
+);
 
 -- One RPC node's counts, one row per `network_endpoint` row, made with it
 -- (`network_endpoint_stats_made`): calls, failed_calls: its HTTP requests
 -- since it was stored, and the failed ones, each written as it finishes;
 -- updated_at: Unix ms of the last.
 CREATE TABLE network_endpoint_stats (
-    endpoint_id  INTEGER PRIMARY KEY REFERENCES network_endpoint (id) ON DELETE CASCADE,
-    calls        INTEGER NOT NULL,
-    failed_calls INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL
+    endpoint_id  BIGINT PRIMARY KEY REFERENCES network_endpoint (id) ON DELETE CASCADE,
+    calls        BIGINT NOT NULL,
+    failed_calls BIGINT NOT NULL,
+    updated_at   BIGINT NOT NULL
 );
 
 -- Every stored node starts with its counts at zero.
-CREATE TRIGGER network_endpoint_stats_made AFTER INSERT ON network_endpoint
+CREATE FUNCTION network_endpoint_stats_made() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
 BEGIN
-    INSERT OR IGNORE INTO network_endpoint_stats (endpoint_id, calls, failed_calls, updated_at)
-    VALUES (NEW.id, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+    INSERT INTO network_endpoint_stats (endpoint_id, calls, failed_calls, updated_at)
+    VALUES (NEW.id, 0, 0, floor(extract(epoch FROM statement_timestamp()))::bigint * 1000)
+    ON CONFLICT DO NOTHING;
+    RETURN NULL;
 END;
+$$;
+CREATE TRIGGER network_endpoint_stats_made AFTER INSERT ON network_endpoint
+FOR EACH ROW EXECUTE FUNCTION network_endpoint_stats_made();
 
 -- What disabled or enabled one RPC node, and why; its newest row is its
 -- state: none or kind `enabled`, enabled; any other, disabled, `message`
@@ -526,138 +569,14 @@ END;
 -- at: Unix ms; message: why, never a URL. A failure it may recover from (a
 -- rate limit, a timeout) is not here: it is in `log` (`rpc.http`).
 CREATE TABLE network_endpoint_failure (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    endpoint_id INTEGER NOT NULL REFERENCES network_endpoint (id) ON DELETE CASCADE,
-    at          INTEGER NOT NULL,
-    kind        TEXT    NOT NULL,
-    message     TEXT    NOT NULL
+    id          BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    endpoint_id BIGINT  NOT NULL REFERENCES network_endpoint (id) ON DELETE CASCADE,
+    at          BIGINT  NOT NULL,
+    kind        TEXT COLLATE "C" NOT NULL,
+    message     TEXT COLLATE "C" NOT NULL
 );
 -- A node's records, newest first: one seek.
 CREATE INDEX network_endpoint_failure_endpoint ON network_endpoint_failure (endpoint_id, id);
-
--- One network: its `network` row, and as JSON: `assets`, its
--- `network_asset` rows by asset; `routes`, its routed methods by method,
--- each one's endpoint ids in failover order; `index`, its `network_index`
--- row and `job_reason`, the reason of its newest index job (`q`, kind
--- `index`, topic `index:{chain}:{network}`), NULL when it has neither; and
--- `endpoints`, its nodes by position, each with its counts
--- (`network_endpoint_stats`) and `disabled`: its newest
--- `network_endpoint_failure` row unless that is an `enabled` one (NULL:
--- enabled). An empty list is `[]`.
-CREATE VIEW network_state AS
-WITH
-newest_failure AS (
-    SELECT * FROM network_endpoint_failure
-    WHERE id IN (SELECT MAX(id) FROM network_endpoint_failure GROUP BY endpoint_id)
-),
-endpoint AS (
-    SELECT
-        e.chain,
-        e.network,
-        e.id,
-        e.url,
-        e.position,
-        s.calls,
-        s.failed_calls,
-        s.updated_at,
-        CASE WHEN f.kind <> 'enabled' THEN json_object(
-            'id', f.id,
-            'endpoint_id', f.endpoint_id,
-            'at', f.at,
-            'kind', f.kind,
-            'message', f.message
-        ) END AS disabled_by
-    FROM network_endpoint e
-    JOIN network_endpoint_stats s ON s.endpoint_id = e.id
-    LEFT JOIN newest_failure f ON f.endpoint_id = e.id
-),
-endpoints AS (
-    SELECT
-        chain,
-        network,
-        json_group_array(json_object(
-            'id', id,
-            'url', url,
-            'position', position,
-            'calls', calls,
-            'failed_calls', failed_calls,
-            'updated_at', updated_at,
-            'disabled', json(disabled_by)
-        ) ORDER BY position, id) AS endpoints
-    FROM endpoint
-    GROUP BY chain, network
-),
-assets AS (
-    SELECT
-        chain,
-        network,
-        json_group_array(json_object(
-            'asset', asset,
-            'kind', kind,
-            'contract', contract,
-            'ticker', ticker,
-            'decimals', decimals,
-            'display_decimals', display_decimals
-        ) ORDER BY asset) AS assets
-    FROM network_asset
-    GROUP BY chain, network
-),
-route AS (
-    SELECT
-        e.chain,
-        e.network,
-        r.method,
-        json_group_array(e.id ORDER BY e.position, e.id) AS endpoint_ids
-    FROM network_endpoint_route r
-    JOIN network_endpoint e ON e.id = r.endpoint_id
-    GROUP BY e.chain, e.network, r.method
-),
-routes AS (
-    SELECT
-        chain,
-        network,
-        json_group_array(json_object(
-            'method', method,
-            'endpoint_ids', json(endpoint_ids)
-        ) ORDER BY method) AS routes
-    FROM route
-    GROUP BY chain, network
-),
-index_job AS (
-    SELECT topic, reason FROM q
-    WHERE id IN (SELECT MAX(id) FROM q WHERE kind = 'index' GROUP BY topic)
-)
-SELECT
-    n.chain,
-    n.network,
-    n.chain_id,
-    n.testnet,
-    n.enabled,
-    n.block_time_ms,
-    n.confirmations,
-    n.max_depth,
-    n.explorer_address,
-    n.explorer_transaction,
-    n.settings,
-    COALESCE(a.assets, '[]') AS assets,
-    COALESCE(r.routes, '[]') AS routes,
-    CASE WHEN i.chain IS NOT NULL OR j.reason IS NOT NULL THEN json_object(
-        'tip', i.tip,
-        'confirmed', i.confirmed,
-        'indexed', i.indexed,
-        'checked_at', i.checked_at,
-        'blocks', COALESCE(i.blocks, 0),
-        'reorgs', COALESCE(i.reorgs, 0),
-        'failures', COALESCE(i.failures, 0),
-        'job_reason', j.reason
-    ) END AS "index",
-    COALESCE(e.endpoints, '[]') AS endpoints
-FROM network n
-LEFT JOIN network_index i ON i.chain = n.chain AND i.network = n.network
-LEFT JOIN endpoints e ON e.chain = n.chain AND e.network = n.network
-LEFT JOIN assets a ON a.chain = n.chain AND a.network = n.network
-LEFT JOIN routes r ON r.chain = n.chain AND r.network = n.network
-LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 
 
 -- One event the server kept (`usecase::logs::DbLayer`, `--log-db`): at: Unix
@@ -677,19 +596,19 @@ LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 -- 24 hours, the rest 30 days, and at most the newest 10 000 of each job,
 -- and of each network's (and no network's) entries outside a job.
 CREATE TABLE log (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    at             INTEGER NOT NULL,
-    level          TEXT    NOT NULL,
-    target         TEXT    NOT NULL,
-    message        TEXT,
-    fields         TEXT    NOT NULL CHECK (json_valid(fields)),
-    chain          TEXT,
-    network        TEXT,
-    job_id         INTEGER REFERENCES q (id) ON DELETE CASCADE,
-    wallet_id      TEXT,
-    transaction_id TEXT,
-    trigger_id     TEXT,
-    market         TEXT,
+    id             BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    at             BIGINT  NOT NULL,
+    level          TEXT COLLATE "C" NOT NULL,
+    target         TEXT COLLATE "C" NOT NULL,
+    message        TEXT COLLATE "C",
+    fields         TEXT COLLATE "C" NOT NULL CHECK (fields IS JSON),
+    chain          TEXT COLLATE "C",
+    network        TEXT COLLATE "C",
+    job_id         BIGINT, -- References q (id) ON DELETE CASCADE: added below it.
+    wallet_id      TEXT COLLATE "C",
+    transaction_id TEXT COLLATE "C",
+    trigger_id     TEXT COLLATE "C",
+    market         TEXT COLLATE "C",
     CHECK ((chain IS NULL) = (network IS NULL)),
     FOREIGN KEY (chain, network) REFERENCES network (chain, network) ON DELETE CASCADE
 );
@@ -713,23 +632,24 @@ CREATE INDEX log_at ON log (at);
 -- One trigger (pipes): its selector, filter, check and action as JSON, the
 -- types of `apps/server/src/models/trigger.rs`. id: its slug, chosen at creation.
 CREATE TABLE "trigger" (
-    id         TEXT    NOT NULL PRIMARY KEY,
-    chain      TEXT    NOT NULL,
-    network    TEXT    NOT NULL,
-    group_id   TEXT    NOT NULL, -- The batch it was created in: one UUIDv7 per create.
-    selector   TEXT    NOT NULL CHECK (json_valid(selector)),
-    filter     TEXT             CHECK (json_valid(filter)), -- NULL: no filter.
-    "check"    TEXT    NOT NULL CHECK (json_valid("check")),
-    action     TEXT    NOT NULL CHECK (json_valid(action)),
-    enabled    INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-    created_at INTEGER NOT NULL, -- Unix ms.
-    updated_at INTEGER NOT NULL, -- Unix ms.
+    id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    chain      TEXT COLLATE "C" NOT NULL,
+    network    TEXT COLLATE "C" NOT NULL,
+    group_id   TEXT COLLATE "C" NOT NULL, -- The batch it was created in: one UUIDv7 per create.
+    selector   TEXT COLLATE "C" NOT NULL CHECK (selector IS JSON),
+    filter     TEXT COLLATE "C"          CHECK (filter IS JSON), -- NULL: no filter.
+    "check"    TEXT COLLATE "C" NOT NULL CHECK ("check" IS JSON),
+    action     TEXT COLLATE "C" NOT NULL CHECK (action IS JSON),
+    enabled    BOOLEAN NOT NULL,
+    created_at BIGINT  NOT NULL, -- Unix ms.
+    updated_at BIGINT  NOT NULL, -- Unix ms.
     -- Its latest run, set in the write that records it; NULL: never run.
-    last_run   TEXT    REFERENCES trigger_run (id) ON DELETE SET NULL,
+    -- References trigger_run (id) ON DELETE SET NULL: added below it.
+    last_run   TEXT COLLATE "C",
     -- JSON: what its last round saw (`trigger::LastRound`), acted or not;
     -- NULL: no round yet.
-    last_round TEXT             CHECK (json_valid(last_round)),
-    CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9-]*')
+    last_round TEXT COLLATE "C"          CHECK (last_round IS JSON),
+    CHECK (length(id) BETWEEN 1 AND 64 AND id !~ '[^a-z0-9-]')
 );
 CREATE INDEX trigger_network ON "trigger" (chain, network);
 CREATE INDEX trigger_group ON "trigger" (group_id);
@@ -738,36 +658,37 @@ CREATE INDEX trigger_group ON "trigger" (group_id);
 -- it queued.
 -- id: "{trigger}.{started_at}".
 CREATE TABLE trigger_run (
-    id         TEXT    NOT NULL PRIMARY KEY,
-    "trigger"  TEXT    NOT NULL REFERENCES "trigger" (id) ON DELETE CASCADE,
-    started_at INTEGER NOT NULL, -- Unix ms.
-    jobs       TEXT    NOT NULL CHECK (json_valid(jobs)), -- The send jobs' ids, a JSON list.
-    stats      TEXT    NOT NULL CHECK (json_valid(stats)), -- JSON: what its round saw (`trigger::Stats`).
+    id         TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    "trigger"  TEXT COLLATE "C" NOT NULL REFERENCES "trigger" (id) ON DELETE CASCADE,
+    started_at BIGINT  NOT NULL, -- Unix ms.
+    jobs       TEXT COLLATE "C" NOT NULL CHECK (jobs IS JSON), -- The send jobs' ids, a JSON list.
+    stats      TEXT COLLATE "C" NOT NULL CHECK (stats IS JSON), -- JSON: what its round saw (`trigger::Stats`).
     CHECK (id = "trigger" || '.' || started_at)
 );
 CREATE INDEX trigger_run_latest ON trigger_run ("trigger", started_at);
+ALTER TABLE "trigger" ADD FOREIGN KEY (last_run) REFERENCES trigger_run (id) ON DELETE SET NULL;
 
 -- Durable job queue (packages/tasks `Store`, the server's usecase/tasks.rs).
 
 -- One row per job for its whole life; finished rows are the record. Queue
 -- fields are the queue's; `input` and `state` are the job's worker's.
 CREATE TABLE q (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT, -- Identity and place in line.
-    topic      TEXT    NOT NULL, -- What it locks: `a.b.c`; a prefix conflicts.
-    kind       TEXT    NOT NULL, -- Worker selector.
+    id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, -- Identity and place in line.
+    topic      TEXT COLLATE "C" NOT NULL, -- What it locks: `a.b.c`; a prefix conflicts.
+    kind       TEXT COLLATE "C" NOT NULL, -- Worker selector.
     status     INTEGER NOT NULL, -- 0 pending, 1 running, 2 done, 3 failed, 4 skipped, 5 idle.
-    run_at     INTEGER NOT NULL, -- ms since epoch; not started before; running: lease end.
-    deadline   INTEGER,          -- ms since epoch; not started after.
+    run_at     BIGINT  NOT NULL, -- ms since epoch; not started before; running: lease end.
+    deadline   BIGINT,           -- ms since epoch; not started after.
     attempts   INTEGER NOT NULL, -- Executions started since it was last fresh.
-    reason     TEXT,             -- Why it failed, or why it last retried.
-    input      TEXT    NOT NULL, -- JSON: what to do; never changed.
-    state      TEXT,             -- JSON: what the worker has done so far.
-    created_at INTEGER NOT NULL, -- ms.
-    updated_at INTEGER NOT NULL, -- ms; last written.
+    reason     TEXT COLLATE "C", -- Why it failed, or why it last retried.
+    input      TEXT COLLATE "C" NOT NULL, -- JSON: what to do; never changed.
+    state      TEXT COLLATE "C", -- JSON: what the worker has done so far.
+    created_at BIGINT  NOT NULL, -- ms.
+    updated_at BIGINT  NOT NULL, -- ms; last written.
     CHECK (status IN (0, 1, 2, 3, 4, 5)),
     CHECK (attempts >= 0),
-    CHECK (json_valid(input)),
-    CHECK (state IS NULL OR json_valid(state))
+    CHECK (input IS JSON),
+    CHECK (state IS NULL OR state IS JSON)
 );
 -- What a claim weighs a job against: the unfinished jobs, by topic.
 CREATE INDEX q_unfinished ON q (topic) WHERE status IN (0, 1);
@@ -775,6 +696,133 @@ CREATE INDEX q_unfinished ON q (topic) WHERE status IN (0, 1);
 CREATE INDEX q_kind ON q (kind, topic) WHERE status IN (0, 1);
 -- A kind's due jobs.
 CREATE INDEX q_due ON q (kind, run_at) WHERE status IN (0, 1);
+ALTER TABLE log ADD FOREIGN KEY (job_id) REFERENCES q (id) ON DELETE CASCADE;
+
+-- One network: its `network` row, and as JSON: `assets`, its
+-- `network_asset` rows by asset; `routes`, its routed methods by method,
+-- each one's endpoint ids in failover order; `index`, its `network_index`
+-- row and `job_reason`, the reason of its newest index job (`q`, kind
+-- `index`, topic `index:{chain}:{network}`), NULL when it has neither; and
+-- `endpoints`, its nodes by position, each with its counts
+-- (`network_endpoint_stats`) and `disabled`: its newest
+-- `network_endpoint_failure` row unless that is an `enabled` one (NULL:
+-- enabled). An empty list is `[]`.
+-- Here, not above with `network_endpoint_failure`: it reads `q`, and a view's
+-- tables must exist when it is made.
+CREATE VIEW network_state AS
+WITH
+newest_failure AS (
+    SELECT * FROM network_endpoint_failure
+    WHERE id IN (SELECT MAX(id) FROM network_endpoint_failure GROUP BY endpoint_id)
+),
+endpoint AS (
+    SELECT
+        e.chain,
+        e.network,
+        e.id,
+        e.url,
+        e.position,
+        s.calls,
+        s.failed_calls,
+        s.updated_at,
+        CASE WHEN f.kind <> 'enabled' THEN json_build_object(
+            'id', f.id,
+            'endpoint_id', f.endpoint_id,
+            'at', f.at,
+            'kind', f.kind,
+            'message', f.message
+        ) END AS disabled_by
+    FROM network_endpoint e
+    JOIN network_endpoint_stats s ON s.endpoint_id = e.id
+    LEFT JOIN newest_failure f ON f.endpoint_id = e.id
+),
+endpoints AS (
+    SELECT
+        chain,
+        network,
+        json_agg(json_build_object(
+            'id', id,
+            'url', url,
+            'position', position,
+            'calls', calls,
+            'failed_calls', failed_calls,
+            'updated_at', updated_at,
+            'disabled', disabled_by
+        ) ORDER BY position, id) AS endpoints
+    FROM endpoint
+    GROUP BY chain, network
+),
+assets AS (
+    SELECT
+        chain,
+        network,
+        json_agg(json_build_object(
+            'asset', asset,
+            'kind', kind,
+            'contract', contract,
+            'ticker', ticker,
+            'decimals', decimals,
+            'display_decimals', display_decimals
+        ) ORDER BY asset) AS assets
+    FROM network_asset
+    GROUP BY chain, network
+),
+route AS (
+    SELECT
+        e.chain,
+        e.network,
+        r.method,
+        json_agg(e.id ORDER BY e.position, e.id) AS endpoint_ids
+    FROM network_endpoint_route r
+    JOIN network_endpoint e ON e.id = r.endpoint_id
+    GROUP BY e.chain, e.network, r.method
+),
+routes AS (
+    SELECT
+        chain,
+        network,
+        json_agg(json_build_object(
+            'method', method,
+            'endpoint_ids', endpoint_ids
+        ) ORDER BY method) AS routes
+    FROM route
+    GROUP BY chain, network
+),
+index_job AS (
+    SELECT topic, reason FROM q
+    WHERE id IN (SELECT MAX(id) FROM q WHERE kind = 'index' GROUP BY topic)
+)
+SELECT
+    n.chain,
+    n.network,
+    n.chain_id,
+    n.testnet,
+    n.enabled,
+    n.block_time_ms,
+    n.confirmations,
+    n.max_depth,
+    n.explorer_address,
+    n.explorer_transaction,
+    n.settings,
+    COALESCE(a.assets::text, '[]') COLLATE "C" AS assets,
+    COALESCE(r.routes::text, '[]') COLLATE "C" AS routes,
+    CASE WHEN i.chain IS NOT NULL OR j.reason IS NOT NULL THEN json_build_object(
+        'tip', i.tip,
+        'confirmed', i.confirmed,
+        'indexed', i.indexed,
+        'checked_at', i.checked_at,
+        'blocks', COALESCE(i.blocks, 0),
+        'reorgs', COALESCE(i.reorgs, 0),
+        'failures', COALESCE(i.failures, 0),
+        'job_reason', j.reason
+    )::text END COLLATE "C" AS "index",
+    COALESCE(e.endpoints::text, '[]') COLLATE "C" AS endpoints
+FROM network n
+LEFT JOIN network_index i ON i.chain = n.chain AND i.network = n.network
+LEFT JOIN endpoints e ON e.chain = n.chain AND e.network = n.network
+LEFT JOIN assets a ON a.chain = n.chain AND a.network = n.network
+LEFT JOIN routes r ON r.chain = n.chain AND r.network = n.network
+LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 
 -- Each trigger run, with what its round saw (`stats`), and each send job it
 -- queued, as the job is now: one row per job in the order queued
@@ -786,67 +834,69 @@ SELECT
     run."trigger",
     run.started_at,
     run.stats,
-    queued.key AS position,
+    queued.key - 1 AS position,
     job.id AS job,
     job.status,
     job.reason
 FROM trigger_run run
-LEFT JOIN json_each(run.jobs) queued
-LEFT JOIN q job ON job.id = CAST(queued.value AS INTEGER);
+LEFT JOIN LATERAL json_array_elements_text(
+    CASE WHEN json_typeof(run.jobs::json) = 'array' THEN run.jobs::json ELSE '[]'::json END
+) WITH ORDINALITY AS queued (value, key) ON TRUE
+LEFT JOIN q job ON job.id = CASE WHEN queued.value ~ '^[0-9]{1,18}$' THEN queued.value::bigint END;
 
 -- A person or team owner (design 096): the widest scopes anything they
 -- issue may have. Times are Unix ms; a session's `iat` is seconds, and one
 -- issued in the second of `invalidated_at` or before is refused.
 CREATE TABLE "user" (
-    id             TEXT    PRIMARY KEY,         -- uuid v7; its client id is `user/{id}`.
-    email          TEXT    NOT NULL UNIQUE,
-    name           TEXT    NOT NULL,
-    password_hash  TEXT,                        -- argon2id (PHC text); NULL: no dashboard login.
-    scopes         TEXT    NOT NULL CHECK (json_valid(scopes)), -- JSON, `Scopes::pack` form.
-    session_secret BLOB    NOT NULL,            -- 32 random bytes: signs the user's sessions (HS256).
-    created_at     INTEGER NOT NULL,
-    invalidated_at INTEGER,                     -- Every session issued at or before it: 401.
-    disabled_at    INTEGER                      -- Disabled: every key and session refused.
+    id             TEXT COLLATE "C" PRIMARY KEY,          -- uuid v7; its client id is `user/{id}`.
+    email          TEXT COLLATE "C" NOT NULL UNIQUE,
+    name           TEXT COLLATE "C" NOT NULL,
+    password_hash  TEXT COLLATE "C",                      -- argon2id (PHC text); NULL: no dashboard login.
+    scopes         TEXT COLLATE "C" NOT NULL CHECK (scopes IS JSON), -- JSON, `Scopes::pack` form.
+    session_secret BYTEA   NOT NULL,                      -- 32 random bytes: signs the user's sessions (HS256).
+    created_at     BIGINT  NOT NULL,
+    invalidated_at BIGINT,                                -- Every session issued at or before it: 401.
+    disabled_at    BIGINT                                 -- Disabled: every key and session refused.
 );
 
 -- A key a user issued: its public client id, its secret (`his/…`, kept
 -- readable: it checks the HS256 sessions the key signs) and the secret's
 -- hash.
 CREATE TABLE user_key (
-    id             TEXT    PRIMARY KEY,         -- `hip/…`: the key's public client id.
-    user_id        TEXT    NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
-    name           TEXT    NOT NULL,            -- "shop backend".
-    secret_hash    BLOB    NOT NULL UNIQUE,     -- SHA-256 of `his/…`.
-    secret         TEXT    NOT NULL,            -- `his/…`: the HS256 key of the key's sessions.
-    scopes         TEXT    NOT NULL CHECK (json_valid(scopes)), -- JSON, packed; covered by the user's.
-    created_at     INTEGER NOT NULL,
-    expires_at     INTEGER,
-    invalidated_at INTEGER,                     -- Every session it issued at or before it: 401.
-    revoked_at     INTEGER,                     -- The key itself refused, its sessions too.
-    last_used_at   INTEGER
+    id             TEXT COLLATE "C" PRIMARY KEY,          -- `hip/…`: the key's public client id.
+    user_id        TEXT COLLATE "C" NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    name           TEXT COLLATE "C" NOT NULL,             -- "shop backend".
+    secret_hash    BYTEA   NOT NULL UNIQUE,               -- SHA-256 of `his/…`.
+    secret         TEXT COLLATE "C" NOT NULL,             -- `his/…`: the HS256 key of the key's sessions.
+    scopes         TEXT COLLATE "C" NOT NULL CHECK (scopes IS JSON), -- JSON, packed; covered by the user's.
+    created_at     BIGINT  NOT NULL,
+    expires_at     BIGINT,
+    invalidated_at BIGINT,                                -- Every session it issued at or before it: 401.
+    revoked_at     BIGINT,                                -- The key itself refused, its sessions too.
+    last_used_at   BIGINT
 );
 CREATE INDEX user_key_user ON user_key (user_id);
 
 -- A user's TOTP (RFC 6238), on once confirmed.
 CREATE TABLE user_2fa (
-    user_id      TEXT    PRIMARY KEY REFERENCES "user" (id) ON DELETE CASCADE,
-    secret       BLOB    NOT NULL,              -- The TOTP secret, kept plain.
-    confirmed_at INTEGER,                       -- NULL until the first valid code.
-    last_step    INTEGER,                       -- Step of the last code used: no replay.
-    created_at   INTEGER NOT NULL
+    user_id      TEXT COLLATE "C" PRIMARY KEY REFERENCES "user" (id) ON DELETE CASCADE,
+    secret       BYTEA   NOT NULL,                        -- The TOTP secret, kept plain.
+    confirmed_at BIGINT,                                  -- NULL until the first valid code.
+    last_step    BIGINT,                                  -- Step of the last code used: no replay.
+    created_at   BIGINT  NOT NULL
 );
 
 -- The instance's settings (`models/setting.rs` declares every key): one
 -- row per key written; a key with no row is its default.
 CREATE TABLE setting (
-    key        TEXT    PRIMARY KEY,
-    value      TEXT    NOT NULL,                -- JSON of the key's type.
-    public     INTEGER NOT NULL,                -- 1: may be sent in any response, to anyone.
-    updated_at INTEGER NOT NULL                 -- Unix ms.
+    key        TEXT COLLATE "C" PRIMARY KEY,
+    value      TEXT COLLATE "C" NOT NULL,       -- JSON of the key's type.
+    public     BOOLEAN NOT NULL,                -- TRUE: may be sent in any response, to anyone.
+    updated_at BIGINT  NOT NULL                 -- Unix ms.
 );
 
 
--- The networks a new file starts with (in the same write as the schema
+-- The networks a new database starts with (in the same write as the schema
 -- above): their facts, assets and public endpoints.
 -- Edit the rows to add, tune or disable a network; `settings` holds a
 -- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
@@ -864,30 +914,30 @@ CREATE TABLE setting (
 INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
     confirmations, max_depth, explorer_address, explorer_transaction, settings)
 VALUES
-    ('ethereum', 'sepolia', '11155111', 1, 1, 12000, 64, NULL,
+    ('ethereum', 'sepolia', '11155111', TRUE, TRUE, 12000, 64, NULL,
         'https://sepolia.etherscan.io/address/{address}',
         'https://sepolia.etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('ethereum', 'mainnet', '1', 0, 1, 12000, 64, NULL,
+    ('ethereum', 'mainnet', '1', FALSE, TRUE, 12000, 64, NULL,
         'https://etherscan.io/address/{address}',
         'https://etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('bnb', 'testnet', '97', 1, 1, 450, 15, NULL,
+    ('bnb', 'testnet', '97', TRUE, TRUE, 450, 15, NULL,
         'https://testnet.bscscan.com/address/{address}',
         'https://testnet.bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('bnb', 'mainnet', '56', 0, 1, 450, 15, NULL,
+    ('bnb', 'mainnet', '56', FALSE, TRUE, 450, 15, NULL,
         'https://bscscan.com/address/{address}',
         'https://bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', 1, 1, 400, 32, NULL,
+    ('solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', TRUE, TRUE, 400, 32, NULL,
         'https://explorer.solana.com/address/{address}?cluster=devnet',
         'https://explorer.solana.com/tx/{tx}?cluster=devnet', '{"read_depth": 150}'),
-    ('solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', 0, 1, 400, 32, NULL,
+    ('solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', FALSE, TRUE, 400, 32, NULL,
         'https://explorer.solana.com/address/{address}',
         'https://explorer.solana.com/tx/{tx}', '{}'),
     ('tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
-        1, 1, 3000, 19, NULL,
+        TRUE, TRUE, 3000, 19, NULL,
         'https://nile.tronscan.org/#/address/{address}',
         'https://nile.tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
     ('tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
-        0, 1, 3000, 19, NULL,
+        FALSE, TRUE, 3000, 19, NULL,
         'https://tronscan.org/#/address/{address}',
         'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}');
 
@@ -948,8 +998,8 @@ VALUES
 -- Every market implementation, its price feed on.
 INSERT INTO market (name, feed, updated_at)
 VALUES
-    ('binance', 1, 0),
-    ('bitstamp', 1, 0),
-    ('coinbase', 1, 0),
-    ('coingecko', 1, 0),
-    ('kraken', 1, 0);
+    ('binance', TRUE, 0),
+    ('bitstamp', TRUE, 0),
+    ('coinbase', TRUE, 0),
+    ('coingecko', TRUE, 0),
+    ('kraken', TRUE, 0);

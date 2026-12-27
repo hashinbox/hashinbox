@@ -17,7 +17,7 @@ use super::{
 };
 use crate::db::Db;
 use crate::models::{
-    Id, Wallet, int, leg, transaction,
+    Id, Wallet, leg, transaction,
     wallet::{self, WalletId},
     wallet_index::{self, WalletIndex, WalletIndexId},
 };
@@ -211,7 +211,10 @@ pub(crate) async fn reconcile(
             "the indexer has not read the chain's final block yet"
         );
     };
-    let (confirmed, below) = (int(confirmed)?, int(line.saturating_sub(1))?);
+    let (confirmed, below) = (
+        i64::try_from(confirmed)?,
+        i64::try_from(line.saturating_sub(1))?,
+    );
     let (changed, found) = dsql::begin(conn, async |tx| {
         let changed = wallet_index::db::reconcile(tx, &index, below).await?;
         if changed > 0 {

@@ -109,8 +109,8 @@ pub(crate) mod db {
 
     /// Makes `endpoints` the stored ones of `network`, in their order: a URL
     /// already stored keeps its id (and routes), one no longer listed is
-    /// deleted with its routes. Upserts, one statement each (SQLite takes no
-    /// batch upsert from diesel), in the caller's transaction.
+    /// deleted with its routes. Upserts, one statement each, in the caller's
+    /// transaction.
     ///
     /// # Errors
     ///

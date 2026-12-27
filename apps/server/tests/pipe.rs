@@ -1,4 +1,4 @@
-//! Triggers on a SQLite temp file: tags, selector resolution in
+//! Triggers on a test database: tags, selector resolution in
 //! `models::WalletIndex`, confirmed and pending balances, the store a round
 //! reads (`usecase::trigger::SqlStore`), `send` over it, the stored JSON and
 //! the rows. How a trigger evaluates is the `trigger` package's own tests.
@@ -19,7 +19,7 @@ use dsql::prelude::SimpleAsyncConnection as _;
 use super::support::scripted::network;
 use crate::{
     models::{
-        Json, Trigger, TriggerRun, Wallet, int, trigger,
+        Json, Trigger, TriggerRun, Wallet, trigger,
         trigger::{Amount, AmountTerm, Check, Compare, Filter},
         trigger_run, wallet, wallet_index,
         wallet_index::WalletIndex,
@@ -113,7 +113,7 @@ impl Store {
     }
 }
 
-/// A migrated, seeded temp file and its [`Store`].
+/// A migrated, seeded database and its [`Store`].
 fn seeded() -> (tempfile::TempDir, Store) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -665,7 +665,7 @@ fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> error::Result<Pla
     let Target::Select(kept) = ids_of(this) else {
         unreachable!("ids are a selector")
     };
-    let confirmed = int(TIP)?;
+    let confirmed = i64::try_from(TIP)?;
     let db = store.db.clone();
     let jobs = store.run(async |_| {
         let mut store = SqlStore::new(db, network.clone(), confirmed);

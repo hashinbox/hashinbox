@@ -164,12 +164,11 @@ pub(crate) mod db {
     use dsql::{Conn, prelude::RunQueryDsl};
 
     use crate::models::{
-        Endpoint, EndpointFailure, EndpointStats, Json, int, network_asset,
+        Endpoint, EndpointFailure, EndpointStats, Json, network_asset,
         schema::{network as table, network_state},
-        uint,
     };
 
-    /// One `network_state` row as the file holds it.
+    /// One `network_state` row as the database holds it.
     #[derive(Queryable, Selectable)]
     #[diesel(table_name = network_state, check_for_backend(dsql::Backend))]
     struct Row {
@@ -224,9 +223,9 @@ pub(crate) mod db {
                 chain_id: row.chain_id,
                 testnet: row.testnet,
                 enabled: row.enabled,
-                block_time_ms: uint(row.block_time_ms)?,
-                confirmations: uint(row.confirmations)?,
-                max_depth: row.max_depth.map(uint).transpose()?,
+                block_time_ms: u64::try_from(row.block_time_ms)?,
+                confirmations: u64::try_from(row.confirmations)?,
+                max_depth: row.max_depth.map(u64::try_from).transpose()?,
                 explorer_address: row.explorer_address,
                 explorer_transaction: row.explorer_transaction,
                 settings: row.settings.0,
@@ -273,7 +272,7 @@ pub(crate) mod db {
     ///
     /// # Errors
     ///
-    /// A value above SQLite's range, or the write.
+    /// A value above the database's integer range, or the write.
     pub(crate) async fn insert(conn: &mut Conn, network: &Network) -> error::Result<bool> {
         let added = diesel::insert_into(table::table)
             .values((
@@ -282,9 +281,9 @@ pub(crate) mod db {
                 table::chain_id.eq(&network.chain_id),
                 table::testnet.eq(network.testnet),
                 table::enabled.eq(network.enabled),
-                table::block_time_ms.eq(int(network.block_time_ms)?),
-                table::confirmations.eq(int(network.confirmations)?),
-                table::max_depth.eq(network.max_depth.map(int).transpose()?),
+                table::block_time_ms.eq(i64::try_from(network.block_time_ms)?),
+                table::confirmations.eq(i64::try_from(network.confirmations)?),
+                table::max_depth.eq(network.max_depth.map(i64::try_from).transpose()?),
                 table::explorer_address.eq(&network.explorer_address),
                 table::explorer_transaction.eq(&network.explorer_transaction),
                 table::settings.eq(network.settings.to_string()),

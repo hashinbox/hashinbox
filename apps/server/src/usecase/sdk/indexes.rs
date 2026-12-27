@@ -6,11 +6,11 @@ use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStor
 
 use super::Stores;
 use crate::models::{
-    Leg, Wallet, int,
+    Leg, Wallet,
     leg::{self, Legs},
     transaction,
     transaction_index::Why,
-    uint, wallet, wallet_index,
+    wallet, wallet_index,
     wallet_index::WalletIndexId,
 };
 use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
@@ -35,15 +35,14 @@ impl WalletIndexStore for Stores {
         from: u64,
         through: Option<u64>,
     ) -> ::error::Result<Option<u64>> {
-        let from = int(from)?;
-        // Above SQLite's range bounds nothing.
-        let through = through.map(|through| int(through).unwrap_or(i64::MAX));
-        dsql::with_conn(&self.db, async |c| {
+        let from = i64::try_from(from)?;
+        // Above the database's range bounds nothing.
+        let through = through.map(|through| i64::try_from(through).unwrap_or(i64::MAX));
+        let next = dsql::with_conn(&self.db, async |c| {
             wallet_index::db::get_next(c, network, from, through).await
         })
-        .await?
-        .map(uint)
-        .transpose()
+        .await?;
+        Ok(next.map(u64::try_from).transpose()?)
     }
 
     async fn find_all(&self, network: &Network) -> ::error::Result<Vec<WalletIndex>> {
@@ -59,8 +58,8 @@ impl WalletIndexStore for Stores {
         below: u64,
         limit: usize,
     ) -> ::error::Result<Vec<WalletIndex>> {
-        // Above SQLite's range: every index is below it; take them all.
-        let below = int(below).unwrap_or(i64::MAX);
+        // Above the database's range: every index is below it; take them all.
+        let below = i64::try_from(below).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         dsql::with_conn(&self.db, async |c| {
             wallet_index::db::find_behind(c, network, below, limit).await
@@ -98,7 +97,7 @@ impl WalletIndexStore for Stores {
         let mut conn = self.db.conn().await?;
         let settled = dsql::begin(&mut conn, async |tx| {
             let id = WalletIndexId::of(&index.address, &index.asset)?;
-            let position = int(holding.position)?;
+            let position = i64::try_from(holding.position)?;
             let stored = leg::db::get_total(tx, &id, position).await?;
             let amount = &holding.amount - &stored;
             if amount != base::Decimal::zero() {

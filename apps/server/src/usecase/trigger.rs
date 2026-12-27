@@ -1,4 +1,4 @@
-//! The `trigger` package's [`Store`] over SQLite: a network's wallet indexes
+//! The `trigger` package's [`Store`] over the database: a network's wallet indexes
 //! at its confirmed block, each read on a connection borrowed for it alone,
 //! every statement `wallet_index`'s. Reads at a fixed `confirmed` agree
 //! without one snapshot.

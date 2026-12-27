@@ -10,9 +10,7 @@ use diesel::{
     sql_types::{BigInt, Text},
 };
 
-use super::{
-    Id, IdError, Leg, id::typed_id, int, leg::Legs, schema::block, transaction::Transaction, uint,
-};
+use super::{Id, IdError, Leg, id::typed_id, leg::Legs, schema::block, transaction::Transaction};
 
 /// A block's id: `{chain}.{network}.{hash in hex}`.
 #[derive(Clone, Debug, PartialEq, Eq, AsExpression, FromSqlRow)]
@@ -104,17 +102,17 @@ impl TryFrom<&Block> for BlockHeader {
     fn try_from(row: &Block) -> error::Result<Self> {
         let parent = match (row.parent_position, &row.parent_hash) {
             (Some(position), Some(hash)) => Some(BlockParent {
-                position: uint(position)?,
+                position: u64::try_from(position)?,
                 hash: BlockHash(hash.clone()),
             }),
             _ => None,
         };
         Ok(Self {
-            position: uint(row.position)?,
-            height: uint(row.height)?,
+            position: u64::try_from(row.position)?,
+            height: u64::try_from(row.height)?,
             hash: BlockHash(row.hash.clone()),
             parent,
-            timestamp: row.timestamp.map(uint).transpose()?,
+            timestamp: row.timestamp.map(u64::try_from).transpose()?,
         })
     }
 }
@@ -128,7 +126,7 @@ impl TryFrom<&base::Block> for Block {
     fn try_from(block: &base::Block) -> error::Result<Self> {
         let header = &block.header;
         let id = BlockId::new(&block.network, &header.hash)?;
-        let position = int(header.position)?;
+        let position = i64::try_from(header.position)?;
         let mut transactions = block
             .transactions
             .iter()
@@ -156,16 +154,16 @@ impl TryFrom<&base::Block> for Block {
             chain: block.network.chain.to_string(),
             network: block.network.name.clone(),
             position,
-            height: int(header.height)?,
+            height: i64::try_from(header.height)?,
             hash: header.hash.0.clone(),
             parent: None,
             parent_position: header
                 .parent
                 .as_ref()
-                .map(|parent| int(parent.position))
+                .map(|parent| i64::try_from(parent.position))
                 .transpose()?,
             parent_hash: header.parent.as_ref().map(|parent| parent.hash.0.clone()),
-            timestamp: header.timestamp.map(int).transpose()?,
+            timestamp: header.timestamp.map(i64::try_from).transpose()?,
             transactions,
             rewards,
             id,

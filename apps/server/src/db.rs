@@ -1,107 +1,21 @@
-//! The build's database as one bounded pool ([`Db`], over `dsql`): the one
-//! SQLite file or a Postgres database, opened by its URL; SQLite's pragmas
-//! and SQL functions on every connection (Postgres has the functions in its
-//! schema); and executing the schema. It knows no model, no schema and no
-//! queue; anything may use it.
+//! The database as one bounded pool ([`Db`], over `dsql`), opened by its URL;
+//! and executing the schema. It knows no model, no schema and no queue;
+//! anything may use it.
 //!
 //! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
-//! it. There are no migrations: an empty database gets the schema once
-//! ([`Db::open`]).
+//! it. The schema is created by `hashinbox migration` ([`Db::migrate`]), never by
+//! opening.
 
-use std::time::Duration;
-
+use dsql::prelude::SimpleAsyncConnection as _;
 use error::Context as _;
 
-/// How long a statement waits for another connection's lock.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The build's schema and its starting rows.
-const SCHEMA: &str = dsql::choose!(
-    [sqlite] => include_str!("../init.lite.sql"),
-    [pg] => include_str!("../init.pg.sql"),
-);
+/// The schema and its starting rows.
+const SCHEMA: &str = include_str!("../init.sql");
 
 diesel::define_sql_function! {
-    /// `COALESCE(a, b)`: `a`, or `b` when `a` is NULL. Built in on every
-    /// backend; nothing registers it.
+    /// `COALESCE(a, b)`: `a`, or `b` when `a` is NULL. Built in.
     #[sql_name = "COALESCE"]
     fn coalesce<T: diesel::sql_types::SingleValue>(a: diesel::sql_types::Nullable<T>, b: T) -> T;
-}
-
-dsql::sqlite! {
-    use std::sync::Arc;
-
-    use diesel::{connection::SimpleConnection as _, prelude::*};
-
-    /// How the pool of `url` opens, each connection set up by [`on_connect`].
-    fn config(url: dsql::Url) -> dsql::Config {
-        let mut config = dsql::Config::new(url);
-        config.on_connect = Some(Arc::new(on_connect));
-        config
-    }
-
-    /// The server's own setup of every connection, after `dsql`'s
-    /// (`busy_timeout`, WAL, foreign keys): its pragmas and SQL functions.
-    fn on_connect(connection: &mut dsql::Raw) -> QueryResult<()> {
-        connection.batch_execute("PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY;")?;
-        register(connection)
-    }
-
-    diesel::define_sql_function! {
-        /// Whether two job topics may not run at once ([`tasks::Topic::conflicts`]);
-        /// false when either is not a topic.
-        #[sql_name = "CONFLICTS"]
-        fn conflicts(a: diesel::sql_types::Text, b: diesel::sql_types::Text) -> diesel::sql_types::Bool;
-    }
-
-    diesel::define_sql_function! {
-        /// Whether job `id` (`status`, `run_at`, `attempts`) blocks job `job` at
-        /// `now`, their topics conflicting ([`tasks::blocks`]).
-        #[sql_name = "BLOCKS"]
-        fn blocks(
-            id: diesel::sql_types::BigInt,
-            status: diesel::sql_types::Integer,
-            run_at: diesel::sql_types::BigInt,
-            attempts: diesel::sql_types::Integer,
-            job: diesel::sql_types::BigInt,
-            now: diesel::sql_types::BigInt
-        ) -> diesel::sql_types::Bool;
-    }
-
-    /// Registers the SQL functions every connection has (`CONFLICTS`,
-    /// `BLOCKS`; `SUM_DECIMAL` is `dsql`'s).
-    ///
-    /// # Errors
-    ///
-    /// When SQLite refuses one.
-    pub(crate) fn register(connection: &mut dsql::Raw) -> QueryResult<()> {
-        conflicts_utils::register_impl(connection, |a: String, b: String| {
-            tasks::Topic::parse(&a)
-                .zip(tasks::Topic::parse(&b))
-                .is_some_and(|(a, b)| a.conflicts(&b))
-        })?;
-        blocks_utils::register_impl(
-            connection,
-            |id: i64, status: i32, run_at: i64, attempts: i32, job: i64, now: i64| {
-                let unsigned = |value: i64| u64::try_from(value).unwrap_or(0);
-                tasks::blocks(
-                    tasks::Id(unsigned(id)),
-                    crate::models::task::status_of(status),
-                    unsigned(run_at),
-                    u32::try_from(attempts).unwrap_or(0),
-                    tasks::Id(unsigned(job)),
-                    unsigned(now),
-                )
-            },
-        )
-    }
-}
-
-dsql::pg! {
-    /// How the pool of `url` opens.
-    fn config(url: dsql::Url) -> dsql::Config {
-        dsql::Config::new(url)
-    }
 }
 
 /// The database's bounded pool. Clones share the pool.
@@ -118,48 +32,44 @@ impl AsRef<dsql::Pool> for Db {
 }
 
 impl Db {
-    /// Opens the database `url` of this build ([`dsql::Config::url`]). An
-    /// empty one first gets the schema and its starting rows
-    /// ([`Db::migrate`]), logged `app.db.created`.
+    /// Opens the database `url`, its schema already there; an embedded Postgres
+    /// is started ([`Db::close`] stops it).
     ///
     /// # Errors
     ///
-    /// When `url` is another database's, the pool does not open or the
-    /// schema does not apply.
+    /// When `url` is not a Postgres database's, or the pool does not open.
     pub(crate) async fn open(url: dsql::Url) -> error::Result<Self> {
-        // Logged without its user, password and options.
-        let mut place = url.clone();
-        let _none = place.set_username("");
-        let _none = place.set_password(None);
-        place.set_query(None);
-        let mut config = config(url);
-        config.max_size = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
-        config.busy_timeout = BUSY_TIMEOUT;
-        let pool = dsql::Pool::open(config).context("the database did not open")?;
-        let db = Self { pool };
-        if db.migrate().await? {
-            tracing::info!(target: crate::events::APP_DB_CREATED, path = %place);
-        }
+        let pool = dsql::Pool::from_url(url)
+            .await
+            .context("the database did not open")?;
+        Ok(Self { pool })
+    }
+
+    /// Opens the database `url` and creates the schema and its starting rows
+    /// (`apps/server/init.sql`) in one write, logged `app.db.created`.
+    ///
+    /// # Errors
+    ///
+    /// [`Db::open`]'s, or when the schema does not apply: it is already there.
+    pub(crate) async fn migrate(url: dsql::Url) -> error::Result<Self> {
+        let place = url.to_string();
+        let db = Self::open(url).await?;
+        let mut conn = db.conn().await?;
+        dsql::begin(&mut conn, async |tx| tx.batch_execute(SCHEMA).await)
+            .await
+            .context("the schema was not created")?;
+        drop(conn);
+        tracing::info!(target: crate::events::APP_DB_CREATED, path = %place);
         Ok(db)
     }
 
-    /// Creates the schema and its starting rows (`apps/server/init.lite.sql`
-    /// or `apps/server/init.pg.sql`) when the database is empty, checked and
-    /// done in one write; whether it did.
+    /// Closes the pool, for every clone, and stops an embedded Postgres.
     ///
     /// # Errors
     ///
-    /// When the schema or the rows do not apply.
-    async fn migrate(&self) -> error::Result<bool> {
-        let mut conn = self.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
-            if !dsql::empty(tx).await? {
-                return Ok(false);
-            }
-            dsql::batch(tx, SCHEMA).await?;
-            Ok(true)
-        })
-        .await
+    /// When that does not stop.
+    pub(crate) async fn close(&self) -> error::Result<()> {
+        self.pool.close().await
     }
 
     /// A pooled connection: `dsql::begin` / `dsql::read` on it.
@@ -183,8 +93,28 @@ mod tests {
     };
     use dsql::prelude::RunQueryDsl as _;
 
-    /// `CONFLICTS` and `BLOCKS`, SQLite's Rust functions or the Postgres
-    /// schema's, answer as the `tasks` rules they stand for.
+    /// The schema is created once: again, it fails and what is kept stays.
+    #[tokio::test]
+    async fn a_second_migration_fails_and_changes_nothing() {
+        let (_stores, db, directory) = crate::tests::support::db::seeded().await;
+        let url = || crate::tests::support::db::url(&directory);
+        let count = async || {
+            let mut conn = db.conn().await.unwrap();
+            let networks = sql::<BigInt>("(SELECT COUNT(*) FROM network)");
+            let found: i64 = diesel::select(networks)
+                .get_result(&mut conn)
+                .await
+                .unwrap();
+            found
+        };
+        let before = count().await;
+        assert!(before > 0);
+        assert!(super::Db::migrate(url()).await.is_err());
+        assert_eq!(count().await, before);
+    }
+
+    /// The schema's `CONFLICTS` and `BLOCKS` answer as the `tasks` rules they
+    /// stand for.
     #[tokio::test]
     async fn the_queue_rules_in_sql_are_the_tasks_rules() {
         let (db, _directory) = crate::tests::support::db::fresh().await;

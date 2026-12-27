@@ -1,6 +1,6 @@
 //! The market job over fake markets (each market's candles, a market off
 //! or not due, a new hour, a restart), and a leg's USD value at the latest
-//! price, on SQLite temp files. Offline.
+//! price, on test databases. No network.
 
 use std::{sync::atomic::Ordering, time::Duration};
 

@@ -24,7 +24,7 @@ use tasks::{Ack, Context, Policy, Store, StoreError, Topic, Worker, millis};
 use super::{FOREVER, TIMEOUT, trigger};
 use crate::{
     db::Db,
-    models::{Network, block, int, log, network, task},
+    models::{Network, block, log, network, task},
     usecase::Transport,
 };
 
@@ -78,7 +78,7 @@ impl Prune {
             let Some(line) = self.line(&network) else {
                 continue;
             };
-            block::db::delete_unused_below(conn, &network.key(), int(line)?).await?;
+            block::db::delete_unused_below(conn, &network.key(), i64::try_from(line)?).await?;
         }
         Ok(())
     }

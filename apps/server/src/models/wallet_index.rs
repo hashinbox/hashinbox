@@ -17,9 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Block, Id, IdError,
     id::typed_id,
-    int,
     schema::{wallet, wallet_index, wallet_index_with_balance},
-    uint,
     wallet::WalletId,
 };
 
@@ -252,10 +250,10 @@ pub(crate) mod db {
                     id: self.asset,
                 },
                 address: self.id.address().clone(),
-                requested_from: uint(self.requested_from)?,
-                birthday: uint(self.birthday)?,
+                requested_from: u64::try_from(self.requested_from)?,
+                birthday: u64::try_from(self.birthday)?,
                 progress: Progress {
-                    indexed_at: self.indexed_at.map(uint).transpose()?,
+                    indexed_at: self.indexed_at.map(u64::try_from).transpose()?,
                     state: state(self.state)?,
                     reason: self.reason,
                 },
@@ -264,8 +262,8 @@ pub(crate) mod db {
     }
 
     /// A [`WalletIndex`] as read: a row of [`get_at_tip`] or [`find_selected`], or
-    /// one object of a wallet read's `indexes` (SQLite builds the same fields
-    /// as JSON).
+    /// one object of a wallet read's `indexes` (the same fields built as
+    /// JSON).
     #[derive(Queryable, QueryableByName, Selectable, Deserialize)]
     #[diesel(table_name = wallet_index_with_balance, check_for_backend(dsql::Backend))]
     pub(crate) struct IndexRow {
@@ -384,8 +382,8 @@ pub(crate) mod db {
             wallet_id: id.wallet.clone(),
             id,
             asset: index.asset.id.clone(),
-            requested_from: int(index.requested_from)?,
-            birthday: int(index.birthday)?,
+            requested_from: i64::try_from(index.requested_from)?,
+            birthday: i64::try_from(index.birthday)?,
             indexed_at: None,
             state: code(index.progress.state),
             reason: index.progress.reason.clone(),
@@ -529,8 +527,8 @@ pub(crate) mod db {
     /// Moves every index `block` (kept) applies to onto its position;
     /// their ids.
     pub(crate) async fn advance(conn: &mut Conn, block: &Block) -> QueryResult<BTreeSet<String>> {
-        // Moves every indexing (state 0) index of network `?1`, `?2` that
-        // the block at position `?3` (its parent at position `?4`) applies
+        // Moves every indexing (state 0) index of network `$1`, `$2` that
+        // the block at position `$3` (its parent at position `$4`) applies
         // to onto it, and answers their ids: birthday at or below it, and
         // indexed through its parent's position (nothing lies between the
         // two, so any position from the parent's up to the block's: a
@@ -597,7 +595,7 @@ pub(crate) mod db {
                 .filter(wallet_index::id.eq(WalletIndexId::of(&index.address, &index.asset)?))
                 .filter(wallet_index::indexed_at.is_null()),
         )
-        .set(wallet_index::birthday.eq(int(start)?))
+        .set(wallet_index::birthday.eq(i64::try_from(start)?))
         .execute(conn)
         .await?;
         Ok(())
@@ -707,7 +705,7 @@ pub(crate) mod db {
     ) -> error::Result<()> {
         diesel::update(wallet_index::table.find(id.as_ref()))
             .set((
-                wallet_index::birthday.eq(int(birthday)?),
+                wallet_index::birthday.eq(i64::try_from(birthday)?),
                 wallet_index::indexed_at.eq(None::<i64>),
                 wallet_index::state.eq(code(base::IndexState::Indexing)),
             ))
@@ -876,16 +874,20 @@ pub(crate) mod db {
         confirmed: i64,
         fully_indexed: bool,
     ) -> error::Result<Vec<WalletIndex>> {
-        let mut binds = Vec::new();
+        // `$1` and `$2`, then the selector's; the position, no text, is last.
+        let mut binds = vec![network.chain.as_str().to_owned(), network.name.clone()];
         let picked = picked(selector, &mut binds);
         let indexed = if fully_indexed {
-            "wi.indexed_through >= ? AND wi.state = 0"
+            format!(
+                "wi.indexed_through >= ${} AND wi.state = 0",
+                binds.len() + 1
+            )
         } else {
-            "TRUE"
+            "TRUE".to_owned()
         };
         // The view's row: its balances at the confirmed position, what a
         // round decides on.
-        let mut query = dsql::sql_query(format!(
+        let mut query = diesel::sql_query(format!(
             "
             SELECT
                 wi.id,
@@ -908,20 +910,18 @@ pub(crate) mod db {
                 wi.balance_confirmed_spendable,
                 wi.balance_pending
             FROM wallet_index_with_balance wi
-            WHERE wi.chain = ?
-              AND wi.network = ?
+            WHERE wi.chain = $1
+              AND wi.network = $2
               AND ({indexed})
               AND ({picked})
             ORDER BY wi.wallet_id, wi.asset"
         ))
-        .into_boxed()
-        .bind::<Text, _>(network.chain.as_str().to_owned())
-        .bind::<Text, _>(network.name.clone());
-        if fully_indexed {
-            query = query.bind::<BigInt, _>(confirmed);
-        }
+        .into_boxed();
         for value in binds {
             query = query.bind::<Text, _>(value);
+        }
+        if fully_indexed {
+            query = query.bind::<BigInt, _>(confirmed);
         }
         let rows: Vec<IndexRow> = query.load(conn).await?;
         rows.into_iter()
@@ -938,9 +938,13 @@ pub(crate) mod db {
     }
 
     /// `selector` as one SQL condition over `wi` (`wallet_index_with_balance`),
-    /// its values pushed to `binds` in placeholder order: `All` is AND
+    /// its values pushed to `binds`, each named by its place there: `All` is AND
     /// (empty: true), `Any` OR (empty: false), `Not` NOT.
     fn picked(selector: &Selector, binds: &mut Vec<String>) -> String {
+        let bind = |value: &String, binds: &mut Vec<String>| {
+            binds.push(value.clone());
+            format!("${}", binds.len())
+        };
         let group = |many: &[Selector], binds: &mut Vec<String>, join: &str, empty: &str| {
             if many.is_empty() {
                 return empty.to_owned();
@@ -952,29 +956,22 @@ pub(crate) mod db {
             // Postgres refuses `IN ()`.
             Selector::Ids(ids) if ids.is_empty() => "FALSE".to_owned(),
             Selector::Ids(ids) => {
-                binds.extend(ids.iter().cloned());
-                format!("wi.id IN ({})", vec!["?"; ids.len()].join(", "))
+                let ids: Vec<String> = ids.iter().map(|id| bind(id, binds)).collect();
+                format!("wi.id IN ({})", ids.join(", "))
             }
             Selector::Asset(asset) => {
-                binds.push(asset.clone());
-                "wi.asset = ?".to_owned()
+                format!("wi.asset = {}", bind(asset, binds))
             }
             Selector::Tag(name) => {
-                binds.push(name.clone());
-                dsql::choose!(
-                    [sqlite] => "EXISTS (SELECT 1 FROM json_each(wi.tags) j WHERE j.value = ?)",
-                    [pg] => "EXISTS (
+                let name = bind(name, binds);
+                format!(
+                    "EXISTS (
                         SELECT 1 FROM json_array_elements_text(wi.tags::json) AS j (value)
-                        WHERE j.value = ?
-                    )",
+                        WHERE j.value = {name}
+                    )"
                 )
-                .to_owned()
             }
-            Selector::Untagged {} => dsql::choose!(
-                [sqlite] => "json_array_length(wi.tags) = 0",
-                [pg] => "json_array_length(wi.tags::json) = 0",
-            )
-            .to_owned(),
+            Selector::Untagged {} => "json_array_length(wi.tags::json) = 0".to_owned(),
             Selector::All(all) => group(all, binds, " AND ", "TRUE"),
             Selector::Any(any) => group(any, binds, " OR ", "FALSE"),
             Selector::Not(inner) => format!("NOT ({})", picked(inner, binds)),

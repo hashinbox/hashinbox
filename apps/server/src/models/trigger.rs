@@ -236,7 +236,6 @@ pub(crate) mod db {
     use crate::models::{
         TriggerRun,
         schema::{trigger_run, triggers},
-        uint,
     };
 
     /// Stores `rows` in one statement; an existing id is refused.
@@ -333,7 +332,7 @@ pub(crate) mod db {
                 Ok(Enabled {
                     trigger: row.definition(),
                     id: row.id,
-                    last_run: run.map(|run| uint(run.started_at)).transpose()?,
+                    last_run: run.map(|run| u64::try_from(run.started_at)).transpose()?,
                 })
             })
             .collect()

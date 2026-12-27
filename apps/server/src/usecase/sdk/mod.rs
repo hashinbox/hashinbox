@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::{db::Db, models::market_candle_1h::MarketCandles1hExchangeAssetMapCached};
 
-/// Every `base` store over the one SQLite file, the legs it keeps valued
+/// Every `base` store over the one database, the legs it keeps valued
 /// by `candles` (the market job's, in memory). Clones share the pool.
 #[derive(Clone)]
 pub(crate) struct Stores {

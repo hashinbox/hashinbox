@@ -8,10 +8,9 @@ use base::{Confirmed, IndexState, Network, Progress};
 use diesel::prelude::*;
 
 use super::{
-    Block, int,
+    Block,
     schema::{network_index, transaction_index, transactions},
     transaction::TransactionId,
-    uint,
     wallet_index::db::{code, state},
 };
 
@@ -67,18 +66,18 @@ impl TryFrom<TransactionIndex> for base::TransactionIndex {
     fn try_from(index: TransactionIndex) -> error::Result<Self> {
         Ok(Self {
             transaction: base::TransactionId::new(index.id.network, index.txid),
-            broadcasted_at: uint(index.broadcasted_at)?,
-            expires_height: index.expires_height.map(uint).transpose()?,
-            found: index.found_at.map(uint).transpose()?,
+            broadcasted_at: u64::try_from(index.broadcasted_at)?,
+            expires_height: index.expires_height.map(u64::try_from).transpose()?,
+            found: index.found_at.map(u64::try_from).transpose()?,
             // Found, its transaction row is mined with its outcome (the block
             // read, or the `Confirmer`'s answer).
             reverted: index.found_at.is_some() && index.transaction_state == Some(2),
             progress: Progress {
-                indexed_at: index.indexed_at.map(uint).transpose()?,
+                indexed_at: index.indexed_at.map(u64::try_from).transpose()?,
                 state: state(index.state)?,
                 reason: index.reason,
             },
-            confirmed: index.confirmed.map(uint).transpose()?,
+            confirmed: index.confirmed.map(u64::try_from).transpose()?,
         })
     }
 }
@@ -143,8 +142,9 @@ pub(crate) mod db {
                 transaction_index::chain.eq(transaction.network.chain.as_str()),
                 transaction_index::network.eq(&transaction.network.name),
                 transaction_index::txid.eq(&transaction.id),
-                transaction_index::broadcasted_at.eq(int(index.broadcasted_at)?),
-                transaction_index::expires_height.eq(index.expires_height.map(int).transpose()?),
+                transaction_index::broadcasted_at.eq(i64::try_from(index.broadcasted_at)?),
+                transaction_index::expires_height
+                    .eq(index.expires_height.map(i64::try_from).transpose()?),
                 transaction_index::state.eq(code(index.progress.state)),
                 transaction_index::reason.eq(&index.progress.reason),
             ))
@@ -288,7 +288,7 @@ pub(crate) mod db {
                 .find(id.as_ref())
                 .filter(transaction_index::indexed_at.is_null()),
         )
-        .set(transaction_index::broadcasted_at.eq(int(start)?))
+        .set(transaction_index::broadcasted_at.eq(i64::try_from(start)?))
         .execute(conn)
         .await?;
         Ok(())
@@ -324,10 +324,10 @@ pub(crate) mod db {
         id: impl AsRef<str>,
         confirmed: &Confirmed,
     ) -> error::Result<()> {
-        let found = confirmed.found.map(int).transpose()?;
+        let found = confirmed.found.map(i64::try_from).transpose()?;
         diesel::update(transaction_index::table.find(id.as_ref()))
             .set((
-                transaction_index::indexed_at.eq(int(confirmed.position)?),
+                transaction_index::indexed_at.eq(i64::try_from(confirmed.position)?),
                 transaction_index::found_at.eq(found),
                 transaction_index::reason.eq(found.is_none().then_some(Why::Settled.as_str())),
             ))

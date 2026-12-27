@@ -322,49 +322,9 @@ pub(crate) mod db {
     /// Not found unless kept; when the read fails or a stored value does not decode.
     pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> error::Result<Wallet> {
         let id = id.as_ref();
-        // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
+        // Wallet `$1` with its indexes (as `wallet_index_with_balance` reads
         // them) as one JSON object by asset. No key is read.
-        let row: AtTip = diesel::sql_query(dsql::choose!(
-            [sqlite] => r#"
-            SELECT
-                w.id,
-                w.chain,
-                w.network,
-                w.address,
-                w.secret IS NOT NULL AS keyed,
-                w.tags,
-                w.external_id,
-                COALESCE((
-                    SELECT json_group_object(
-                        wi.asset,
-                        json_object(
-                            'id', wi.id,
-                            'wallet_id', wi.wallet_id,
-                            'asset', wi.asset,
-                            'requested_from', wi.requested_from,
-                            'birthday', wi.birthday,
-                            'indexed_at', wi.indexed_at,
-                            'state', wi.state,
-                            'reason', wi.reason,
-                            'indexed_through', wi.indexed_through,
-                            'behind_tip', wi.behind_tip,
-                            'finality_at', wi.finality_at,
-                            'balance_confirmed', wi.balance_confirmed,
-                            'balance_confirmed_received', wi.balance_confirmed_received,
-                            'balance_confirmed_sent', wi.balance_confirmed_sent,
-                            'balance_confirmed_received_usd', wi.balance_confirmed_received_usd,
-                            'balance_confirmed_sent_usd', wi.balance_confirmed_sent_usd,
-                            'balance_pending', wi.balance_pending,
-                            'keyed', json(iif(wi.keyed, 'true', 'false')),
-                            'balance_confirmed_spendable', wi.balance_confirmed_spendable
-                        )
-                    )
-                    FROM wallet_index_with_balance wi
-                    WHERE wi.wallet_id = w.id
-                ), '{}') AS indexes
-            FROM wallet w
-            WHERE w.id = ?1"#,
-            [pg] => r#"
+        let row: AtTip = diesel::sql_query(r#"
             SELECT
                 w.id,
                 w.chain,
@@ -402,8 +362,7 @@ pub(crate) mod db {
                     WHERE wi.wallet_id = w.id
                 ), '{}') AS indexes
             FROM wallet w
-            WHERE w.id = $1"#,
-        ))
+            WHERE w.id = $1"#)
         .bind::<Text, _>(id)
         .get_result(conn)
         .await?;
@@ -420,50 +379,8 @@ pub(crate) mod db {
         conn: &mut Conn,
         page: Page<String>,
     ) -> error::Result<Vec<Wallet>> {
-        // As in [`get`], for at most `?2` wallets with an id after `?1`, by id.
-        let rows: Vec<AtTip> = diesel::sql_query(dsql::choose!(
-            [sqlite] => r#"
-            SELECT
-                w.id,
-                w.chain,
-                w.network,
-                w.address,
-                w.secret IS NOT NULL AS keyed,
-                w.tags,
-                w.external_id,
-                COALESCE((
-                    SELECT json_group_object(
-                        wi.asset,
-                        json_object(
-                            'id', wi.id,
-                            'wallet_id', wi.wallet_id,
-                            'asset', wi.asset,
-                            'requested_from', wi.requested_from,
-                            'birthday', wi.birthday,
-                            'indexed_at', wi.indexed_at,
-                            'state', wi.state,
-                            'reason', wi.reason,
-                            'indexed_through', wi.indexed_through,
-                            'behind_tip', wi.behind_tip,
-                            'finality_at', wi.finality_at,
-                            'balance_confirmed', wi.balance_confirmed,
-                            'balance_confirmed_received', wi.balance_confirmed_received,
-                            'balance_confirmed_sent', wi.balance_confirmed_sent,
-                            'balance_confirmed_received_usd', wi.balance_confirmed_received_usd,
-                            'balance_confirmed_sent_usd', wi.balance_confirmed_sent_usd,
-                            'balance_pending', wi.balance_pending,
-                            'keyed', json(iif(wi.keyed, 'true', 'false')),
-                            'balance_confirmed_spendable', wi.balance_confirmed_spendable
-                        )
-                    )
-                    FROM wallet_index_with_balance wi
-                    WHERE wi.wallet_id = w.id
-                ), '{}') AS indexes
-            FROM wallet w
-            WHERE w.id > ?1
-            ORDER BY w.id
-            LIMIT ?2"#,
-            [pg] => r#"
+        // As in [`get`], for at most `$2` wallets with an id after `$1`, by id.
+        let rows: Vec<AtTip> = diesel::sql_query(r#"
             SELECT
                 w.id,
                 w.chain,
@@ -503,8 +420,7 @@ pub(crate) mod db {
             FROM wallet w
             WHERE w.id > $1
             ORDER BY w.id
-            LIMIT $2"#,
-        ))
+            LIMIT $2"#)
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
         .load(conn)
@@ -609,22 +525,15 @@ pub(crate) mod db {
         conn: &mut Conn,
         page: Page<String>,
     ) -> QueryResult<Vec<String>> {
-        let rows: Vec<InUse> = diesel::sql_query(dsql::choose!(
-            [sqlite] => "
-            SELECT DISTINCT
-                j.value AS tag
-            FROM wallet w, json_each(w.tags) j
-            WHERE j.value > ?1
-            ORDER BY tag
-            LIMIT ?2",
-            [pg] => "
+        let rows: Vec<InUse> = diesel::sql_query(
+            "
             SELECT DISTINCT
                 j.value COLLATE \"C\" AS tag
             FROM wallet w, json_array_elements_text(w.tags::json) AS j (value)
             WHERE j.value COLLATE \"C\" > $1
             ORDER BY tag
             LIMIT $2",
-        ))
+        )
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
         .load(conn)
@@ -635,10 +544,9 @@ pub(crate) mod db {
     /// How many tags every wallet carries, summed.
     pub(crate) async fn count_tags(conn: &mut Conn) -> QueryResult<i64> {
         wallet::table
-            .select(sql::<BigInt>(dsql::choose!(
-                [sqlite] => "COALESCE(SUM(json_array_length(tags)), 0)",
-                [pg] => "COALESCE(SUM(json_array_length(tags::json)), 0)",
-            )))
+            .select(sql::<BigInt>(
+                "COALESCE(SUM(json_array_length(tags::json)), 0)",
+            ))
             .get_result(conn)
             .await
     }

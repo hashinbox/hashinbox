@@ -1,5 +1,6 @@
 //! A tour of `dsql`: a notes table, written and read the way an
-//! application would. Run: `cargo run -p dsql --example tour`.
+//! application would. Run: `cargo run -p dsql --example tour`, with
+//! `DSQL_TEST_DATABASE_URL` a disposable database.
 
 use error::Wrap as _;
 use std::{fmt, str::FromStr};
@@ -22,7 +23,7 @@ mod schema {
 }
 use schema::note;
 
-/// An id stored as text on every backend: `Display` out, `FromStr` in.
+/// An id stored as text: `Display` out, `FromStr` in.
 #[derive(
     Clone, Debug, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
@@ -142,53 +143,46 @@ struct Count {
     count: i64,
 }
 
-// Raw SQL differs per backend: the same function twice, one built.
-dsql::sqlite! {
-    /// Notes with `tag`, by SQLite's JSON functions.
-    async fn count_tagged(conn: &mut Conn, tag: &str) -> QueryResult<i64> {
-        let sql = "SELECT COUNT(*) AS count FROM note, json_each(note.tags) WHERE json_each.value = ?1";
-        let found: Count = diesel::sql_query(sql).bind::<Text, _>(tag).get_result(conn).await?;
-        Ok(found.count)
-    }
+/// Notes with `tag`, by Postgres' JSON operators.
+async fn count_tagged(conn: &mut Conn, tag: &str) -> QueryResult<i64> {
+    let sql = "SELECT COUNT(*) AS count FROM note WHERE note.tags::jsonb ? $1";
+    let found: Count = diesel::sql_query(sql)
+        .bind::<Text, _>(tag)
+        .get_result(conn)
+        .await?;
+    Ok(found.count)
 }
-dsql::pg! {
-    /// Notes with `tag`, by Postgres' JSON operators.
-    async fn count_tagged(conn: &mut Conn, tag: &str) -> QueryResult<i64> {
-        let sql = "SELECT COUNT(*) AS count FROM note WHERE note.tags::jsonb ? $1";
-        let found: Count = diesel::sql_query(sql).bind::<Text, _>(tag).get_result(conn).await?;
-        Ok(found.count)
-    }
+
+/// The database `DSQL_TEST_DATABASE_URL` names, through a schema of the
+/// tour's own, `name`.
+fn url(name: &str) -> String {
+    let url = std::env::var("DSQL_TEST_DATABASE_URL")
+        .expect("DSQL_TEST_DATABASE_URL names a disposable Postgres database");
+    let start = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{start}max_size=2&options=-c%20search_path%3D{name}")
+}
+
+/// A schema: amounts are NUMERIC, added by its own `SUM_DECIMAL`.
+fn schema(name: &str) -> String {
+    format!(
+        "CREATE SCHEMA {name}; CREATE AGGREGATE SUM_DECIMAL(numeric) (SFUNC = numeric_add, STYPE = numeric, INITCOND = '0'); CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT NOT NULL, tags TEXT NOT NULL, at BIGINT NOT NULL, price NUMERIC)"
+    )
+}
+
+async fn remove(mut conn: dsql::Pooled, name: &str) -> QueryResult<()> {
+    conn.batch_execute(&format!("DROP SCHEMA {name} CASCADE"))
+        .await
 }
 
 #[tokio::main]
 async fn main() -> error::Result<()> {
-    let path = std::env::temp_dir().join(format!("dsql-tour-{}.db", std::process::id()));
-    #[allow(unused_mut, reason = "set only on SQLite")]
-    let mut config = dsql::Config::new(
-        format!("sqlite://{}", path.display())
-            .parse()
-            .expect("a URL"),
-    );
-    dsql::sqlite! {
-        // The application's own setup on each SQLite connection: a pragma
-        // here; SQL functions written in Rust go the same way.
-        config.on_connect = Some(std::sync::Arc::new(|raw| {
-            diesel::connection::SimpleConnection::batch_execute(raw, "PRAGMA synchronous = FULL")
-        }));
-    }
-    let pool = dsql::Pool::open(config)?;
+    let name = format!("dsql_tour_{}", std::process::id());
+    let url = dsql::Url::parse(&url(&name))?;
+    url.validate()?;
+    let pool = dsql::Pool::from_url(url).await?;
     let mut conn = pool.conn().await?;
 
-    // A schema per backend: amounts are TEXT on SQLite, NUMERIC on Postgres
-    // (whose schema also runs `dsql::PG_SUM_DECIMAL`).
-    dsql::batch(
-        &mut conn,
-        dsql::choose!(
-            [sqlite] => "CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT NOT NULL, tags TEXT NOT NULL, at BIGINT NOT NULL, price TEXT)",
-            [pg] => "CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT NOT NULL, tags TEXT NOT NULL, at BIGINT NOT NULL, price NUMERIC)",
-        ),
-    )
-    .await?;
+    conn.batch_execute(&schema(&name)).await?;
 
     // 1. Standalone: `insert` opens its own transaction.
     insert(
@@ -248,7 +242,7 @@ async fn main() -> error::Result<()> {
         }
     }
 
-    // 6. The backend's own SQL, behind one name.
+    // 6. Raw SQL.
     println!("tagged blue: {}", count_tagged(&mut conn, "blue").await?);
 
     // 7. Exact amounts: 0.1 + 0.2 is 0.3, not 0.30000000000000004.
@@ -267,14 +261,7 @@ async fn main() -> error::Result<()> {
     .wrap(error::Kind::Internal)??;
     assert!(find(&mut conn, &NoteId("e".into())).await?.is_some());
 
-    drop(conn);
-    for file in [
-        path.clone(),
-        path.with_extension("db-wal"),
-        path.with_extension("db-shm"),
-    ] {
-        let _ = std::fs::remove_file(file);
-    }
+    remove(conn, &name).await?;
     println!("done");
     Ok(())
 }

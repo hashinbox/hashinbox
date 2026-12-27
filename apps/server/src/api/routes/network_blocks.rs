@@ -19,7 +19,7 @@ use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::{Block, block, int},
+    models::{Block, block},
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -97,9 +97,9 @@ impl BlockPath {
     /// The network, when configured (a 404 when not), and the position.
     pub(super) fn at(&self) -> Result<(base::Network, i64), Error> {
         let network = base::Network::new(base::Chain::new(&self.chain), self.network.clone());
-        let position = int(self.position)
+        let position = i64::try_from(self.position)
             .with_kind(Kind::InvalidArgument)
-            .field("position", "above SQLite's integer range")?;
+            .field("position", "above the database's integer range")?;
 
         Ok((network, position))
     }

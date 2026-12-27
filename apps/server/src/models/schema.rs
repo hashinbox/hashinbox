@@ -1,6 +1,5 @@
-//! Diesel's view of `init.lite.sql` and `init.pg.sql`, written by hand to match
-//! them; `Db::open` executes the build's on an empty database, nothing here
-//! creates a table.
+//! Diesel's view of `init.sql`, written by hand to match it; `Db::migrate`
+//! executes that file, nothing here creates a table.
 
 diesel::table! {
     block (id) {

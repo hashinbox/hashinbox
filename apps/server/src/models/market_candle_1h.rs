@@ -301,8 +301,7 @@ pub(crate) mod db {
     }
 
     /// Keeps `rows`, each replacing the one of its market, asset and hour
-    /// (SQLite takes no batch upsert from diesel: one statement each, in the
-    /// caller's transaction).
+    /// (one statement each, in the caller's transaction).
     pub(crate) async fn upsert(conn: &mut Conn, rows: &[MarketCandle1h]) -> QueryResult<()> {
         for row in rows {
             diesel::insert_into(market_candle_1h::table)

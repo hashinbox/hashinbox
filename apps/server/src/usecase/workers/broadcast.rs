@@ -85,7 +85,7 @@ const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
-        Task as Row, block, int, network_index, task,
+        Task as Row, block, network_index, task,
         task_job::{Outcome, Progress},
         transaction,
         transaction::{Transaction, TransactionId},
@@ -344,7 +344,7 @@ impl Broadcast {
             ..job.clone()
         })?;
         let (id, attempt) = (
-            int(job.id.0)?,
+            i64::try_from(job.id.0)?,
             i32::try_from(job.attempts).wrap(error::Kind::Internal)?,
         );
         let now = i64::try_from(tasks::now()).wrap(error::Kind::Internal)?;
@@ -788,7 +788,7 @@ impl Broadcast {
     /// so the executor never writes the job back without it.
     async fn cut(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
         let timeout = Ack::Retry("timeout".into());
-        let Ok(id) = int(task.job().id.0) else {
+        let Ok(id) = i64::try_from(task.job().id.0) else {
             return timeout;
         };
         let Ok(mut conn) = self.db.conn().await else {

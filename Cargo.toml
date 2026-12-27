@@ -55,11 +55,9 @@ serde_json = "1"
 tempfile = "3"
 utoipa = "=5.5.0"
 sha2 = "=0.10.9"
-# The server's SQL store: diesel on SQLite, pooled by `packages/dsql`.
+# The server's SQL store: diesel on Postgres, pooled by `packages/dsql`.
 # 2.3 needs Rust 1.86, within the MSRV.
 diesel = { version = "=2.3.14", default-features = false, features = ["32-column-tables"] }
-# Diesel links SQLite through this; bundled, so no system library is needed.
-libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 # Libraries emit events and spans; only the server installs a subscriber.
 tracing = { version = "0.1.41", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["std", "registry", "env-filter", "fmt"] }
@@ -89,7 +87,7 @@ all = "warn"
 
 # Build speed. Line tables keep backtraces readable at a fraction of full debug
 # info; dependencies are optimized once (they rarely rebuild) so tests that hash,
-# sign or run SQLite are not slowed by unoptimized third-party code.
+# or sign are not slowed by unoptimized third-party code.
 [profile.dev]
 debug = "line-tables-only"
 

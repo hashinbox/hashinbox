@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-/// The container, the one SQLite file and the job queue on it.
+/// The container, the database and the job queue on it.
 pub(crate) struct AppState {
     /// Every registered network: services and transports, wallets,
     /// broadcast, stats.
     pub(crate) container: Arc<base::Container<crate::usecase::Transport>>,
-    /// The one SQLite file every model reads and writes.
+    /// The database every model reads and writes.
     pub(crate) db: crate::db::Db,
     /// The job queue: sends are enqueued, jobs read.
     pub(crate) queue: crate::usecase::tasks::Queue,

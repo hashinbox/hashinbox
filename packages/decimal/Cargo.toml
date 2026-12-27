@@ -6,11 +6,9 @@ rust-version.workspace = true
 description = "Exact base-10 amounts: canonical positional text, numeric ordering, and atomic-unit conversion without rounding."
 
 [features]
-# A column type for diesel: `sql::Decimal`, with `Decimal` its Rust value.
-# Pick its storage with `sqlite` (canonical TEXT) or `pg` (NUMERIC).
-diesel = ["dep:diesel"]
-sqlite = ["diesel", "diesel/sqlite"]
-pg = ["diesel", "diesel/postgres_backend", "diesel/numeric"]
+# A column type for diesel: `sql::Amount`, Postgres' NUMERIC, with `Decimal`
+# its Rust value.
+diesel = ["dep:diesel", "diesel/postgres_backend", "diesel/numeric"]
 
 [dependencies]
 bigdecimal.workspace = true

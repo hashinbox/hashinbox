@@ -1,4 +1,4 @@
-//! The routes over the scripted network and a real SQLite file: create
+//! The routes over the scripted network and a real database: create
 //! (generate, import, watch), index (create, pause, resume, reconcile,
 //! delete), tag,
 //! list and read wallets; balance and legs of indexed blocks; a send
@@ -853,10 +853,7 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     db.conn()
         .await
         .unwrap()
-        .batch_execute(dsql::choose!(
-            [sqlite] => "DROP TABLE block",
-            [pg] => "DROP TABLE block CASCADE",
-        ))
+        .batch_execute("DROP TABLE block CASCADE")
         .await
         .expect("dropped");
     let now = tasks::now();
@@ -866,10 +863,7 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     task.update().await.expect("settled");
     let job = queue.get(id).await.expect("a read").expect("the job");
     let reason = job.reason.clone().unwrap_or_default();
-    let missing = dsql::choose!(
-        [sqlite] => "no such table: block",
-        [pg] => "relation \"block\" does not exist",
-    );
+    let missing = "relation \"block\" does not exist";
     assert!(reason.contains(missing), "{job:?}");
     assert_eq!(job.status, tasks::Status::Pending);
     // Retried by the queue, which backs off: the failure counts as an

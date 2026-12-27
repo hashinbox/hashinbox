@@ -17,9 +17,9 @@ use super::{
     Id, IdError, Json, Leg,
     block::BlockId,
     id::typed_id,
-    int, leg,
+    leg,
     schema::{self, transaction_with_legs, transactions},
-    uint, wallet_index,
+    wallet_index,
 };
 
 /// A transaction's id: `{chain}.{network}.{txid}`.
@@ -112,8 +112,8 @@ fn shown_reason<S: serde::Serializer>(
 }
 
 /// A kept transaction: its `transaction` row and its kept legs. The API
-/// shows it as is. Read in one query: its legs come as a JSON array SQLite
-/// builds (`legs`).
+/// shows it as is. Read in one query: its legs come as a JSON array the
+/// database builds (`legs`).
 #[derive(Clone, Debug, Insertable, AsChangeset, Queryable, serde::Serialize, utoipa::ToSchema)]
 #[diesel(table_name = transactions, treat_none_as_null = true)]
 pub(crate) struct Transaction {
@@ -192,7 +192,7 @@ impl Transaction {
         Ok(base::Transaction {
             id: base::TransactionId::new(self.id.network, self.txid),
             state: decode_state(self.state, self.reason.as_deref())?,
-            order: self.order.map(uint).transpose()?,
+            order: self.order.map(u64::try_from).transpose()?,
             legs: self
                 .legs
                 .into_iter()
@@ -222,7 +222,7 @@ impl TryFrom<&base::Transaction> for Transaction {
             chain: network.chain.to_string(),
             network: network.name.clone(),
             txid: transaction.id.id.clone(),
-            order: transaction.order.map(int).transpose()?,
+            order: transaction.order.map(i64::try_from).transpose()?,
             state,
             reason,
             bytes: transaction.bytes.clone(),
@@ -361,7 +361,7 @@ pub(crate) mod db {
                 .filter(transactions::block.is_null()),
         )
         .set((
-            transactions::position.eq(int(position)?),
+            transactions::position.eq(i64::try_from(position)?),
             transactions::state.eq(if reverted { 2 } else { 1 }),
         ))
         .execute(conn)

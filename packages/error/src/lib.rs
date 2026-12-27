@@ -439,6 +439,14 @@ impl<E: Classify> From<E> for Error {
     }
 }
 
+/// A number the program made or stored does not fit: a request's own is
+/// refused before.
+impl Classify for std::num::TryFromIntError {
+    fn kind(&self) -> Kind {
+        Kind::Internal
+    }
+}
+
 /// `Result` with [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

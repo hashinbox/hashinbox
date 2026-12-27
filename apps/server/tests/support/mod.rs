@@ -44,7 +44,7 @@ impl Mounted for chain_ethereum::testing::Ethereum {
     type Factory = chain_ethereum::Factory;
 }
 
-/// The server over a mock chain, on its own SQLite file.
+/// The server over a mock chain, on its own database.
 pub(crate) struct App {
     pub(crate) api: Api,
     db: crate::db::Db,
@@ -122,7 +122,7 @@ impl App {
 
 impl App {
     /// Runs `sql` on the server's file: a fault planted under the API
-    /// (a SQLite trigger refusing a write).
+    /// (a SQL trigger refusing a write).
     pub(crate) async fn sql(&self, sql: &'static str) {
         let mut conn = self.db.conn().await.expect("a connection");
         conn.batch_execute(sql).await.expect("the statement runs");
@@ -148,9 +148,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::begin(&mut conn, async |tx| {
         let (chain, name) = (network.network.chain.to_string(), network.network.name);
-        dsql::sql_query(
+        diesel::sql_query(
             "INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms, \
-             confirmations, settings) VALUES (?, ?, ?, ?, TRUE, ?, ?, ?)",
+             confirmations, settings) VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7)",
         )
         .bind::<Text, _>(&chain)
         .bind::<Text, _>(&name)
@@ -168,9 +168,9 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
                 base::AssetKind::Native => "native",
                 base::AssetKind::Contract => "contract",
             };
-            dsql::sql_query(
+            diesel::sql_query(
                 "INSERT INTO network_asset (chain, network, asset, kind, contract, ticker, \
-                 decimals) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 decimals) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)
@@ -183,8 +183,8 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .await?;
         }
         for (position, url) in urls.iter().enumerate() {
-            dsql::sql_query(
-                "INSERT INTO network_endpoint (chain, network, url, position) VALUES (?, ?, ?, ?)",
+            diesel::sql_query(
+                "INSERT INTO network_endpoint (chain, network, url, position) VALUES ($1, $2, $3, $4)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)

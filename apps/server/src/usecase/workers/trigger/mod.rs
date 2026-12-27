@@ -1,6 +1,6 @@
 //! Triggers (docs/design/065-pipes.md, 077): the [`Round`] job, one round
 //! of a network's triggers, queued by the index job at the tip. The round
-//! itself is the `trigger` package's; this worker reads it over SQLite,
+//! itself is the `trigger` package's; this worker reads it over the database,
 //! writes what it decided, and its actions are [`actions`].
 //!
 //! A round's topic is the whole network (`chain:network`), so it never runs
@@ -31,7 +31,7 @@ use tracing::Instrument as _;
 use super::{TIMEOUT, broadcast::SendIntent, index::Target};
 use crate::{
     db::Db,
-    models::{Json, Task as Row, TriggerRun, int, network_index, task, trigger, trigger_run, uint},
+    models::{Json, Task as Row, TriggerRun, network_index, task, trigger, trigger_run},
     usecase::{tasks::Queue, trigger::SqlStore},
 };
 
@@ -117,7 +117,7 @@ impl Worker for Round {
                 fees,
                 &service.assets,
                 network.clone(),
-                uint(confirmed)?,
+                u64::try_from(confirmed)?,
                 now,
             );
             // Its wallet reads are pinned to `confirmed`, and the round's
@@ -214,7 +214,7 @@ async fn save(
     now: u64,
     decided: &[Decision<Job>],
 ) -> error::Result<Vec<Vec<i64>>> {
-    let now = int(now)?;
+    let now = i64::try_from(now)?;
     let mut queued = Vec::with_capacity(decided.len());
     for one in decided {
         let kept = trigger::db::update_last_round(conn, &one.trigger, &one.last).await?;
@@ -244,7 +244,7 @@ async fn save(
         ..round.clone()
     })?;
     let (id, attempt) = (
-        int(round.id.0)?,
+        i64::try_from(round.id.0)?,
         i32::try_from(round.attempts).wrap(error::Kind::Internal)?,
     );
     ensure!(

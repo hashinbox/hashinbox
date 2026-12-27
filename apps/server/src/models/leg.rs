@@ -17,9 +17,9 @@ use diesel::{
 use error::Context as _;
 
 use super::{
-    Id, IdError, Json, NetworkAsset, block::BlockId, int,
+    Id, IdError, Json, NetworkAsset, block::BlockId,
     market_candle_1h::MarketCandles1hExchangeAssetMapCached, schema::leg,
-    transaction::TransactionId, uint, wallet_index::WalletIndexId,
+    transaction::TransactionId, wallet_index::WalletIndexId,
 };
 
 /// A leg's id: under its transaction, `{transaction}.{index}`; a block
@@ -134,7 +134,7 @@ pub(crate) struct Leg {
     pub(crate) total_sent_usd: Option<Decimal>,
 }
 
-/// Legs parsed from a JSON column (an array SQLite built).
+/// Legs parsed from a JSON column (an array the database built).
 impl From<Json<Vec<Leg>>> for Vec<Leg> {
     fn from(Json(legs): Json<Vec<Leg>>) -> Self {
         legs
@@ -190,7 +190,7 @@ impl TryFrom<(&BlockId, &Reward)> for Leg {
     type Error = error::Error;
 
     fn try_from((block, reward): (&BlockId, &Reward)) -> error::Result<Self> {
-        let index = int(reward.index)?;
+        let index = i64::try_from(reward.index)?;
         Ok(Self {
             id: LegId::Reward(block.as_ref(), index).id()?.into(),
             block: Some(block.clone()),
@@ -362,7 +362,7 @@ impl Leg {
         let coin = match (self.coin_txid, self.coin_index) {
             (Some(txid), Some(index)) => Some(Coin {
                 transaction: base::TransactionId::new(network.clone(), txid),
-                index: u32::try_from(uint(index)?)
+                index: u32::try_from(u64::try_from(index)?)
                     .wrap(error::Kind::Internal)
                     .context("a stored coin index is out of range")?,
             }),
@@ -522,8 +522,8 @@ pub(crate) mod db {
         index: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Movement>> {
-        // At most `?4` mined legs of wallet index `?1` below (position
-        // `?2`, seq `?3`) (`?2` NULL: from the latest), latest first: by
+        // At most `$4` mined legs of wallet index `$1` below (position
+        // `$2`, seq `$3`) (`$2` NULL: from the latest), latest first: by
         // (position, seq), the legs' order, as an adjustment takes the next
         // seq at a lower position; a reward or an adjustment has no
         // transaction, an adjustment no block.
@@ -579,34 +579,12 @@ pub(crate) mod db {
             #[diesel(sql_type = dsql::sql_types::Amount)]
             total_sent_usd: Decimal,
         }
-        // Where each wallet index of `?1` (a JSON list of ids) continues from
-        // at position `?2`: the highest seq it has ever kept (0: none) and the
-        // totals of its last mined leg (or adjustment) at or below `?2`
+        // Where each wallet index of `$1` (a JSON list of ids) continues from
+        // at position `$2`: the highest seq it has ever kept (0: none) and the
+        // totals of its last mined leg (or adjustment) at or below `$2`
         // (`last`; '0': none, or USD totals of a leg kept before they were).
-        let rows: Vec<Row> = diesel::sql_query(dsql::choose!(
-            [sqlite] => "
-            SELECT
-                i.value AS id,
-                (
-                    SELECT COALESCE(MAX(seq), 0)
-                    FROM leg
-                    WHERE wallet_index_id = i.value
-                ) AS seq,
-                COALESCE(last.total, '0') AS total,
-                COALESCE(last.total_received, '0') AS total_received,
-                COALESCE(last.total_sent, '0') AS total_sent,
-                COALESCE(last.total_received_usd, '0') AS total_received_usd,
-                COALESCE(last.total_sent_usd, '0') AS total_sent_usd
-            FROM json_each(?1) i
-            LEFT JOIN leg last ON last.id = (
-                SELECT l.id
-                FROM leg l
-                WHERE l.wallet_index_id = i.value
-                  AND l.position <= ?2
-                ORDER BY l.position DESC, l.seq DESC
-                LIMIT 1
-            )",
-            [pg] => "
+        let rows: Vec<Row> = diesel::sql_query(
+            "
             SELECT
                 i.value AS id,
                 (
@@ -628,7 +606,7 @@ pub(crate) mod db {
                 ORDER BY l.position DESC, l.seq DESC
                 LIMIT 1
             )",
-        ))
+        )
         .bind::<Text, _>(serde_json::to_string(indexes).wrap(error::Kind::Internal)?)
         .bind::<BigInt, _>(position)
         .load(conn)
@@ -916,7 +894,7 @@ pub(crate) mod db {
             .await?;
         rows.into_iter()
             .map(|(leg, height)| {
-                let height = uint(height)?;
+                let height = u64::try_from(height)?;
                 match leg.leg()? {
                     base::Leg::Received {
                         address,

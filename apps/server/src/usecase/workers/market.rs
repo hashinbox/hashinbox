@@ -27,7 +27,7 @@ use crate::{
     db::Db,
     events,
     models::{
-        NetworkAsset, int, market,
+        NetworkAsset, market,
         market::Quote,
         market_candle_1h::{self, MarketCandles1hExchangeAssetMapCached},
         network_asset,
@@ -80,7 +80,7 @@ impl Candles {
     ///
     /// When no connection is lent, or the read or the write fails.
     pub(crate) async fn tick(&self, now: u64) -> error::Result<()> {
-        let start = int(now / 1000 / 3600 * 3600)?;
+        let start = i64::try_from(now / 1000 / 3600 * 3600)?;
         let empty = self.candles.is_empty();
         let mut conn = self.db.conn().await?;
         let (assets, feeds, kept) = dsql::read(&mut conn, async |tx| {

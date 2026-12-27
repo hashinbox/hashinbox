@@ -1,4 +1,4 @@
-//! The server's `models` and stores (`usecase`) on SQLite temp files: the `base`
+//! The server's `models` and stores (`usecase`) on test databases: the `base`
 //! store contracts, and the balance read. Offline and
 //! deterministic.
 
@@ -102,9 +102,9 @@ async fn history(directory: &tempfile::TempDir, address: &Address) -> Vec<String
         #[diesel(sql_type = Text)]
         txid: String,
     }
-    dsql::sql_query(
+    diesel::sql_query(
         r#"SELECT t.txid FROM "transaction" t LEFT JOIN block b ON b.id = t.block
-        WHERE EXISTS (SELECT 1 FROM leg l WHERE l."transaction" = t.id AND l.address = ?)
+        WHERE EXISTS (SELECT 1 FROM leg l WHERE l."transaction" = t.id AND l.address = $1)
         ORDER BY t.block IS NULL, b.position, t."order", t.id"#,
     )
     .bind::<Text, _>(&address.value)
@@ -606,13 +606,13 @@ pub(super) async fn rows(
     use diesel::sql_types::Text;
     use dsql::prelude::RunQueryDsl as _;
     let mut connection = conn(directory).await;
-    let blocks = dsql::sql_query(r#"SELECT block FROM "transaction" WHERE txid = ?"#)
+    let blocks = diesel::sql_query(r#"SELECT block FROM "transaction" WHERE txid = $1"#)
         .bind::<Text, _>(txid)
         .load::<Row>(&mut connection)
         .await
         .unwrap();
     let legs =
-        dsql::sql_query(r#"SELECT block FROM leg WHERE "transaction" = ? ORDER BY leg_index"#)
+        diesel::sql_query(r#"SELECT block FROM leg WHERE "transaction" = $1 ORDER BY leg_index"#)
             .bind::<Text, _>(format!("bitcoin.regtest.{txid}"))
             .load::<Row>(&mut connection)
             .await
@@ -1276,8 +1276,8 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
             let network = super::support::scripted::network();
             // Set as read at `through`, not stepped: a step never moves
             // the confirmed position back.
-            let set = dsql::sql_query(
-                "INSERT INTO network_index (chain, network, tip, confirmed) VALUES (?, ?, ?, ?) \
+            let set = diesel::sql_query(
+                "INSERT INTO network_index (chain, network, tip, confirmed) VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (chain, network) DO UPDATE \
                  SET tip = excluded.tip, confirmed = excluded.confirmed",
             )
@@ -4102,58 +4102,38 @@ async fn plans(db: &Db, read: impl AsyncFnOnce(&mut dsql::Conn)) -> Vec<String> 
     steps
 }
 
-dsql::sqlite! {
-    /// SQLite's plan of `sql`.
-    async fn explain(conn: &mut dsql::Conn, sql: &str) -> Vec<String> {
-        use dsql::prelude::RunQueryDsl as _;
-        #[derive(diesel::QueryableByName)]
-        struct Step {
-            #[diesel(sql_type = diesel::sql_types::Text)]
-            detail: String,
-        }
-        let steps: Vec<Step> = diesel::sql_query(format!("EXPLAIN QUERY PLAN {sql}"))
-            .load(conn)
-            .await
-            .unwrap();
-        steps.into_iter().map(|step| step.detail).collect()
+/// Postgres' plan of `sql` for any parameters; a scan of a whole table
+/// or a sort is in it only when no index serves.
+async fn explain(conn: &mut dsql::Conn, sql: &str) -> Vec<String> {
+    use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
+    #[derive(diesel::QueryableByName)]
+    struct Step {
+        #[diesel(sql_type = diesel::sql_types::Text, column_name = "QUERY PLAN")]
+        line: String,
     }
+    let parameters = (1..).take_while(|n| sql.contains(&format!("${n}"))).count();
+    let nulls = match parameters {
+        0 => String::new(),
+        parameters => format!("({})", vec!["NULL"; parameters].join(", ")),
+    };
+    let prepare = format!(
+        "SET enable_seqscan = off; SET enable_sort = off; \
+         SET plan_cache_mode = force_generic_plan; PREPARE listed AS {sql}"
+    );
+    conn.batch_execute(&prepare).await.unwrap();
+    let steps: Vec<Step> = diesel::sql_query(format!("EXPLAIN (COSTS OFF) EXECUTE listed{nulls}"))
+        .load(conn)
+        .await
+        .unwrap();
+    conn.batch_execute("DEALLOCATE listed").await.unwrap();
+    steps.into_iter().map(|step| step.line).collect()
 }
 
-dsql::pg! {
-    /// Postgres' plan of `sql` for any parameters; a scan of a whole table
-    /// or a sort is in it only when no index serves.
-    async fn explain(conn: &mut dsql::Conn, sql: &str) -> Vec<String> {
-        use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
-        #[derive(diesel::QueryableByName)]
-        struct Step {
-            #[diesel(sql_type = diesel::sql_types::Text, column_name = "QUERY PLAN")]
-            line: String,
-        }
-        let parameters = (1..).take_while(|n| sql.contains(&format!("${n}"))).count();
-        let nulls = match parameters {
-            0 => String::new(),
-            parameters => format!("({})", vec!["NULL"; parameters].join(", ")),
-        };
-        let prepare = format!(
-            "SET enable_seqscan = off; SET enable_sort = off; \
-             SET plan_cache_mode = force_generic_plan; PREPARE listed AS {sql}"
-        );
-        conn.batch_execute(&prepare).await.unwrap();
-        let steps: Vec<Step> = diesel::sql_query(format!("EXPLAIN (COSTS OFF) EXECUTE listed{nulls}"))
-            .load(conn)
-            .await
-            .unwrap();
-        conn.batch_execute("DEALLOCATE listed").await.unwrap();
-        steps.into_iter().map(|step| step.line).collect()
-    }
-}
-
-/// Paged lists an index serves, on every backend: for a page of blocks, of
+/// Paged lists an index serves: for a page of blocks, of
 /// an index's legs, of a job's or a network's log, of a node's failures, of
 /// triggers or of users, the database neither scans a whole table nor
-/// sorts. Not here: the lists that sort on SQLite as well (transactions,
-/// jobs, a trigger's runs, a user's keys, the tags in use), and two an index
-/// does serve whose SQLite plan still says SCAN (wallets, the whole log).
+/// sorts. Not here: the lists that sort (transactions, jobs, a trigger's runs,
+/// a user's keys, the tags in use).
 #[tokio::test]
 async fn paged_lists_are_served_by_an_index() {
     use crate::models::{block, endpoint_failure, leg, log, trigger, user};
@@ -4165,10 +4145,7 @@ async fn paged_lists_are_served_by_an_index() {
     }
     let (_storage, db, _directory) = seeded().await;
     let network = network();
-    let unserved = dsql::choose!(
-        [sqlite] => ["SCAN ", "TEMP B-TREE"],
-        [pg] => ["Seq Scan", "Sort"],
-    );
+    let unserved = ["Seq Scan", "Sort"];
     macro_rules! served {
         ($list:literal, $read:expr) => {
             let steps = plans(&db, $read).await;

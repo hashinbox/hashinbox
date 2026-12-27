@@ -6,7 +6,7 @@ use error::ResultExt as _;
 use base::{BlockHeader, BlockStore, Blocks, Kept, Network};
 
 use super::Stores;
-use crate::models::{block, int};
+use crate::models::block;
 use crate::usecase::blocks;
 
 #[async_trait::async_trait]
@@ -62,7 +62,7 @@ impl BlockStore for Stores {
     }
 
     async fn delete(&self, network: &Network, from: u64) -> ::error::Result<()> {
-        let from = int(from)?;
+        let from = i64::try_from(from)?;
         dsql::with_conn(&self.db, async |c| {
             blocks::delete_from(c, network, from).await
         })

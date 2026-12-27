@@ -178,8 +178,7 @@ pub type After<A, B, X, Y> = dsl::Or<dsl::Gt<A, X>, dsl::And<dsl::Eq<A, X>, dsl:
 pub type Before<A, B, X, Y> = dsl::Or<dsl::Lt<A, X>, dsl::And<dsl::Eq<A, X>, dsl::Lt<B, Y>>>;
 
 /// The rows after key `(x, y)` in ascending `(a, b)` order:
-/// `a > x OR (a = x AND b > y)`, the tuple comparison `(a, b) > (x, y)`
-/// written so every backend runs it.
+/// `a > x OR (a = x AND b > y)`, the tuple comparison `(a, b) > (x, y)`.
 pub fn after<A, B, X, Y>(columns: (A, B), key: (X, Y)) -> After<A, B, X, Y>
 where
     A: ExpressionMethods + Clone,

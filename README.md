@@ -39,11 +39,15 @@ Needs Rust 1.91 or newer.
 ```bash
 git clone git@github.com:hashinbox/hashinbox.git
 cd hashinbox
+cargo run --locked --release -p hashinbox -- migration
 cargo run --locked --release -p hashinbox -- serve --bind 127.0.0.1:3000
 ```
 
-Open <http://127.0.0.1:3000/>. The first start creates `.data/hashinbox.db`, and the
-dashboard asks for the first account.
+Open <http://127.0.0.1:3000/>. `migration` creates the database, once; the dashboard asks for
+the first account.
+
+hashinbox runs its own Postgres, in `.data/postgres`; the first start downloads it and checks its
+SHA-256. To use yours: `--db postgres://user:password@host/database`.
 
 To skip that step, preset the first account with `HASHINBOX_CONFIG`, as inline JSON or the path
 of a JSON file:
@@ -56,47 +60,63 @@ HASHINBOX_CONFIG='{"root":{"email":"ops@shop.io","name":"Ops","password":"change
 ## Docker
 
 ```bash
+docker run --rm -v hashinbox:/data ghcr.io/hashinbox/hashinbox:latest migration   # once
 docker run -p 8080:8080 -v hashinbox:/data ghcr.io/hashinbox/hashinbox:latest
 ```
 
-All data lives in the database `/data/hashinbox.db`, inside the volume `hashinbox`. Keep the
-`-v hashinbox:/data`: without it, removing the container deletes the database, wallets and keys
-included. Back up the volume, not the container.
+The image runs its own Postgres, downloaded on the first start. All data lives in `/data/postgres`,
+inside the volume `hashinbox`. Keep the `-v hashinbox:/data`: without it, removing the container
+deletes the database, wallets and keys included. Back up the volume with the container stopped.
 
-That is `hashinbox-lite`, the SQLite build. The image also holds `hashinbox`, the Postgres build
-(Postgres 16 or newer); all data then lives in that database:
+With your own Postgres (16 or newer) all data lives there, and no volume is needed:
 
 ```bash
-docker run -p 8080:8080 --entrypoint hashinbox \
-  -e HASHINBOX_DB=postgres://user:password@host/database \
-  ghcr.io/hashinbox/hashinbox:latest serve --tls-terminated-upstream
+docker run --rm -e HASHINBOX_DB=postgres://user:password@host/database \
+  ghcr.io/hashinbox/hashinbox:latest migration   # once
+docker run -p 8080:8080 -e HASHINBOX_DB=postgres://user:password@host/database \
+  ghcr.io/hashinbox/hashinbox:latest
 ```
 
 ## Options
 
 Each flag of `serve` has an env fallback:
 
-- `--db` (`HASHINBOX_DB`): the database's URL, default `sqlite://.data/hashinbox.db` (a file in the
-  working directory's `.data`); image: `sqlite:///data/hashinbox.db` (three slashes: from the root).
-  A Postgres build (`--no-default-features --features pg`) takes a `postgres://` URL; with
-  `?sslmode=require` it connects only over TLS, the server's certificate checked against the
+- `--db` (`HASHINBOX_DB`): the Postgres database's URL, `postgres://user:password@host/database`
+  (16 or newer).
+  With `?embedded=folder` hashinbox runs that Postgres itself, kept in the folder; the URL's user,
+  password and database are created the first time. Default
+  `postgres://localhost/hashinbox?embedded=.data/postgres`; image: the same in `/data/postgres`.
+  One process at a time, not as root; macOS and Linux.
+  With `?sslmode=require` it connects only over TLS, the server's certificate checked against the
   system's roots. For a server whose certificate comes from a private CA (`UnknownIssuer`), set both
   `SSL_CERT_FILE=/path/to/ca.pem` and `SSL_CERT_DIR=/etc/ssl/certs`: the file alone replaces the
   system's roots, for node connections too.
+  The URL also sets the connection pool: `?max_size=8` (connections at most; default one
+  per CPU, 2 to 16) and `wait_timeout_ms` (for a free connection; default 5000).
 - `--bind` (`HASHINBOX_BIND`): default `127.0.0.1:8080`; image: `0.0.0.0:8080`, port 8080.
 - `--tls-terminated-upstream` (`HASHINBOX_TLS_TERMINATED_UPSTREAM`): allows a non-loopback bind;
   the image runs with it.
 - `--config` (`HASHINBOX_CONFIG`): the first-account preset; `--log-level` (`HASHINBOX_LOG_LEVEL`).
 - Image: volume `/data`, uid 10001; health check `GET /health`.
 
-`hashinbox migration` creates the schema in an empty database and exits; `serve` does that first
-too.
+`hashinbox migration` creates the schema and exits: run it once, before the first `serve`, which does
+not. On a database that has it, it fails and changes nothing.
 
 ## Develop
 
 ```bash
+cargo run -p hashinbox -- migration   # once: creates .data/postgres
 cargo run -p hashinbox -- serve       # the API on 127.0.0.1:8080
 cd apps/server/ui && npx vite         # the dashboard, proxying the API
+```
+
+The tests need a disposable Postgres:
+
+```bash
+docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=test postgres:18 -c max_connections=400
+export DSQL_TEST_DATABASE_URL=postgres://postgres:test@localhost/postgres
+export HASHINBOX_TEST_DATABASE_URL=$DSQL_TEST_DATABASE_URL
+cargo test --workspace
 ```
 
 Open <http://localhost:5173/>.
@@ -109,7 +129,7 @@ Open <http://localhost:5173/>.
 - [ ] Decouple API from workers and allow multiple workers
 - [ ] Introduce hashpay and payment forms 
 - [ ] Build frameworks specific extensions (Shopify, WooCommernce, Next.js)
-- [ ] Introduce postgres
+- [x] Introduce postgres
 - [ ] Introduce organizations
 - [ ] Introduce high-performance node proxy
 - [ ] Cloud version

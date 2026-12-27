@@ -1,11 +1,12 @@
-//! Persistence contracts on real connections, built separately for each backend.
-//!
-//! SQLite uses private temporary files. PG requires `DSQL_TEST_DATABASE_URL` to a
+//! Persistence contracts on real connections: `DSQL_TEST_DATABASE_URL` names a
 //! test database where the user may create schemas; each test owns a private
 //! schema, used by every connection it borrows. Cleanup is attempted after
 //! failures and panics; unconfirmed creation is reported for manual inspection.
 
-use std::{panic::AssertUnwindSafe, time::Duration};
+use std::{
+    panic::AssertUnwindSafe,
+    time::{Duration, Instant},
+};
 
 use decimal::Decimal;
 use diesel::{
@@ -13,7 +14,7 @@ use diesel::{
     result::Error,
     sql_types::{Nullable, Text},
 };
-use dsql::{Config, Conn, InsertAll as _, Pool, Pooled, prelude::*, sql_types::Amount};
+use dsql::{Conn, InsertAll as _, Pool, Pooled, prelude::*, sql_types::Amount};
 use futures_util::FutureExt as _;
 use tokio::{sync::oneshot, task::JoinSet};
 
@@ -52,21 +53,15 @@ struct AmountValue {
 #[derive(Clone)]
 struct Database {
     pool: Pool,
-    #[cfg(feature = "pg")]
     schema: String,
 }
 
 impl Database {
     async fn conn(&self) -> Pooled {
-        let conn = self.pool.conn().await.expect("test connection");
-        #[cfg(feature = "pg")]
-        let conn = {
-            let mut conn = conn;
-            conn.batch_execute(&format!("SET search_path TO \"{}\"", self.schema))
-                .await
-                .expect("connection uses its test schema");
-            conn
-        };
+        let mut conn = self.pool.conn().await.expect("test connection");
+        conn.batch_execute(&format!("SET search_path TO \"{}\"", self.schema))
+            .await
+            .expect("connection uses its test schema");
         conn
     }
 }
@@ -74,18 +69,20 @@ impl Database {
 /// One fixture for all connections in a test, with cleanup before any panic is
 /// resumed. Fixtures exercise this package, not the application's full schema.
 async fn database(size: usize, test: impl AsyncFnOnce(&Database) -> QueryResult<()>) {
+    database_with(&format!("max_size={size}"), test).await;
+}
+
+/// [`database`], its URL carrying `parameters`.
+async fn database_with(parameters: &str, test: impl AsyncFnOnce(&Database) -> QueryResult<()>) {
     let directory = tempfile::Builder::new()
         .prefix("dsql_")
         .tempdir()
         .expect("private test directory");
-    #[cfg(feature = "sqlite")]
-    let url = format!("sqlite://{}/test.db", directory.path().display());
-    #[cfg(feature = "pg")]
     let url = std::env::var("DSQL_TEST_DATABASE_URL")
         .expect("set DSQL_TEST_DATABASE_URL to a disposable PostgreSQL test database");
-    let url: dsql::Url = url.parse().expect("a URL");
+    let start = if url.contains('?') { '&' } else { '?' };
+    let url = dsql::Url::parse(&format!("{url}{start}{parameters}")).expect("a URL");
 
-    #[cfg(feature = "pg")]
     let schema = directory
         .path()
         .file_name()
@@ -93,26 +90,17 @@ async fn database(size: usize, test: impl AsyncFnOnce(&Database) -> QueryResult<
         .to_str()
         .expect("ASCII test directory")
         .to_owned();
-    #[cfg(feature = "pg")]
-    let admin_pool = Pool::open(Config::new(url.clone())).expect("admin pool");
-    #[cfg(feature = "pg")]
+    let admin_pool = Pool::from_url(url.clone()).await.expect("admin pool");
     let mut admin = admin_pool.conn().await.expect("admin connection");
-    let mut config = Config::new(url);
-    config.max_size = size;
     let db = Database {
-        pool: Pool::open(config).expect("test pool"),
-        #[cfg(feature = "pg")]
+        pool: Pool::from_url(url).await.expect("test pool"),
         schema,
     };
-    #[cfg(feature = "pg")]
     let create_sql = format!("CREATE SCHEMA \"{}\"", db.schema);
     // Keep CREATE alive if the test deadline cancels its waiter before the reply.
-    #[cfg(feature = "pg")]
     let mut create_schema = Box::pin(admin.batch_execute(&create_sql));
-    #[cfg(feature = "pg")]
     let mut created_schema = None;
     let run = async {
-        #[cfg(feature = "pg")]
         {
             let result = create_schema.as_mut().await;
             created_schema = Some(result.is_ok());
@@ -129,17 +117,14 @@ async fn database(size: usize, test: impl AsyncFnOnce(&Database) -> QueryResult<
              INSERT INTO entries (id, number) VALUES (1, 10);",
         )
         .await?;
-        #[cfg(feature = "sqlite")]
-        conn.batch_execute("CREATE TABLE amounts (id BIGINT PRIMARY KEY, amount MONETARY_TEXT)")
-            .await?;
-        #[cfg(feature = "pg")]
         {
             conn.batch_execute(
                 "CREATE DOMAIN monetary AS numeric;
+                 CREATE AGGREGATE SUM_DECIMAL(numeric)
+                     (SFUNC = numeric_add, STYPE = numeric, INITCOND = '0');
                  CREATE TABLE amounts (id BIGINT PRIMARY KEY, amount monetary)",
             )
             .await?;
-            conn.batch_execute(dsql::PG_SUM_DECIMAL).await?;
         }
         drop(conn);
         test(&db).await
@@ -148,12 +133,9 @@ async fn database(size: usize, test: impl AsyncFnOnce(&Database) -> QueryResult<
     let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(15), run))
         .catch_unwind()
         .await;
-    #[cfg(feature = "pg")]
     let schema = db.schema.clone();
     drop(db);
-    #[cfg(feature = "pg")]
     let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    #[cfg(feature = "pg")]
     let created_schema = match created_schema {
         Some(created) => created,
         None => match tokio::time::timeout_at(cleanup_deadline, create_schema.as_mut()).await {
@@ -161,9 +143,7 @@ async fn database(size: usize, test: impl AsyncFnOnce(&Database) -> QueryResult<
             result => panic!("CREATE SCHEMA {schema} is unconfirmed; possible orphan: {result:?}"),
         },
     };
-    #[cfg(feature = "pg")]
     drop(create_schema);
-    #[cfg(feature = "pg")]
     if created_schema {
         let cleanup = format!("cleanup of schema {schema}; inspect for a possible orphan");
         tokio::time::timeout_at(
@@ -198,7 +178,7 @@ async fn set_number(conn: &mut Conn, value: i64) -> QueryResult<()> {
 }
 
 #[tokio::test]
-async fn a_raw_query_binds_placeholders_in_order_or_by_number() {
+async fn a_raw_query_binds_placeholders_by_number() {
     #[derive(diesel::QueryableByName)]
     struct Pair {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -209,39 +189,15 @@ async fn a_raw_query_binds_placeholders_in_order_or_by_number() {
     database(1, async |db| {
         let mut conn = db.conn().await;
         for (sql, pair) in [
-            ("SELECT ? AS first, ? AS second", (7, 9)),
-            ("SELECT ?2 AS first, ?1 + ?1 AS second", (9, 14)),
+            ("SELECT $1 AS first, $2 AS second", (7, 9)),
+            ("SELECT $2 AS first, $1 + $1 AS second", (9, 14)),
         ] {
-            let row: Pair = dsql::sql_query(sql)
+            let row: Pair = diesel::sql_query(sql)
                 .bind::<diesel::sql_types::BigInt, _>(7)
                 .bind::<diesel::sql_types::BigInt, _>(9)
                 .get_result(&mut conn)
                 .await?;
             assert_eq!((row.first, row.second), pair);
-        }
-        Ok(())
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_database_is_empty_until_it_holds_a_table() {
-    database(1, async |db| {
-        let mut conn = db.conn().await;
-        assert!(!dsql::empty(&mut conn).await?);
-        conn.batch_execute("DROP TABLE entries; DROP TABLE amounts")
-            .await?;
-        assert!(dsql::empty(&mut conn).await?);
-        // An extension's views are not the application's. Rolled back: the
-        // extension is the whole database's.
-        dsql::pg! {
-            let added = dsql::begin(&mut conn, async |tx| {
-                tx.batch_execute("CREATE EXTENSION pg_stat_statements").await?;
-                assert!(dsql::empty(tx).await?);
-                Err::<(), _>(Error::RollbackTransaction)
-            })
-            .await;
-            assert!(matches!(added, Err(Error::RollbackTransaction)));
         }
         Ok(())
     })
@@ -294,7 +250,6 @@ async fn nested_calls_belong_to_the_outer_transaction() {
     database(2, async |db| {
         let mut conn = db.conn().await;
         let mut observer = db.conn().await;
-        #[cfg(feature = "pg")]
         conn.batch_execute("SET default_transaction_isolation TO 'repeatable read'")
             .await?;
         let result = dsql::begin(&mut conn, async |tx| {
@@ -308,7 +263,6 @@ async fn nested_calls_belong_to_the_outer_transaction() {
             dsql::read(tx, async |tx| {
                 assert!(dsql::in_transaction(tx)?);
                 assert_eq!(number(tx).await?, 20);
-                #[cfg(feature = "pg")]
                 {
                     #[derive(QueryableByName)]
                     struct Isolation {
@@ -450,14 +404,11 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
         let mut conn = db.conn().await;
         let oversized = format!("1{}", "0".repeat(Decimal::MAX_LEN));
         for value in ["NaN", "Infinity", "-Infinity", &oversized] {
-            let result = diesel::sql_query(dsql::choose!(
-                [sqlite] => "SELECT ?1 AS amount",
-                [pg] => "SELECT CAST($1 AS monetary) AS amount",
-            ))
-            .bind::<Text, _>(value)
-            .get_result::<AmountValue>(&mut conn)
-            .await
-            .map(|row| row.amount);
+            let result = diesel::sql_query("SELECT CAST($1 AS monetary) AS amount")
+                .bind::<Text, _>(value)
+                .get_result::<AmountValue>(&mut conn)
+                .await
+                .map(|row| row.amount);
             assert!(
                 matches!(result, Err(Error::DeserializationError(_))),
                 "must reject {value}, got {result:?}"
@@ -468,9 +419,8 @@ async fn invalid_or_oversized_database_amounts_fail_to_decode() {
     .await;
 }
 
-#[cfg(feature = "pg")]
 #[tokio::test]
-async fn top_level_pg_reads_reject_writes() {
+async fn top_level_reads_reject_writes() {
     database(1, async |db| {
         let mut conn = db.conn().await;
         let result = dsql::read(&mut conn, async |tx| set_number(tx, 90).await).await;
@@ -483,6 +433,25 @@ async fn top_level_pg_reads_reject_writes() {
         ));
         assert!(!dsql::in_transaction(&mut conn)?);
         assert_eq!(number(&mut conn).await?, 10);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_free_connection_is_waited_for_as_long_as_the_url_says() {
+    database_with("max_size=1&wait_timeout_ms=300", async |db| {
+        let held = db.conn().await;
+        let asked = Instant::now();
+        let error = db.pool.conn().await.err().expect("none is free");
+        assert_eq!(error.kind, error::Kind::Unavailable);
+        let waited = asked.elapsed();
+        assert!(
+            (Duration::from_millis(250)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        drop(held);
+        let _again = db.pool.conn().await.expect("given back");
         Ok(())
     })
     .await;

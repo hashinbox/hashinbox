@@ -61,7 +61,7 @@ pub(crate) mod db {
     };
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    use crate::models::{int, schema::network_index};
+    use crate::models::schema::network_index;
 
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
     /// made by the first. `tip` and `confirmed` only move forward, unless the
@@ -81,11 +81,14 @@ pub(crate) mod db {
         use diesel::dsl::case_when;
         use network_index::{blocks, checked_at, confirmed, failures, indexed, reorgs, tip};
 
-        let position = |value: Option<u64>| value.map(int).transpose();
-        let (new_tip, new_confirmed) = (int(step.tip)?, int(step.confirmed)?);
+        let position = |value: Option<u64>| value.map(i64::try_from).transpose();
+        let (new_tip, new_confirmed) = (i64::try_from(step.tip)?, i64::try_from(step.confirmed)?);
         let (new_indexed, new_checked_at) = (position(step.indexed)?, position(step.checked_at)?);
-        let (new_blocks, new_reorgs, new_failures) =
-            (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
+        let (new_blocks, new_reorgs, new_failures) = (
+            i64::try_from(step.blocks)?,
+            i64::try_from(step.reorgs)?,
+            i64::try_from(step.failures)?,
+        );
         let reorged = || (new_reorgs > 0).into_sql::<Bool>();
         let known = new_indexed.into_sql::<Nullable<BigInt>>();
         diesel::insert_into(network_index::table)
