@@ -1,4 +1,5 @@
-//! The index job: one per `enabled` network, never finished. Each run
+//! The index job: one per `enabled` network of an organization, never
+//! finished. Each run
 //! steps the network's indexer (`base::Indexer::next`), writes each step to
 //! its `network_index` row, made by the first step that knows the tip (tip,
 //! confirmed position `tip - confirmations`, last kept block, and what the
@@ -18,7 +19,7 @@
 //! same balances.
 //!
 //! Its `before` enqueues one per indexed network when its queue starts,
-//! unique per network: a repeat is a duplicate. Its topic (`index:chain:network`) conflicts with
+//! unique per network: a repeat is a duplicate. Its topic (`org.index:chain:network`) conflicts with
 //! nothing else: indexing runs beside triggers and broadcasts; each of them
 //! reads or writes in one transaction.
 
@@ -37,8 +38,8 @@ use tracing::Instrument as _;
 use super::{FOREVER, trigger::Round};
 use crate::{
     db::Db,
-    models,
-    usecase::{Served as _, network_span, tasks::Queue},
+    models::{self, network, organization::OrgId},
+    usecase::{Containers, Served as _, network_span, tasks::Queue},
 };
 
 /// The job kind.
@@ -55,23 +56,24 @@ const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// is retried, the step's timeout its reason.
 const STEP: Duration = Duration::from_secs(60);
 
-/// The network an index job steps.
+/// The network an index job steps, and whose.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Target {
+    pub(crate) org: OrgId,
     pub(crate) chain: String,
     pub(crate) network: String,
 }
 
-impl From<&Network> for Target {
-    fn from(network: &Network) -> Self {
+impl Target {
+    /// `network` of `org`.
+    pub(crate) fn new(org: OrgId, network: &Network) -> Self {
         Self {
+            org,
             chain: network.chain.as_str().to_owned(),
             network: network.name.clone(),
         }
     }
-}
 
-impl Target {
     /// Its network.
     pub(crate) fn network(&self) -> Network {
         Network::new(Chain::new(&self.chain), &self.network)
@@ -81,52 +83,23 @@ impl Target {
     pub(crate) fn segment(&self) -> String {
         format!("{}:{}", self.chain, self.network)
     }
-
-    /// Every `enabled` network: those the server indexes.
-    ///
-    /// # Errors
-    /// The read, as a store failure.
-    pub(crate) async fn indexed(db: &Db) -> Result<Vec<Self>, StoreError> {
-        let rows = dsql::with_conn(db, models::network::db::find_all).await?;
-
-        let indexed = rows.iter().filter(|network| network.enabled);
-        Ok(indexed.map(|network| Self::from(&network.key())).collect())
-    }
-
-    /// Enqueues `W`'s job of every indexed network in `store`.
-    ///
-    /// # Errors
-    /// The read or an enqueue.
-    pub(crate) async fn enqueue_each<W: Worker<Input = Self>>(
-        db: &Db,
-        store: &dyn Store,
-    ) -> Result<(), StoreError> {
-        for target in Self::indexed(db).await? {
-            W::enqueue(store, &target).await?;
-        }
-        Ok(())
-    }
 }
 
 /// Steps every indexed network's indexer.
 pub(crate) struct Index {
-    container: Arc<base::Container<crate::usecase::Transport>>,
+    containers: Arc<Containers>,
     db: Db,
     queue: Queue,
     /// Each indexer's stats as last written: a step writes what grew since.
-    saved: Mutex<BTreeMap<Network, Stats>>,
+    saved: Mutex<BTreeMap<(OrgId, Network), Stats>>,
     /// The longest one step may take: [`STEP`].
     step: Duration,
 }
 
 impl Index {
-    pub(crate) fn new(
-        container: Arc<base::Container<crate::usecase::Transport>>,
-        db: Db,
-        queue: Queue,
-    ) -> Self {
+    pub(crate) fn new(containers: Arc<Containers>, db: Db, queue: Queue) -> Self {
         Self {
-            container,
+            containers,
             db,
             queue,
             saved: Mutex::default(),
@@ -157,9 +130,12 @@ impl Worker for Index {
     type Input = Target;
     type State = ();
 
-    /// `index:chain:network`: it conflicts with nothing else.
+    /// `org.index:chain:network`: it conflicts with nothing else.
     fn topic(target: &Target) -> Option<Topic> {
-        Topic::new([format!("index:{}", target.segment())])
+        Topic::new([
+            target.org.to_string(),
+            format!("index:{}", target.segment()),
+        ])
     }
 
     /// Up to [`STEPS`] steps of the indexer, each written to its
@@ -173,13 +149,17 @@ impl Worker for Index {
     /// goes on, the close's error the run's `reason`. The run is in its
     /// network's span; the executor logs it as `job.run`.
     async fn run(&self, cx: Context<'_, Target, ()>) -> Ack {
-        let span = network_span(&cx.input().network());
+        let span = network_span(&cx.input().org, &cx.input().network());
         self.steps(cx).instrument(span).await
     }
 
-    /// One job per indexed network.
+    /// One job per indexed network of every organization.
     async fn before(&self, store: &dyn Store) -> Result<(), StoreError> {
-        Target::enqueue_each::<Self>(&self.db, store).await
+        let enabled = dsql::with_conn(&self.db, network::db::find_enabled).await?;
+        for (org, network) in enabled {
+            Self::enqueue(store, &Target::new(org, &network)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -189,16 +169,21 @@ impl Index {
         let target = cx.input().clone();
         let network = target.network();
         let now = tasks::now();
-        let service = match self.container.service(&network) {
+        let container = match self.containers.get(&target.org).await {
+            Ok(container) => container,
+            Err(error) => return Ack::from(error),
+        };
+        let service = match container.service(&network) {
             Ok(service) => service,
             Err(error) => return Ack::Fail(format!("{error:#}")),
         };
         let (indexer, confirmations) = (service.indexer.clone(), service.confirmations);
         let later = now.saturating_add(millis(indexer.interval()));
         // No node to ask: the job stops; enabling a node queues it again.
-        if !self.container.has_node(&network) {
+        if !container.has_node(&network) {
             return Ack::Idle;
         }
+        let step_of = (target.org.clone(), network.clone());
         let mut closed = None;
         for _ in 0..STEPS {
             let Ok(next) = tokio::time::timeout(self.step, indexer.next()).await else {
@@ -206,7 +191,7 @@ impl Index {
                 return Ack::Retry(format!("an index step timed out after {seconds} s"));
             };
             let after = indexer.stats();
-            let before = self.saved().get(&network).cloned().unwrap_or_default();
+            let before = self.saved().get(&step_of).cloned().unwrap_or_default();
             if after.failures > before.failures {
                 closed.clone_from(&after.error);
             }
@@ -215,14 +200,14 @@ impl Index {
                 models::NetworkIndex::step(&before, &after, confirmations, tasks::now())
             {
                 let saved = dsql::with_conn(&self.db, async |c| {
-                    models::network_index::db::upsert(c, &network, &step).await
+                    models::network_index::db::upsert(c, &target.org, &network, &step).await
                 });
                 if let Err(error) = saved.await {
                     return Ack::from(error);
                 }
             }
             let tip = after.tip;
-            self.saved().insert(network.clone(), after);
+            self.saved().insert(step_of.clone(), after);
             match next {
                 // A step that reached the tip is at it too: on a chain that
                 // always has a new block, it is the only way there.
@@ -234,14 +219,14 @@ impl Index {
                     return Ack::Again(later, reason.or(closed));
                 }
                 // Its last node went during the step: stopped as above.
-                Err(_) if !self.container.has_node(&network) => return Ack::Idle,
+                Err(_) if !container.has_node(&network) => return Ack::Idle,
                 Err(error) => return Ack::from(error),
             }
         }
         Ack::Again(now, closed)
     }
 
-    fn saved(&self) -> std::sync::MutexGuard<'_, BTreeMap<Network, Stats>> {
+    fn saved(&self) -> std::sync::MutexGuard<'_, BTreeMap<(OrgId, Network), Stats>> {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

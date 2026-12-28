@@ -2,7 +2,9 @@
 //! belong to (its user, and its key when a key signed it). No table:
 //! every JWT is a session, HS256, issued by a user (the server signs
 //! it at login with the user's `session_secret`) or by a key (signed with
-//! its secret's text, `his/…`), told apart by its [`Client`].
+//! its secret's text, `his/…`), told apart by its [`Client`]. A user's names
+//! no organization: what it may do is read on every request, from the user
+//! and, on `/api/org`, from what they may do there. A key's is its organization's.
 //! `httpio::middleware::jwt` encodes it; `httpio`'s `JwtMiddleware` parses
 //! it and checks its times, `api::middleware::auth` its issuer's signature.
 
@@ -12,7 +14,8 @@ use httpio::middleware::jwt::{self, Parsed};
 use scope::Scopes;
 use serde::{Deserialize, Serialize};
 
-use super::{User, UserKey, user::UserId, user_key::UserKeyId};
+use super::{OrganizationUser, User, UserKey, user::UserId, user_key::UserKeyId};
+use crate::auth;
 
 /// How far in the future a session's `iat` may be: clock skew, seconds.
 pub(crate) const SKEW: i64 = 60;
@@ -98,7 +101,7 @@ impl fmt::Display for Client {
 pub(crate) enum Amr {
     /// The user's password.
     Pwd,
-    /// The instance's recovery passphrase (12 BIP39 words).
+    /// The user's recovery passphrase (12 BIP39 words).
     Passphrase,
     /// A two-factor (TOTP) code.
     Otp,
@@ -131,8 +134,9 @@ pub(crate) struct Claims {
     exp: i64,
     /// Its id ([`SessionId`]).
     jti: String,
-    /// What it may do, packed (`Scopes::pack`).
-    scopes: scope::Packed,
+    /// What it may do, packed (`Scopes::pack`); absent: all its issuer may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<scope::Packed>,
     /// How its login proved who it is; none for a key's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     amr: Vec<Amr>,
@@ -145,8 +149,8 @@ pub(crate) struct Claimed {
     pub(crate) client: Client,
     /// `sub`: logged, grants nothing.
     pub(crate) sub: Option<String>,
-    /// What it may do: the scopes that count.
-    pub(crate) scopes: Scopes,
+    /// The scopes it asked for; `None`: all its issuer holds, as they change.
+    pub(crate) scopes: Option<Scopes>,
     /// `iat`, Unix seconds.
     pub(crate) issued_at: i64,
     /// `exp`, Unix seconds.
@@ -165,7 +169,7 @@ impl Claimed {
         client: Client,
         id: SessionId,
         sub: Option<String>,
-        scopes: Scopes,
+        scopes: Option<Scopes>,
         now: i64,
         ttl: i64,
     ) -> Self {
@@ -191,7 +195,8 @@ impl Claimed {
         }
         let client = Client::parse(&claims.iss)?;
         let id = SessionId::parse(&claims.jti)?;
-        let scopes = Scopes::unpack(&claims.scopes).ok()?;
+        let scopes = claims.scopes.as_ref().map(Scopes::unpack);
+        let scopes = scopes.transpose().ok()?;
         Some(Self {
             client,
             sub: claims.sub.clone(),
@@ -212,7 +217,7 @@ impl Claimed {
             iat: self.issued_at,
             exp: self.expires_at,
             jti: self.id.to_string(),
-            scopes: self.scopes.pack(),
+            scopes: self.scopes.as_ref().map(Scopes::pack),
             amr: self.amr.clone(),
         };
         // HMAC takes any key, and the claims have no map with non-text
@@ -228,20 +233,53 @@ impl Claimed {
     }
 }
 
-/// A session: what its JWT claims, its user, and its key when a key
-/// signed it. A handler only sees one its issuer has checked
-/// (`api::middleware`).
+/// A session: what its JWT claims, its user, their row in the
+/// request's organization, and its key when a key signed it. A handler only
+/// sees one its issuer has checked (`api::middleware`).
 #[derive(Clone, Debug)]
 pub(crate) struct Session {
-    /// What it claims; its scopes expanded once checked.
+    /// What it claims.
     pub(crate) claims: Claimed,
+    /// What it may do on this request, expanded (`auth::DEPENDS`).
+    pub(crate) scopes: Scopes,
     /// The user: the session's, or its key's.
     pub(crate) user: User,
+    /// The user in the request's organization, when in it and not disabled
+    /// there; `None` outside `/api/org`.
+    pub(crate) org_user: Option<OrganizationUser>,
     /// The key that signed it, if a key did.
     pub(crate) key: Option<UserKey>,
 }
 
 impl Session {
+    /// The session of `claims`: `user`'s, `org_user` them in the request's
+    /// organization, signed by `key` if one did. It may do what the user
+    /// may, there and everywhere, of what the key and the claims allow.
+    fn new(
+        claims: Claimed,
+        user: User,
+        org_user: Option<OrganizationUser>,
+        key: Option<UserKey>,
+    ) -> Self {
+        let org_user = org_user.filter(|org_user| org_user.disabled_at.is_none());
+        let there = org_user.iter().flat_map(|org_user| org_user.scopes.iter());
+        let held: Scopes = user.scopes.iter().chain(there).cloned().collect();
+        let limits = [key.as_ref().map(|key| &key.scopes), claims.scopes.as_ref()];
+        let scopes = limits
+            .into_iter()
+            .flatten()
+            .fold(auth::expanded(&held), |held, limit| {
+                held.common(&auth::expanded(limit))
+            });
+        Self {
+            claims,
+            scopes,
+            user,
+            org_user,
+            key,
+        }
+    }
+
     /// What signs it: its key's secret, else its user's session secret.
     pub(crate) fn secret(&self) -> &[u8] {
         self.key
@@ -252,43 +290,73 @@ impl Session {
     }
 
     /// Whether it is still accepted at `now` (Unix ms): by its key, if any
-    /// (not revoked, scopes covered), and by its user (not disabled, not
-    /// ended since).
+    /// (not revoked, scopes covered, its user still in its organization),
+    /// and by its user (not disabled, not ended since).
     pub(crate) fn accepts(&self, now: i64) -> bool {
-        let key = self.key.as_ref();
-        key.is_none_or(|key| key.accepts(&self.claims, now)) && self.user.accepts(&self.claims, key)
+        let by_key = |key: &UserKey| self.org_user.is_some() && key.accepts(&self.claims, now);
+        self.key.as_ref().is_none_or(by_key) && self.user.accepts(&self.claims)
+    }
+
+    /// Whether it may act in the request's organization at all: its user is
+    /// in it, or holds something in every organization.
+    pub(crate) fn enters(&self) -> bool {
+        self.org_user.is_some() || self.user.enters_all()
     }
 }
 
 impl scope::Granted for Session {
-    /// The scopes that count: its claims'.
+    /// The scopes that count.
     fn scopes(&self) -> &Scopes {
-        &self.claims.scopes
+        &self.scopes
     }
 }
 
 /// The session claims name.
 pub(crate) mod db {
-    use dsql::Conn;
+    use diesel::{
+        BoolExpressionMethods as _, ExpressionMethods as _, JoinOnDsl as _,
+        NullableExpressionMethods as _, QueryDsl as _, SelectableHelper as _,
+    };
+    use dsql::{Conn, prelude::RunQueryDsl as _};
     use error::ResultExt as _;
 
     use super::{Claimed, Client, Session};
-    use crate::models::{user, user_key};
+    use crate::models::{
+        OrganizationUser, User,
+        organization::OrgId,
+        schema::{organization_user, users},
+        user_key,
+    };
 
-    /// The session `claims` name: with its user (`user/{id}`), or its key
-    /// and the key's user (`hip/…`); `None` unless kept.
-    pub(crate) async fn get(conn: &mut Conn, claims: Claimed) -> error::Result<Option<Session>> {
-        let found = match &claims.client {
-            Client::User(id) => user::db::get(conn, id)
+    /// The session `claims` name, in one read: with its user (`user/{id}`)
+    /// and their row in `org`, the request's organization if it has
+    /// one; or its key and the key's user (`hip/…`), in the key's
+    /// organization only. `None` unless kept.
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: Option<&OrgId>,
+        claims: Claimed,
+    ) -> error::Result<Option<Session>> {
+        let found = match (&claims.client, org) {
+            (Client::User(id), org) => {
+                let org_user = organization_user::user_id
+                    .eq(users::id)
+                    .and(organization_user::org_id.nullable().eq(org));
+                let user = users::table.find(id);
+                user.left_join(organization_user::table.on(org_user))
+                    .select((User::as_select(), Option::<OrganizationUser>::as_select()))
+                    .first::<(User, Option<OrganizationUser>)>(conn)
+                    .await
+                    .optional()?
+                    .map(|(user, org_user)| (user, org_user, None))
+            }
+            (Client::Key(id), Some(org)) => user_key::db::get_with_user(conn, org, id)
                 .await
                 .optional()?
-                .map(|user| (user, None)),
-            Client::Key(id) => user_key::db::get_with_user(conn, id)
-                .await
-                .optional()?
-                .map(|(key, user)| (user, Some(key))),
+                .map(|(key, user, org_user)| (user, Some(org_user), Some(key))),
+            (Client::Key(_), None) => None,
         };
-        Ok(found.map(|(user, key)| Session { claims, user, key }))
+        Ok(found.map(|(user, org_user, key)| Session::new(claims, user, org_user, key)))
     }
 }
 
@@ -336,14 +404,17 @@ mod tests {
             client.clone(),
             id(),
             None,
-            scopes("com.hashinbox.wallets:read"),
+            Some(scopes("com.hashinbox.org.wallets:read")),
             1000,
             60,
         );
         let jwt = session.to_jwt(b"secret");
         let decoded = claimed(&jwt).unwrap();
         assert_eq!(decoded.client, client);
-        assert_eq!(decoded.scopes, session.scopes.compress());
+        assert_eq!(
+            decoded.scopes,
+            Some(scopes("com.hashinbox.org.wallets:read"))
+        );
         assert_eq!((decoded.issued_at, decoded.expires_at), (1000, 1060));
         assert_eq!(decoded.id, session.id);
         assert!(decoded.amr.is_empty());
@@ -361,7 +432,14 @@ mod tests {
         let key = secret.reveal().as_bytes();
         let client = Client::Key("hip/abc".to_owned());
         let sub = Some("customer-1".to_owned());
-        let session = Claimed::new(client.clone(), id(), sub.clone(), scopes(""), 1000, 60);
+        let session = Claimed::new(
+            client.clone(),
+            id(),
+            sub.clone(),
+            Some(scopes("")),
+            1000,
+            60,
+        );
         let jwt = session.to_jwt(key);
         let decoded = claimed(&jwt).unwrap();
         assert_eq!((&decoded.client, &decoded.sub), (&client, &sub));
@@ -369,7 +447,7 @@ mod tests {
         let other = KeySecret::generate().unwrap();
         assert!(!jwt::verify(&jwt, other.reveal().as_bytes()));
         let year = 365 * 24 * 60 * 60;
-        let long = Claimed::new(client, id(), None, scopes(""), 1000, year);
+        let long = Claimed::new(client, id(), None, None, 1000, year);
         let decoded = claimed(&long.to_jwt(key)).unwrap();
         assert_eq!(decoded.expires_at, 1000 + year);
     }
@@ -407,7 +485,7 @@ mod tests {
                 Claimed {
                     client,
                     sub: sub.map(str::to_owned),
-                    scopes: scopes(text),
+                    scopes: Some(scopes(text)),
                     issued_at: 1_700_000_000,
                     expires_at: 1_700_000_000 + ttl,
                     id: SessionId::parse(jti).unwrap(),
@@ -439,14 +517,14 @@ mod tests {
             "sessions": [
                 key(
                     None,
-                    "com.hashinbox.wallets[ethereum.mainnet.0xabc]:read",
+                    "com.hashinbox.org.wallets[ethereum.mainnet.0xabc]:read",
                     900,
                     "7Hq2mX9pLr4TbN3k",
                 ),
                 key(
                     Some("customer-1"),
-                    "com.hashinbox.wallets[a,b%5D%20c%25d]:read com.hashinbox.triggers \
-                     com.hashinbox.wallets[é].tags:read other.thing 123.a:read",
+                    "com.hashinbox.org.wallets[a,b%5D%20c%25d]:read com.hashinbox.org.triggers \
+                     com.hashinbox.org.wallets[é].tags:read other.thing 123.a:read",
                     86_400,
                     "Ac8Fz2Pq9WxLm4Rt",
                 ),
@@ -459,7 +537,7 @@ mod tests {
                 "iat": user.issued_at,
                 "exp": user.expires_at,
                 "jti": "Us3rSess9nJt2Abc",
-                "scopes": user.scopes.compress().to_string(),
+                "scopes": scopes("com.hashinbox 123.a:read").compress().to_string(),
                 "amr": ["pwd", "otp"],
             },
         });
@@ -475,14 +553,7 @@ mod tests {
 
     #[test]
     fn invalidation_refuses_sessions_issued_in_its_second_or_before() {
-        let session = Claimed::new(
-            Client::User("u".to_owned()),
-            id(),
-            None,
-            scopes(""),
-            1000,
-            60,
-        );
+        let session = Claimed::new(Client::User("u".to_owned()), id(), None, None, 1000, 60);
         assert!(session.is_invalidated_by(Some(1_000_999)));
         assert!(session.is_invalidated_by(Some(1_001_000)));
         assert!(!session.is_invalidated_by(Some(999_999)));

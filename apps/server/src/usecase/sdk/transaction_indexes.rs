@@ -26,14 +26,14 @@ impl TransactionIndexStore for Stores {
     async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
         let index = index.index().await?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::insert(c, &index).await
+            transaction_index::db::insert(c, &self.org, &index).await
         })
         .await
     }
 
     async fn find_all(&self, network: &Network) -> ::error::Result<Vec<TransactionIndex>> {
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::find_all(c, network).await
+            transaction_index::db::find_all(c, &self.org, network).await
         })
         .await
     }
@@ -41,7 +41,7 @@ impl TransactionIndexStore for Stores {
     async fn move_start(&self, index: &TransactionIndex, start: u64) -> ::error::Result<()> {
         let id = id(index)?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::move_start(c, &id, start).await
+            transaction_index::db::move_start(c, &self.org, &id, start).await
         })
         .await
     }
@@ -54,7 +54,7 @@ impl TransactionIndexStore for Stores {
     ) -> ::error::Result<()> {
         let id = id(index)?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::update_state(c, &id, state, reason).await
+            transaction_index::db::update_state(c, &self.org, &id, state, reason).await
         })
         .await?;
         Ok(())
@@ -68,9 +68,10 @@ impl TransactionIndexStore for Stores {
             // Found: its outcome on its transaction row, as a block
             // read would leave it.
             if let Some(found) = confirmed.found {
-                transaction::db::update_mined(tx, &id, found, confirmed.reverted).await?;
+                transaction::db::update_mined(tx, &self.org, &id, found, confirmed.reverted)
+                    .await?;
             }
-            transaction_index::db::settle(tx, &id, confirmed).await
+            transaction_index::db::settle(tx, &self.org, &id, confirmed).await
         })
         .await
     }
@@ -81,10 +82,10 @@ impl TransactionIndexStore for Stores {
         let id = id(index)?;
         let mut conn = self.db.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            indexes::forget(tx, &[&id], Why::Jump).await?;
+            indexes::forget(tx, &self.org, &[&id], Why::Jump).await?;
             // Given up whether or not its transaction is pending; after it, as
             // a payment's own writes go, so the two never wait for each other.
-            transaction_index::db::give_up(tx, &[&id], Why::Jump.as_str()).await?;
+            transaction_index::db::give_up(tx, &self.org, &[&id], Why::Jump.as_str()).await?;
             Ok::<_, error::Error>(())
         })
         .await
@@ -93,7 +94,7 @@ impl TransactionIndexStore for Stores {
     async fn delete(&self, index: &TransactionIndex) -> ::error::Result<()> {
         let id = id(index)?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::delete(c, &id).await
+            transaction_index::db::delete(c, &self.org, &id).await
         })
         .await?;
         Ok(())
@@ -101,7 +102,7 @@ impl TransactionIndexStore for Stores {
 
     async fn find_sent(&self, sender: &Address) -> ::error::Result<Vec<base::Transaction>> {
         dsql::with_conn(&self.db, async |c| {
-            transaction::db::find_sent_by(c, sender).await
+            transaction::db::find_sent_by(c, &self.org, sender).await
         })
         .await?
         .into_iter()

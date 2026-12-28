@@ -60,7 +60,7 @@ def test_a_server_made_token_parses() -> None:
 
 
 def test_a_session_checks_its_scopes() -> None:
-    session = secret().issue("com.hashinbox.wallets[x]:read")
+    session = secret().issue("com.hashinbox.org.wallets[x]:read")
     assert session.can(WALLET_GET, {"id": "x"})
     assert not session.can(WALLET_GET, {"id": "y"})
     assert 0 < session.expires_at - session.issued_at <= 600

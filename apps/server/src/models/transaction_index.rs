@@ -9,6 +9,7 @@ use diesel::prelude::*;
 
 use super::{
     Block,
+    organization::OrgId,
     schema::{network_index, transaction_index, transactions},
     transaction::TransactionId,
     wallet_index::db::{code, state},
@@ -94,10 +95,15 @@ pub(crate) mod db {
     macro_rules! read {
         () => {
             transaction_index::table
-                .left_join(transactions::table.on(transactions::id.eq(transaction_index::id)))
                 .left_join(
-                    network_index::table.on(network_index::chain
-                        .eq(transaction_index::chain)
+                    transactions::table.on(transactions::org_id
+                        .eq(transaction_index::org_id)
+                        .and(transactions::id.eq(transaction_index::id))),
+                )
+                .left_join(
+                    network_index::table.on(network_index::org_id
+                        .eq(transaction_index::org_id)
+                        .and(network_index::chain.eq(transaction_index::chain))
                         .and(network_index::network.eq(transaction_index::network))),
                 )
                 .select((
@@ -115,10 +121,11 @@ pub(crate) mod db {
         };
     }
 
-    /// The rows of `network`.
+    /// The rows of `$org` on `$network`.
     macro_rules! of {
-        ($network:expr) => {
+        ($org:expr, $network:expr) => {
             transaction_index::table
+                .filter(transaction_index::org_id.eq($org))
                 .filter(transaction_index::chain.eq($network.chain.as_str()))
                 .filter(transaction_index::network.eq($network.name.as_str()))
         };
@@ -132,11 +139,13 @@ pub(crate) mod db {
     /// write fails.
     pub(crate) async fn insert(
         conn: &mut Conn,
+        org: &OrgId,
         index: &base::TransactionIndex,
     ) -> error::Result<()> {
         let transaction = &index.transaction;
         diesel::insert_into(transaction_index::table)
             .values((
+                transaction_index::org_id.eq(org),
                 transaction_index::id
                     .eq(TransactionId::new(&transaction.network, &transaction.id)?),
                 transaction_index::chain.eq(transaction.network.chain.as_str()),
@@ -161,9 +170,11 @@ pub(crate) mod db {
     /// When a read fails or a stored value does not decode.
     pub(crate) async fn find_all(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
     ) -> error::Result<Vec<base::TransactionIndex>> {
         read!()
+            .filter(transaction_index::org_id.eq(org))
             .filter(transaction_index::chain.eq(network.chain.as_str()))
             .filter(transaction_index::network.eq(&network.name))
             .order(transaction_index::id)
@@ -181,9 +192,11 @@ pub(crate) mod db {
     /// Not found unless kept; when a read fails or a stored value does not decode.
     pub(crate) async fn get(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
     ) -> error::Result<base::TransactionIndex> {
         read!()
+            .filter(transaction_index::org_id.eq(org))
             .filter(transaction_index::id.eq(id.as_ref()))
             .first::<TransactionIndex>(conn)
             .await?
@@ -195,9 +208,14 @@ pub(crate) mod db {
     /// indexed through its parent's position (any position from the
     /// parent's up to the block's), or unstarted with that parent below
     /// their start (none: the chain's first). How many.
-    pub(crate) async fn update_indexed_at(conn: &mut Conn, block: &Block) -> QueryResult<usize> {
+    pub(crate) async fn update_indexed_at(
+        conn: &mut Conn,
+        org: &OrgId,
+        block: &Block,
+    ) -> QueryResult<usize> {
         diesel::update(
             transaction_index::table
+                .filter(transaction_index::org_id.eq(org))
                 .filter(transaction_index::chain.eq(&block.chain))
                 .filter(transaction_index::network.eq(&block.network))
                 .filter(transaction_index::state.eq(code(IndexState::Indexing)))
@@ -224,11 +242,13 @@ pub(crate) mod db {
     /// not found reads on.
     pub(crate) async fn update_found_at(
         conn: &mut Conn,
+        org: &OrgId,
         block: &Block,
         ids: &[&str],
     ) -> QueryResult<BTreeSet<String>> {
         let found: Vec<String> = diesel::update(
             transaction_index::table
+                .filter(transaction_index::org_id.eq(org))
                 .filter(transaction_index::id.eq_any(ids))
                 .filter(transaction_index::indexed_at.eq(block.position))
                 .filter(transaction_index::found_at.is_null()),
@@ -245,10 +265,11 @@ pub(crate) mod db {
     /// (`MIN(indexed_at, to)`), or unset when `to` is below its start.
     pub(crate) async fn cap_indexed_at(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         to: i64,
     ) -> QueryResult<()> {
-        let above = of!(network).filter(transaction_index::indexed_at.gt(to));
+        let above = of!(org, network).filter(transaction_index::indexed_at.gt(to));
         diesel::update(above.filter(transaction_index::broadcasted_at.le(to)))
             .set(transaction_index::indexed_at.eq(to))
             .execute(conn)
@@ -264,10 +285,11 @@ pub(crate) mod db {
     /// reorg's): it reads on. How many.
     pub(crate) async fn update_unfound_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::update(of!(network).filter(transaction_index::found_at.ge(from)))
+        diesel::update(of!(org, network).filter(transaction_index::found_at.ge(from)))
             .set(transaction_index::found_at.eq(None::<i64>))
             .execute(conn)
             .await
@@ -280,12 +302,13 @@ pub(crate) mod db {
     /// When a value is out of range or the write fails.
     pub(crate) async fn move_start(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         start: u64,
     ) -> error::Result<()> {
         diesel::update(
             transaction_index::table
-                .find(id.as_ref())
+                .find((org, id.as_ref()))
                 .filter(transaction_index::indexed_at.is_null()),
         )
         .set(transaction_index::broadcasted_at.eq(i64::try_from(start)?))
@@ -297,11 +320,12 @@ pub(crate) mod db {
     /// Sets the state and reason of index `id`.
     pub(crate) async fn update_state(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         state: IndexState,
         reason: Option<&str>,
     ) -> QueryResult<usize> {
-        diesel::update(transaction_index::table.find(id.as_ref()))
+        diesel::update(transaction_index::table.find((org, id.as_ref())))
             .set((
                 transaction_index::state.eq(code(state)),
                 transaction_index::reason.eq(reason),
@@ -321,11 +345,12 @@ pub(crate) mod db {
     /// When a position is out of range or a write fails.
     pub(crate) async fn settle(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         confirmed: &Confirmed,
     ) -> error::Result<()> {
         let found = confirmed.found.map(i64::try_from).transpose()?;
-        diesel::update(transaction_index::table.find(id.as_ref()))
+        diesel::update(transaction_index::table.find((org, id.as_ref())))
             .set((
                 transaction_index::indexed_at.eq(i64::try_from(confirmed.position)?),
                 transaction_index::found_at.eq(found),
@@ -340,12 +365,14 @@ pub(crate) mod db {
     /// transactions were forgotten. One found stays found.
     pub(crate) async fn give_up(
         conn: &mut Conn,
+        org: &OrgId,
         ids: &[impl AsRef<str>],
         reason: &str,
     ) -> QueryResult<usize> {
         let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
         diesel::update(
             transaction_index::table
+                .filter(transaction_index::org_id.eq(org))
                 .filter(transaction_index::id.eq_any(ids))
                 .filter(transaction_index::found_at.is_null()),
         )
@@ -358,8 +385,12 @@ pub(crate) mod db {
     }
 
     /// Forgets index `id`; how many went (0 or 1).
-    pub(crate) async fn delete(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
-        diesel::delete(transaction_index::table.find(id.as_ref()))
+    pub(crate) async fn delete(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<usize> {
+        diesel::delete(transaction_index::table.find((org, id.as_ref())))
             .execute(conn)
             .await
     }

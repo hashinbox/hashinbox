@@ -30,7 +30,8 @@ class Session:
     # `sub`: a user's id, or who a key's session is for.
     subject: str | None
     # What it may do: unpacked, then expanded with `DEPENDS`, as the server
-    # checks it.
+    # checks it. Empty for a session that claims none: a login's, which may do
+    # what its user may (`GET /api/user`).
     scopes: Scopes
     # `iat`, Unix seconds.
     issued_at: int

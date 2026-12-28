@@ -165,6 +165,7 @@ pub(crate) mod db {
 
     use crate::models::{
         Endpoint, EndpointFailure, EndpointStats, Json, network_asset,
+        organization::OrgId,
         schema::{network as table, network_state},
     };
 
@@ -237,14 +238,15 @@ pub(crate) mod db {
         }
     }
 
-    /// Every network, in chain, then name, order.
+    /// Every network of `org`, in chain, then name, order.
     ///
     /// # Errors
     ///
     /// The read, or a row that does not check; the refusal never quotes the
     /// stored endpoints.
-    pub(crate) async fn find_all(conn: &mut Conn) -> error::Result<Vec<Network>> {
+    pub(crate) async fn find_all(conn: &mut Conn, org: &OrgId) -> error::Result<Vec<Network>> {
         let rows = network_state::table
+            .filter(network_state::org_id.eq(org))
             .select(Row::as_select())
             .order((network_state::chain, network_state::network))
             .load(conn)
@@ -252,13 +254,34 @@ pub(crate) mod db {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// `network`.
+    /// Every organization's `enabled` networks, each with its organization:
+    /// those the server indexes.
+    pub(crate) async fn find_enabled(conn: &mut Conn) -> QueryResult<Vec<(OrgId, base::Network)>> {
+        let rows: Vec<(OrgId, String, String)> = table::table
+            .filter(table::enabled)
+            .select((table::org_id, table::chain, table::name))
+            .order((table::org_id, table::chain, table::name))
+            .load(conn)
+            .await?;
+        let network = |chain, name| base::Network::new(base::Chain::new(chain), name);
+        Ok(rows
+            .into_iter()
+            .map(|(org, chain, name)| (org, network(chain, name)))
+            .collect())
+    }
+
+    /// `network` of `org`.
     ///
     /// # Errors
     ///
     /// Not found unless stored; the read, or a row that does not check.
-    pub(crate) async fn get(conn: &mut Conn, network: &base::Network) -> error::Result<Network> {
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: &OrgId,
+        network: &base::Network,
+    ) -> error::Result<Network> {
         let row = network_state::table
+            .filter(network_state::org_id.eq(org))
             .filter(network_state::chain.eq(network.chain.as_str()))
             .filter(network_state::network.eq(&network.name))
             .select(Row::as_select())
@@ -267,15 +290,20 @@ pub(crate) mod db {
         row.try_into()
     }
 
-    /// Keeps `network`'s row and its assets (its nodes, routes and index are
+    /// Keeps `network`'s row in `org` and its assets (its nodes, routes and index are
     /// not written); `false`: its chain and name are stored already.
     ///
     /// # Errors
     ///
     /// A value above the database's integer range, or the write.
-    pub(crate) async fn insert(conn: &mut Conn, network: &Network) -> error::Result<bool> {
+    pub(crate) async fn insert(
+        conn: &mut Conn,
+        org: &OrgId,
+        network: &Network,
+    ) -> error::Result<bool> {
         let added = diesel::insert_into(table::table)
             .values((
+                table::org_id.eq(org),
                 table::chain.eq(&network.chain),
                 table::name.eq(&network.network),
                 table::chain_id.eq(&network.chain_id),
@@ -297,7 +325,8 @@ pub(crate) mod db {
             )) => return Ok(false),
             added => added?,
         };
-        network_asset::db::insert(conn, &network.chain, &network.network, &network.assets).await?;
+        network_asset::db::insert(conn, org, &network.chain, &network.network, &network.assets)
+            .await?;
         Ok(true)
     }
 }

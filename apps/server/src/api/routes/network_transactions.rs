@@ -1,4 +1,4 @@
-//! `/v1/networks/{chain}/{network}/transactions`: a network's kept
+//! `/api/org/networks/{chain}/{network}/transactions`: a network's kept
 //! transactions, pending (the mempool as this server knows it) and mined.
 //! Only transactions of indexed addresses are kept.
 
@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::Error;
 
@@ -20,15 +20,23 @@ use crate::models::Session;
 use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
-    models::transaction::{self, Transaction},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{
+        organization::OrgId,
+        transaction::{self, Transaction},
+    },
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(list))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+    });
 }
 
-/// Query of `GET /v1/networks/{chain}/{network}/transactions`.
+/// Query of `GET /api/org/networks/{chain}/{network}/transactions`.
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct ListQuery {
@@ -37,7 +45,7 @@ struct ListQuery {
     pending: Option<bool>,
 }
 
-/// `GET /v1/networks/{chain}/{network}/transactions`: a page of transactions.
+/// `GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = NetworkTransactions)]
 struct ListResponse {
@@ -51,7 +59,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/transactions",
+    path = "/api/org/networks/{chain}/{network}/transactions",
     operation_id = "network_transactions_list",
     summary = "List a network's transactions, or only its pending ones",
     params(NetworkPath, ListQuery, IndexParams),
@@ -66,27 +74,32 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     query: Result<Query<ListQuery>, QueryRejection>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.transactions:read");
+    scope::require!(session, "com.hashinbox.org.networks.transactions:read");
     let Query(query) = query?;
     let Query(index) = index?;
     let page = index.page("transactions")?;
     let limit = page.limit;
     let network = path.network();
     // Not configured here: 404 (`unsupported`), not an empty page.
-    state.container.service(&network)?;
+    state.containers.get(&org).await?.service(&network)?;
     // Only the pending ones, oldest sent first; else pending and mined in
-    // live blocks, newest first.
+    // live blocks, newest first. One read: the page and whose its legs are
+    // agree.
     let transactions = dsql::with_conn(&state.db, async |c| {
-        if query.pending == Some(true) {
-            return transaction::db::find_pending_page(c, &network, page).await;
-        }
-        transaction::db::find_page(c, &network, page).await
+        dsql::read(c, async |tx| {
+            if query.pending == Some(true) {
+                return transaction::db::find_pending_page(tx, &org, &network, page).await;
+            }
+            transaction::db::find_page(tx, &org, &network, page).await
+        })
+        .await
     })
     .await?;
     Ok(Json(ListResponse {

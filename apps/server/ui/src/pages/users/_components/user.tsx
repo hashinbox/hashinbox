@@ -13,11 +13,10 @@ import { useState, type SubmitEvent } from 'react';
 import {
   ownUserUpdate,
   keysListOperation,
-  settingUpdateOperation,
   userUpdate,
   userUpdateOperation,
+  type OrgUser,
   type UpdateUserRequest,
-  type User,
   type UserRead,
 } from '@hashinbox/client';
 import { ApiError, api } from '@/api/client';
@@ -40,8 +39,6 @@ export interface Own {
   onLogout: (everywhere: boolean) => void;
   /** The server ended every session already (password changed, 2FA off). */
   onSignedOut: () => void;
-  /** A fresh session for this tab (the password changed). */
-  onSession: (token: string) => void;
 }
 
 /**
@@ -55,14 +52,13 @@ export function UserDetail({
   own,
 }: {
   me: UserRead;
-  user: User;
+  user: OrgUser;
   onChanged: () => void;
   own?: Own;
 }) {
   const updates = useCan(userUpdateOperation, { id: user.id });
   const manages = updates && user.id !== me.user.id;
   const readsKeys = useCan(keysListOperation);
-  const recovers = useCan(settingUpdateOperation);
   const disabled = user.disabled_at != null;
   const [password, setPassword] = useState(false);
   const [disabling, setDisabling] = useState(false);
@@ -130,13 +126,12 @@ export function UserDetail({
           {readsKeys && <Keys />}
           <TwoFactor state={me.two_factor} onChanged={onChanged} onSignedOut={own.onSignedOut} />
           <Sessions onLogout={own.onLogout} />
-          {recovers && <Recovery />}
+          <Recovery set={me.user.recovery} onChanged={onChanged} />
           <Password
             open={password}
             onClose={() => setPassword(false)}
-            onChanged={(token) => {
+            onChanged={() => {
               setPassword(false);
-              own.onSession(token);
               notify('Password changed: your other sessions are signed out.');
             }}
           />
@@ -154,7 +149,7 @@ export function UserDetail({
           update({ disabled: true }, `${user.name} disabled.`);
         }}
       >
-        The user, its keys and every session it issued are refused from the next request on.
+        The user and its keys are refused in this organization from the next request on.
       </Confirm>
     </Box>
   );
@@ -167,7 +162,7 @@ export function ChangeScopes({
   resources,
   onChanged,
 }: {
-  user: User;
+  user: OrgUser;
   held: string[];
   resources: Resources;
   onChanged: () => void;
@@ -202,7 +197,7 @@ export function ChangeScopes({
         </Button>
       </Stack>
       <Typography color="text.secondary" sx={{ fontSize: 13, mb: 2 }}>
-        Narrowing a user narrows its keys and sessions at once.
+        Narrowing a user here narrows its keys at once.
       </Typography>
       <Picker
         resources={resources}
@@ -215,8 +210,8 @@ export function ChangeScopes({
 }
 
 /**
- * The logged-in user's new password (`PUT /v1/user`); the server ends every
- * other session and answers this tab's new one.
+ * The logged-in user's new password (`PUT /api/user`); the server ends every
+ * other session and renews this one.
  */
 function Password({
   open,
@@ -225,7 +220,7 @@ function Password({
 }: {
   open: boolean;
   onClose: () => void;
-  onChanged: (token: string) => void;
+  onChanged: () => void;
 }) {
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
@@ -244,9 +239,9 @@ function Password({
     if (next !== repeat) return;
     setProblem(null);
     ownUserUpdate(api, { body: { password: next } })
-      .then((session) => {
+      .then(() => {
         close();
-        onChanged(session.token);
+        onChanged();
       })
       .catch((error: unknown) => setProblem(ApiError.wrap(error).message));
   };

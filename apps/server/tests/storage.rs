@@ -26,7 +26,11 @@ use super::support::{
     db::seeded,
     scripted::{Script, limited, network},
 };
-use crate::{db::Db, models::transaction_index::Why, usecase::sdk::Stores};
+use crate::{
+    db::Db,
+    models::{organization::OrgId, transaction_index::Why},
+    usecase::sdk::Stores,
+};
 
 /// The signed balance of `address` in `asset` over every live block, as the
 /// balance route reads it.
@@ -39,7 +43,13 @@ async fn balance(db: &Db, address: &Address, asset: &Asset) -> error::Result<Dec
         limit: 1,
     };
     let last = dsql::with_conn(db, async |c| {
-        crate::models::leg::db::find_page(c, &id, page).await
+        crate::models::leg::db::find_page(
+            c,
+            &crate::models::organization::OrgId::default_org(),
+            &id,
+            page,
+        )
+        .await
     })
     .await?;
     match last.first().and_then(|row| row.leg.total.clone()) {
@@ -70,7 +80,19 @@ fn empty(network: &Network, from: u64, to: u64, fork: u8) -> Blocks {
     )
 }
 
+/// Keeps the watch-only wallet of `address` in the default organization, as
+/// creating a wallet does before its first index: the store keeps an index
+/// only for a kept wallet.
+async fn keep_watched(storage: &Stores, address: &Address) {
+    let row = crate::models::Wallet::from_address(address).expect("a wallet row");
+    let mut conn = storage.db().conn().await.expect("a connection");
+    crate::models::wallet::db::insert(&mut conn, storage.org(), &row)
+        .await
+        .expect("the wallet kept");
+}
+
 pub(super) async fn watch(storage: &Stores, address: &Address, birthday: u64) {
+    keep_watched(storage, address).await;
     let index = WalletIndex {
         address: address.clone(),
         asset: native(&address.network),
@@ -509,10 +531,11 @@ async fn pending_transactions_are_kept_until_mined() {
     assert_eq!(rows(&directory, "p").await.0, [None]);
     let counts = async || {
         let mut conn = db.conn().await.unwrap();
-        let transactions = crate::models::transaction::db::count(&mut conn)
+        let rows = crate::models::Rows::Of(OrgId::default_org());
+        let transactions = crate::models::transaction::db::count(&mut conn, &rows)
             .await
             .unwrap();
-        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn)
+        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn, &rows)
             .await
             .unwrap();
         (transactions, addresses)
@@ -537,7 +560,7 @@ async fn pending_transactions_are_kept_until_mined() {
 #[tokio::test]
 async fn the_views_read_through_their_tables() {
     use crate::models::{
-        schema::{transaction_with_legs, trigger_run_with_jobs, wallet_index_with_balance},
+        schema::{trigger_run_with_jobs, wallet_index_with_balance},
         wallet_index::db::IndexRow,
     };
     use diesel::{QueryDsl as _, SelectableHelper as _};
@@ -567,10 +590,15 @@ async fn the_views_read_through_their_tables() {
         .await
         .unwrap();
     assert!(runs.is_empty());
-    let transactions: Vec<crate::models::transaction::Transaction> = transaction_with_legs::table
-        .load(&mut connection)
-        .await
-        .unwrap();
+    let page = Page {
+        after: None,
+        limit: 1,
+    };
+    let org = OrgId::default_org();
+    let transactions =
+        crate::models::transaction::db::find_page(&mut connection, &org, &network, page)
+            .await
+            .unwrap();
     assert_eq!(transactions[0].legs.len(), 1);
 }
 
@@ -580,15 +608,15 @@ async fn network_state_of_a_network_with_no_index_and_no_node() {
     use dsql::prelude::RunQueryDsl as _;
     let (_, db, directory) = seeded().await;
     diesel::sql_query(
-        "INSERT INTO network (chain, network, testnet, enabled, block_time_ms, confirmations)
-         VALUES ('bare', 'net', TRUE, TRUE, 1000, 1)",
+        "INSERT INTO network (org_id, chain, network, testnet, enabled, block_time_ms, confirmations)
+         VALUES ('default', 'bare', 'net', TRUE, TRUE, 1000, 1)",
     )
     .execute(&mut conn(&directory).await)
     .await
     .unwrap();
     let bare = Network::new(Chain::new("bare"), "net");
     let mut conn = db.conn().await.unwrap();
-    let found = crate::models::network::db::get(&mut conn, &bare).await;
+    let found = crate::models::network::db::get(&mut conn, &OrgId::default_org(), &bare).await;
     let network = found.expect("its row");
     assert!(network.enabled);
     assert!(network.index.is_none());
@@ -641,8 +669,13 @@ fn step(tip: u64, confirmed: u64) -> crate::models::NetworkIndex {
 /// The indexer row at `tip`, every block confirmed: what spend and expiry
 /// checks read.
 pub(super) async fn confirm(db: &Db, tip: u64) {
+    confirm_in(db, &OrgId::default_org(), tip).await;
+}
+
+/// [`confirm`] of `org`'s network.
+pub(super) async fn confirm_in(db: &Db, org: &OrgId, tip: u64) {
     let mut conn = db.conn().await.unwrap();
-    crate::models::network_index::db::upsert(&mut conn, &network(), &step(tip, tip))
+    crate::models::network_index::db::upsert(&mut conn, org, &network(), &step(tip, tip))
         .await
         .unwrap();
 }
@@ -652,7 +685,8 @@ pub(super) async fn record(db: &Db, transaction: &Transaction) {
     let mut conn = db.conn().await.unwrap();
     let mut pending = crate::models::transaction::Transaction::try_from(transaction).unwrap();
     dsql::begin(&mut conn, async |tx| {
-        crate::models::transaction::db::insert_pending(tx, &mut pending, 0).await
+        crate::models::transaction::db::insert_pending(tx, &OrgId::default_org(), &mut pending, 0)
+            .await
     })
     .await
     .unwrap();
@@ -707,7 +741,7 @@ pub(super) async fn forget(db: &Db, txid: &str, why: Why) -> usize {
     let id = format!("bitcoin.regtest.{txid}");
     let mut conn = db.conn().await.unwrap();
     dsql::begin(&mut conn, async |tx| {
-        crate::usecase::indexes::transaction::forget(tx, &[id], why).await
+        crate::usecase::indexes::transaction::forget(tx, &OrgId::default_org(), &[id], why).await
     })
     .await
     .unwrap()
@@ -896,9 +930,13 @@ async fn pending_legs_never_count() {
 pub(super) async fn keep(db: &Db, wallet: &dyn base::Wallet) {
     let row = crate::models::Wallet::try_from(wallet).expect("a wallet row");
     let mut conn = db.conn().await.expect("a connection");
-    crate::models::wallet::db::insert(&mut conn, &row)
-        .await
-        .expect("the wallet kept");
+    crate::models::wallet::db::insert(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &row,
+    )
+    .await
+    .expect("the wallet kept");
 }
 
 #[tokio::test]
@@ -910,12 +948,16 @@ async fn a_kept_key_signs_and_a_watched_address_does_not() {
     keep(&db, &keys.keyed("alice")).await;
     let watched = crate::models::Wallet::from_address(&address(&network, "bob")).unwrap();
     let mut conn = db.conn().await.unwrap();
-    crate::models::wallet::db::insert(&mut conn, &watched)
-        .await
-        .unwrap();
+    crate::models::wallet::db::insert(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &watched,
+    )
+    .await
+    .unwrap();
     let signer = async |name: &str| {
         let id = WalletId::of(&address(&network, name)).unwrap();
-        get_signer(&mut db.conn().await.unwrap(), &id).await
+        get_signer(&mut db.conn().await.unwrap(), &OrgId::default_org(), &id).await
     };
     let alice = signer("alice").await.unwrap().expect("alice signs");
     assert_eq!(alice.address, address(&network, "alice"));
@@ -1006,7 +1048,7 @@ async fn the_database_refuses_a_parent_that_is_not_stored() {
     let orphan = "INSERT INTO block (id, chain, network, position, height, hash, parent, \
                   parent_position, parent_hash) VALUES ('bitcoin.regtest.0109', 'bitcoin', \
                   'regtest', 1, 1, x'0109', 'bitcoin.regtest.0009', 0, x'0009');";
-    let orphan = super::support::db::blobs(orphan);
+    let orphan = super::support::db::rows("default", orphan);
     let error = connection.batch_execute(&orphan).await.unwrap_err();
     let refused = diesel::result::DatabaseErrorKind::ForeignKeyViolation;
     assert!(
@@ -1017,7 +1059,7 @@ async fn the_database_refuses_a_parent_that_is_not_stored() {
     let linked = "INSERT INTO block (id, chain, network, position, height, hash, parent, \
                   parent_position, parent_hash) VALUES ('bitcoin.regtest.0109', 'bitcoin', \
                   'regtest', 1, 1, x'0109', 'bitcoin.regtest.0000', 0, x'0000');";
-    let linked = super::support::db::blobs(linked);
+    let linked = super::support::db::rows("default", linked);
     connection.batch_execute(&linked).await.unwrap();
 }
 
@@ -1277,8 +1319,8 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
             // Set as read at `through`, not stepped: a step never moves
             // the confirmed position back.
             let set = diesel::sql_query(
-                "INSERT INTO network_index (chain, network, tip, confirmed) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (chain, network) DO UPDATE \
+                "INSERT INTO network_index (org_id, chain, network, tip, confirmed) VALUES ('default', $1, $2, $3, $4) \
+                 ON CONFLICT (org_id, chain, network) DO UPDATE \
                  SET tip = excluded.tip, confirmed = excluded.confirmed",
             )
             .bind::<diesel::sql_types::Text, _>(network.chain.as_str())
@@ -1292,7 +1334,8 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
                 after: None,
                 limit: 100,
             };
-            let found = crate::models::wallet::db::find_page(tx, wallets).await?;
+            let org = crate::models::organization::OrgId::default_org();
+            let found = crate::models::wallet::db::find_page(tx, &org, wallets).await?;
             let mut legs = Vec::new();
             for one in &found {
                 let id = &one.indexes["native"].id;
@@ -1300,7 +1343,7 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
                     after: None,
                     limit: 200,
                 };
-                legs.push(crate::models::leg::db::find_page(tx, id, page).await?);
+                legs.push(crate::models::leg::db::find_page(tx, &org, id, page).await?);
             }
             Ok::<_, error::Error>((found, legs))
         })
@@ -1358,9 +1401,15 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
     // the pending sends.
     let mut conn = db.conn().await.unwrap();
     let network = super::support::scripted::network();
-    let balances = crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &ids, tip)
-        .await
-        .unwrap();
+    let balances = crate::models::wallet_index::db::find_by_ids(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        &network,
+        &ids,
+        tip,
+    )
+    .await
+    .unwrap();
     for name in names {
         let id = format!("bitcoin.regtest.{name}.native");
         let last = balances[&id]
@@ -1458,9 +1507,15 @@ async fn running_totals_match_the_amounts_through_reorgs_and_sends() {
         let mut conn = db.conn().await.unwrap();
         let alice = ["bitcoin.regtest.alice.native".to_owned()];
         let network = super::support::scripted::network();
-        crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &alice, 1)
-            .await
-            .unwrap()["bitcoin.regtest.alice.native"]
+        crate::models::wallet_index::db::find_by_ids(
+            &mut conn,
+            &crate::models::organization::OrgId::default_org(),
+            &network,
+            &alice,
+            1,
+        )
+        .await
+        .unwrap()["bitcoin.regtest.alice.native"]
             .spendable()
             .unwrap()
     };
@@ -1530,9 +1585,9 @@ async fn running_totals_match_the_amounts_through_reorgs_and_sends() {
         .unwrap();
     totals_hold(&db, &directory, &names, 3).await;
     // A second writer of an index's step is refused: its seq is taken.
-    let taken = r#"INSERT INTO leg (id, block, "transaction", leg_index, kind, address, asset,
+    let taken = r#"INSERT INTO leg (org_id, id, block, "transaction", leg_index, kind, address, asset,
         amount, wallet_index_id, position, seq, total, total_received, total_sent)
-        SELECT 'bitcoin.regtest.dup.0', block, "transaction", 9, kind, address, asset, amount,
+        SELECT org_id, 'bitcoin.regtest.dup.0', block, "transaction", 9, kind, address, asset, amount,
           wallet_index_id, position, seq, total, total_received, total_sent
         FROM leg WHERE wallet_index_id = 'bitcoin.regtest.alice.native' LIMIT 1"#;
     let mut writer = conn(&directory).await;
@@ -1551,9 +1606,14 @@ async fn running_totals_match_the_amounts_through_reorgs_and_sends() {
         after: None,
         limit: 1,
     };
-    let last = crate::models::leg::db::find_page(&mut conn, "bitcoin.regtest.alice.native", page)
-        .await
-        .unwrap();
+    let last = crate::models::leg::db::find_page(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        "bitcoin.regtest.alice.native",
+        page,
+    )
+    .await
+    .unwrap();
     let leg = &last[0].leg;
     // In: 10 + 3 + 2 + 1; out: sends 4 + 2, fees 1 + 2.
     let totals = (leg.total_received.clone(), leg.total_sent.clone());
@@ -1602,6 +1662,7 @@ async fn two_pending_sends_of_one_index_land_in_the_totals() {
             let network = super::support::scripted::network();
             crate::models::wallet_index::db::find_by_ids(
                 &mut conn,
+                &crate::models::organization::OrgId::default_org(),
                 &network,
                 &[alice.to_owned()],
                 9,
@@ -1821,17 +1882,35 @@ async fn blocks_and_transactions_read_with_their_children() {
         fn first<K>(limit: i64) -> Page<K> {
             Page { after: None, limit }
         }
-        let block = block::db::find_page(tx, &network, first(10)).await?;
+        let block = block::db::find_page(tx, &OrgId::default_org(), &network, first(10)).await?;
         let id = block[0].id.clone();
         Ok::<_, error::Error>((
             block.clone(),
-            block::db::get_by_position(tx, &network, 0)
+            block::db::get_by_position(tx, &OrgId::default_org(), &network, 0)
                 .await
                 .optional()?,
-            transaction::db::find_by_block_page(tx, &id, first(100)).await?,
-            leg::db::find_page(tx, "bitcoin.regtest.alice.native", first(1)).await?,
-            transaction::db::find_pending_page(tx, &network, first(100)).await?,
-            transaction::db::get(tx, "bitcoin.regtest.b")
+            transaction::db::find_by_block_page(
+                tx,
+                &crate::models::organization::OrgId::default_org(),
+                &id,
+                first(100),
+            )
+            .await?,
+            leg::db::find_page(
+                tx,
+                &crate::models::organization::OrgId::default_org(),
+                "bitcoin.regtest.alice.native",
+                first(1),
+            )
+            .await?,
+            transaction::db::find_pending_page(
+                tx,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                first(100),
+            )
+            .await?,
+            transaction::db::get(tx, &OrgId::default_org(), "bitcoin.regtest.b")
                 .await
                 .optional()?,
         ))
@@ -1871,14 +1950,15 @@ async fn blocks_and_transactions_read_with_their_children() {
         list: &str,
     ) -> error::Result<Vec<String>> {
         use crate::models::transaction;
+        let org = crate::models::organization::OrgId::default_org();
         let mut txids = Vec::new();
         let mut after = None;
         loop {
             let page = Page { after, limit: 1 };
             let page = match list {
-                "pending" => transaction::db::find_pending_page(conn, network, page).await?,
-                "block" => transaction::db::find_by_block_page(conn, id, page).await?,
-                _ => transaction::db::find_page(conn, network, page).await?,
+                "pending" => transaction::db::find_pending_page(conn, &org, network, page).await?,
+                "block" => transaction::db::find_by_block_page(conn, &org, id, page).await?,
+                _ => transaction::db::find_page(conn, &org, network, page).await?,
             };
             txids.extend(page.iter().map(|t| t.txid.clone()));
             let Some(cursor) = page.cursor(1) else {
@@ -1890,12 +1970,14 @@ async fn blocks_and_transactions_read_with_their_children() {
     let (all, mempool, mined, below) = dsql::read(&mut conn, async |tx| {
         use crate::models::block;
         let network = super::support::scripted::network();
-        let id = block::db::get_by_position(tx, &network, 0).await?.id;
+        let id = block::db::get_by_position(tx, &OrgId::default_org(), &network, 0)
+            .await?
+            .id;
         let after = Page {
             after: Some(0),
             limit: 10,
         };
-        let below = block::db::find_page(tx, &network, after).await?;
+        let below = block::db::find_page(tx, &OrgId::default_org(), &network, after).await?;
         Ok::<_, error::Error>((
             walk(tx, &network, &id, "all").await?,
             walk(tx, &network, &id, "pending").await?,
@@ -1931,7 +2013,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
                 blocks: 1,
                 ..Default::default()
             };
-            upsert(tx, &network, &step).await?;
+            upsert(tx, &OrgId::default_org(), &network, &step).await?;
             rows.push(
                 network_index::table
                     .select((
@@ -1979,7 +2061,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
                 reorgs,
                 ..Default::default()
             };
-            upsert(tx, &network, &step).await?;
+            upsert(tx, &OrgId::default_org(), &network, &step).await?;
             rows.push(
                 network_index::table
                     .select((
@@ -2102,7 +2184,12 @@ async fn prunable(storage: &Stores, db: &Db) {
     let mut conn = db.conn().await.unwrap();
     dsql::begin(&mut conn, async |tx| {
         use dsql::prelude::SimpleAsyncConnection as _;
-        crate::models::wallet_index::db::delete(tx, "bitcoin.regtest.carol.native").await?;
+        crate::models::wallet_index::db::delete(
+            tx,
+            &crate::models::organization::OrgId::default_org(),
+            "bitcoin.regtest.carol.native",
+        )
+        .await?;
         tx.batch_execute("UPDATE network SET max_depth = 4").await
     })
     .await
@@ -2134,12 +2221,26 @@ async fn reads(
                 limit: 100,
             };
             indexes.push((
-                wallet_index::db::get_at_tip(tx, &id).await.optional()?,
-                serde_json::to_value(leg::db::find_page(tx, &id, page).await?)
-                    .wrap(error::Kind::Internal)?,
+                wallet_index::db::get_at_tip(
+                    tx,
+                    &crate::models::organization::OrgId::default_org(),
+                    &id,
+                )
+                .await
+                .optional()?,
+                serde_json::to_value(
+                    leg::db::find_page(
+                        tx,
+                        &crate::models::organization::OrgId::default_org(),
+                        &id,
+                        page,
+                    )
+                    .await?,
+                )
+                .wrap(error::Kind::Internal)?,
             ));
         }
-        let unspent = leg::db::find_unspent(tx, &network(), names).await?;
+        let unspent = leg::db::find_unspent(tx, &OrgId::default_org(), &network(), names).await?;
         Ok::<_, error::Error>((indexes, unspent))
     })
     .await
@@ -2150,10 +2251,12 @@ async fn reads(
 async fn prune(db: &Db) {
     let container = Arc::new(base::Container::new(Stores::storage(
         db.clone(),
+        OrgId::default_org(),
         Default::default(),
     )));
-    crate::usecase::workers::prune::Prune::new(db.clone(), container)
-        .blocks(&mut db.conn().await.unwrap())
+    let containers = super::support::scripted::running(db, &container);
+    crate::usecase::workers::prune::Prune::new(db.clone(), containers)
+        .blocks()
         .await
         .unwrap();
 }
@@ -2199,9 +2302,14 @@ async fn pruning_deletes_empty_blocks_and_reads_the_same() {
         .await
         .unwrap();
     let mut conn = db.conn().await.unwrap();
-    let deleted = crate::models::block::db::delete_unused_below(&mut conn, &other(), 10)
-        .await
-        .unwrap();
+    let deleted = crate::models::block::db::delete_unused_below(
+        &mut conn,
+        &OrgId::default_org(),
+        &other(),
+        10,
+    )
+    .await
+    .unwrap();
     assert_eq!(deleted, 3);
     assert_eq!(
         storage.find_last(&other()).await.unwrap(),
@@ -2234,7 +2342,13 @@ async fn a_reorg_deletes_its_blocks_with_their_facts() {
         amount: Decimal::from(1),
     }];
     index(&storage, &forked).await;
-    let legs = async || dsql::with_conn(&db, crate::models::leg::db::count).await;
+    let legs = async || {
+        let org = crate::models::organization::OrgId::default_org();
+        dsql::with_conn(&db, async |c| {
+            crate::models::leg::db::count(c, &crate::models::Rows::Of(org.clone())).await
+        })
+        .await
+    };
     assert_eq!(legs().await.unwrap(), 2, "r's leg and the reward");
 
     let mut chain = forked[..5].to_vec();
@@ -2340,6 +2454,7 @@ async fn a_watched_address_opens_at_its_balance_and_a_new_one_at_zero() {
 /// `storage`.
 pub(super) async fn watch_at(storage: &Stores, indexer: &Indexer, name: &str, from: u64) {
     let network = network();
+    keep_watched(storage, &address(&network, name)).await;
     let target = WalletIndexTarget::new(indexer.chain(), address(&network, name), native(&network));
     let target = target.with_birthday(Birthday::At(from));
     WalletIndexStore::insert(storage, &target).await.unwrap();
@@ -2414,6 +2529,7 @@ async fn a_depth_line_with_final_at_the_tip_reads_blocks_and_settles_only_far_be
         native(&network),
     );
     let target = target.with_birthday(Birthday::At(2)).with_settle(true);
+    keep_watched(&storage, &address(&network, "alice")).await;
     WalletIndexStore::insert(&storage, &target).await.unwrap();
     assert_eq!(
         progress(&storage).await,
@@ -3221,20 +3337,25 @@ async fn a_re_index_after_a_jump_starts_at_the_depth_line_without_the_old_coins(
     let network = network();
     jumped(&storage).await;
     let mut conn = db.conn().await.unwrap();
-    crate::models::wallet_index::db::delete(&mut conn, "bitcoin.regtest.alice.native")
-        .await
-        .unwrap();
+    crate::models::wallet_index::db::delete(
+        &mut conn,
+        &crate::models::organization::OrgId::default_org(),
+        "bitcoin.regtest.alice.native",
+    )
+    .await
+    .unwrap();
     // The scripted network, its tip read from the chain through 1,000.
     let chain = archived_chain(&network)[..=1_000].to_vec();
     let script = Script {
         chain: Some(Served::new(chain, FINALITY)),
         ..Script::default()
     };
-    let container = limited(&db, Arc::new(script), Some(100));
+    let container = limited(&db, &OrgId::default_org(), Arc::new(script), Some(100));
     let wallet = crate::models::wallet::WalletId::of(&address(&network, "alice")).unwrap();
     let create = async |start| {
         let start = Some(start);
-        crate::usecase::wallets::create_index(&container, &db, &wallet, "native", start).await
+        let org = crate::models::organization::OrgId::default_org();
+        crate::usecase::wallets::create_index(&container, &db, &org, &wallet, "native", start).await
     };
     let error = create(899).await.unwrap_err();
     assert!(error.message.contains("start at 900"), "{error:?}");
@@ -3678,12 +3799,17 @@ async fn our_send_in_a_reorged_block_goes_back_to_pending_and_is_found_again() {
             let mut conn = db.conn().await.unwrap();
             let alice = ["bitcoin.regtest.alice.native".to_owned()];
             let network = super::support::scripted::network();
-            let spendable =
-                crate::models::wallet_index::db::find_by_ids(&mut conn, &network, &alice, 0)
-                    .await
-                    .unwrap()["bitcoin.regtest.alice.native"]
-                    .spendable()
-                    .unwrap();
+            let spendable = crate::models::wallet_index::db::find_by_ids(
+                &mut conn,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                &alice,
+                0,
+            )
+            .await
+            .unwrap()["bitcoin.regtest.alice.native"]
+                .spendable()
+                .unwrap();
             (unspent, spendable)
         }
     };
@@ -3798,9 +3924,9 @@ async fn a_transaction_index_is_found_or_reverted_by_its_outcome() {
     index(&storage, &chain).await;
     let read = async |confirmed: u64| {
         let set = format!(
-            "INSERT INTO network_index (chain, network, tip, confirmed) \
-             VALUES ('bitcoin', 'regtest', {confirmed}, {confirmed}) \
-             ON CONFLICT (chain, network) DO UPDATE SET confirmed = excluded.confirmed"
+            "INSERT INTO network_index (org_id, chain, network, tip, confirmed) \
+             VALUES ('default', 'bitcoin', 'regtest', {confirmed}, {confirmed}) \
+             ON CONFLICT (org_id, chain, network) DO UPDATE SET confirmed = excluded.confirmed"
         );
         {
             use dsql::prelude::SimpleAsyncConnection as _;
@@ -3878,8 +4004,19 @@ async fn the_indexer_reads_a_transaction_index_on_past_its_expiry() {
         confirm(&db, confirmed).await;
         let mut conn = db.conn().await.unwrap();
         let height = dsql::read(&mut conn, async |tx| {
-            let confirmed = crate::models::network_index::db::get_confirmed(tx, &network).await?;
-            crate::models::block::db::get_height_at_or_below(tx, &network, confirmed).await
+            let confirmed = crate::models::network_index::db::get_confirmed(
+                tx,
+                &OrgId::default_org(),
+                &network,
+            )
+            .await?;
+            crate::models::block::db::get_height_at_or_below(
+                tx,
+                &OrgId::default_org(),
+                &network,
+                confirmed,
+            )
+            .await
         })
         .await
         .expect("a tip and a kept block");
@@ -3919,6 +4056,7 @@ async fn pruning_deletes_the_blocks_a_settled_transaction_index_reached() {
     let mut conn = db.conn().await.unwrap();
     let pruned = crate::models::block::db::delete_unused_below(
         &mut conn,
+        &OrgId::default_org(),
         &super::support::scripted::network(),
         20,
     )
@@ -4012,7 +4150,7 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
         ],
     );
     async {
-        let span = crate::usecase::network_span(&network);
+        let span = crate::usecase::network_span(&OrgId::default_org(), &network);
         let kept = BlockStore::insert(&storage, &blocks).instrument(span.clone());
         let kept = kept.await.unwrap();
         assert_eq!((kept.matched, kept.legs), (1, 1));
@@ -4131,12 +4269,16 @@ async fn explain(conn: &mut dsql::Conn, sql: &str) -> Vec<String> {
 
 /// Paged lists an index serves: for a page of blocks, of
 /// an index's legs, of a job's or a network's log, of a node's failures, of
-/// triggers or of users, the database neither scans a whole table nor
-/// sorts. Not here: the lists that sort (transactions, jobs, a trigger's runs,
-/// a user's keys, the tags in use).
+/// triggers, of an organization's users or of a user's keys, the database
+/// neither scans a whole table nor sorts; nor for a user's or key's
+/// session, a user's login and a user's organizations. Not here: the lists
+/// that sort (transactions, jobs, a trigger's runs, the tags in use).
 #[tokio::test]
 async fn paged_lists_are_served_by_an_index() {
-    use crate::models::{block, endpoint_failure, leg, log, trigger, user};
+    use crate::models::{
+        Client, block, endpoint_failure, leg, log, organization, organization_user, session,
+        trigger, user, user_key,
+    };
     fn after<K>(key: K) -> Page<K> {
         Page {
             after: Some(key),
@@ -4158,24 +4300,39 @@ async fn paged_lists_are_served_by_an_index() {
         };
     }
     served!("blocks", async |c| {
-        block::db::find_page(c, &network, after(5)).await.unwrap();
+        block::db::find_page(c, &OrgId::default_org(), &network, after(5))
+            .await
+            .unwrap();
     });
     served!("an index's legs", async |c| {
         let index = "bitcoin.regtest.alice.native";
-        leg::db::find_page(c, index, after((5, 2))).await.unwrap();
+        leg::db::find_page(c, &organization::OrgId::default_org(), index, after((5, 2)))
+            .await
+            .unwrap();
     });
-    served!("a job's log", async |c| {
-        let filter = log::LogFilter {
-            job_id: Some(1),
-            ..Default::default()
-        };
-        log::db::find_page(c, &filter, after(9)).await.unwrap();
-    });
-    served!("a network's log", async |c| {
-        let filter = log::LogFilter {
-            network: Some(network.clone()),
-            ..Default::default()
-        };
+    let theirs = organization::Rows::Of(OrgId::default_org());
+    for rows in [
+        &theirs,
+        &organization::Rows::Server,
+        &organization::Rows::All,
+    ] {
+        served!("a job's log", async |c| {
+            let filter = log::LogFilter {
+                job_id: Some(1),
+                ..log::LogFilter::of(rows.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+        served!("a network's log", async |c| {
+            let filter = log::LogFilter {
+                network: Some(network.clone()),
+                ..log::LogFilter::of(rows.clone())
+            };
+            log::db::find_page(c, &filter, after(9)).await.unwrap();
+        });
+    }
+    served!("an organization's log", async |c| {
+        let filter = log::LogFilter::of(theirs.clone());
         log::db::find_page(c, &filter, after(9)).await.unwrap();
     });
     served!("a node's failures", async |c| {
@@ -4184,11 +4341,44 @@ async fn paged_lists_are_served_by_an_index() {
             .unwrap();
     });
     served!("triggers", async |c| {
-        trigger::db::find_page(c, after("a".to_owned()))
+        let org = organization::OrgId::default_org();
+        trigger::db::find_page(c, &org, after("a".to_owned()))
             .await
             .unwrap();
     });
     served!("users", async |c| {
         user::db::find_page(c, after("a".to_owned())).await.unwrap();
+    });
+    served!("an organization's users", async |c| {
+        let org = organization::OrgId::default_org();
+        organization_user::db::find_page(c, &org, after("a".to_owned()))
+            .await
+            .unwrap();
+    });
+    served!("a user's login", async |c| {
+        drop(user::db::get_by_email(c, "a@example.com").await);
+    });
+    served!("a user's session", async |c| {
+        let org = organization::OrgId::default_org();
+        let client = Client::User("a".to_owned());
+        let id = session::SessionId::new().unwrap();
+        let claims = session::Claimed::new(client, id, None, None, 0, 1);
+        session::db::get(c, Some(&org), claims).await.unwrap();
+    });
+    served!("a user's organizations", async |c| {
+        organization_user::db::find_by_user(c, "a").await.unwrap();
+    });
+    served!("a user's keys", async |c| {
+        let org = organization::OrgId::default_org();
+        user_key::db::find_page(c, &org, "a", after("hip/a".to_owned()))
+            .await
+            .unwrap();
+    });
+    served!("a key's session", async |c| {
+        let org = organization::OrgId::default_org();
+        drop(user_key::db::get_with_user(c, &org, "hip/a").await);
+    });
+    served!("an organization", async |c| {
+        drop(organization::db::get(c, &organization::OrgId::default_org()).await);
     });
 }

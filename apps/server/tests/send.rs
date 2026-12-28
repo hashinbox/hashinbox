@@ -25,12 +25,14 @@ use super::{
     storage::{confirm, watch},
     support::{
         db::seeded,
-        scripted::{Script, container, network},
+        scripted::{Script, container, network, running},
     },
 };
 use crate::{
     db::Db,
-    models::{task_job, transaction, transaction::TransactionId, wallet_index},
+    models::{
+        organization::OrgId, task_job, transaction, transaction::TransactionId, wallet_index,
+    },
     usecase::workers::broadcast::{Broadcast, SendIntent},
     usecase::{sdk::Stores, tasks::Queue},
 };
@@ -71,6 +73,7 @@ impl Fixture {
         let mut jobs = Vec::new();
         for amount in amounts {
             let intent = SendIntent {
+                org: OrgId::default_org(),
                 chain: network().chain.to_string(),
                 network: network().name,
                 address: from.to_owned(),
@@ -86,7 +89,7 @@ impl Fixture {
             jobs.push(job);
         }
         let fixture = Self {
-            worker: Broadcast::new(container(&db, script.clone()), db.clone()),
+            worker: Broadcast::new(running(&db, &container(&db, script.clone())), db.clone()),
             db,
             queue,
             script,
@@ -132,7 +135,7 @@ impl Fixture {
     async fn recorded(&self, txid: &str) -> Option<Option<i64>> {
         let id = TransactionId::new(&network(), txid).expect("an id");
         let mut conn = self.db.conn().await.expect("a connection");
-        let kept = transaction::db::get(&mut conn, &id)
+        let kept = transaction::db::get(&mut conn, &OrgId::default_org(), &id)
             .await
             .optional()
             .expect("a read");
@@ -145,9 +148,16 @@ impl Fixture {
         let sender = base::Address::new(network(), "sender");
         let mut conn = self.db.conn().await.expect("a connection");
         let paused = base::IndexState::Paused;
-        wallet_index::db::update_state(&mut conn, &sender, Some("native"), paused, None)
-            .await
-            .expect("a write");
+        wallet_index::db::update_state(
+            &mut conn,
+            &OrgId::default_org(),
+            &sender,
+            Some("native"),
+            paused,
+            None,
+        )
+        .await
+        .expect("a write");
     }
 
     fn built(&self) -> u8 {
@@ -192,7 +202,7 @@ async fn a_transient_failure_counts_as_sent_and_its_check_sends_the_same_bytes()
     assert_eq!(fixture.sent(), [vec![1]]);
     let network = network();
     let first = run(&network, vec![block(&network, 0, 0, Vec::new())]);
-    let stores = Stores::new(fixture.db.clone(), Default::default());
+    let stores = Stores::new(fixture.db.clone(), OrgId::default_org(), Default::default());
     base::BlockStore::insert(&stores, &first)
         .await
         .expect("kept");

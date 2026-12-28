@@ -1,30 +1,28 @@
-//! `WalletIndexStore` on the `wallet_index` model; an index's wallet is kept
-//! with it (watch-only when its key is not kept). A settle and a restart
-//! write on the `leg`, `transaction` and `transaction_index` models too.
+//! `WalletIndexStore` on the `wallet_index` model; an index is kept for a
+//! wallet that is kept already. A settle and a restart write on the `leg`, `transaction` and
+//! `transaction_index` models too.
 
 use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
 
 use super::Stores;
 use crate::models::{
-    Leg, Wallet,
+    Leg,
     leg::{self, Legs},
     transaction,
     transaction_index::Why,
-    wallet, wallet_index,
+    wallet_index,
     wallet_index::WalletIndexId,
 };
 use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Stores {
-    /// The index first (the chain's reads), then one write: its wallet and
-    /// the index.
+    /// The index first (the chain's reads), then one write: the index, of a
+    /// wallet kept already (none: refused by its foreign key).
     async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> ::error::Result<()> {
         let index = index.index().await?;
-        let mut conn = self.db.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
-            wallet::db::insert(tx, &Wallet::from_address(&index.address)?).await?;
-            wallet_index::db::insert(tx, &index).await
+        dsql::with_conn(&self.db, async |c| {
+            wallet_index::db::insert(c, &self.org, &index).await
         })
         .await
     }
@@ -39,7 +37,7 @@ impl WalletIndexStore for Stores {
         // Above the database's range bounds nothing.
         let through = through.map(|through| i64::try_from(through).unwrap_or(i64::MAX));
         let next = dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::get_next(c, network, from, through).await
+            wallet_index::db::get_next(c, &self.org, network, from, through).await
         })
         .await?;
         Ok(next.map(u64::try_from).transpose()?)
@@ -47,7 +45,7 @@ impl WalletIndexStore for Stores {
 
     async fn find_all(&self, network: &Network) -> ::error::Result<Vec<WalletIndex>> {
         dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::find_all(c, network).await
+            wallet_index::db::find_all(c, &self.org, network).await
         })
         .await
     }
@@ -62,14 +60,14 @@ impl WalletIndexStore for Stores {
         let below = i64::try_from(below).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::find_behind(c, network, below, limit).await
+            wallet_index::db::find_behind(c, &self.org, network, below, limit).await
         })
         .await
     }
 
     async fn move_start(&self, index: &WalletIndex, start: u64) -> ::error::Result<()> {
         dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::move_start(c, index, start).await
+            wallet_index::db::move_start(c, &self.org, index, start).await
         })
         .await
     }
@@ -82,7 +80,7 @@ impl WalletIndexStore for Stores {
     ) -> ::error::Result<()> {
         let (address, asset) = (&index.address, Some(index.asset.id.as_str()));
         dsql::with_conn(&self.db, async |c| {
-            wallet_index::db::update_state(c, address, asset, state, reason).await
+            wallet_index::db::update_state(c, &self.org, address, asset, state, reason).await
         })
         .await?;
         Ok(())
@@ -91,23 +89,23 @@ impl WalletIndexStore for Stores {
     /// `false`; none when it would be zero), the index continuing from
     /// `S + 1`. Its pending sends stay: each one's transaction index settles
     /// itself. Once written, logged (`wallet asset position stored_total
-    /// chain_balance adjustment`) as `index.settle.unchanged` (debug) or,
-    /// when the balance was adjusted, `index.settle.adjusted` (warn).
+    /// chain_balance adjustment`) as `index.settle.unchanged` (debug) or, when the balance
+    /// was adjusted, `index.settle.adjusted` (warn).
     async fn settle(&self, index: &WalletIndex, holding: &Holding) -> ::error::Result<bool> {
         let mut conn = self.db.conn().await?;
         let settled = dsql::begin(&mut conn, async |tx| {
             let id = WalletIndexId::of(&index.address, &index.asset)?;
             let position = i64::try_from(holding.position)?;
-            let stored = leg::db::get_total(tx, &id, position).await?;
+            let stored = leg::db::get_total(tx, &self.org, &id, position).await?;
             let amount = &holding.amount - &stored;
             if amount != base::Decimal::zero() {
                 let adjustment = Leg::adjustment(position, &id, 0, &amount)?;
-                if leg::db::is_kept(tx, &adjustment.id).await? {
+                if leg::db::is_kept(tx, &self.org, &adjustment.id).await? {
                     return Ok::<_, error::Error>(None);
                 }
-                leg::db::append(tx, &mut Legs::from(vec![adjustment]), position).await?;
+                leg::db::append(tx, &self.org, &mut Legs::from(vec![adjustment]), position).await?;
             }
-            wallet_index::db::settle(tx, &id, position).await?;
+            wallet_index::db::settle(tx, &self.org, &id, position).await?;
             Ok(Some((stored, amount)))
         });
         let Some((stored_total, adjustment)) = settled.await? else {
@@ -139,11 +137,11 @@ impl WalletIndexStore for Stores {
         dsql::begin(&mut conn, async |tx| {
             let id = WalletIndexId::of(&index.address, &index.asset)?;
             if let Some(at) = index.progress.indexed_at {
-                wallets::write_off(tx, &id, at, birthday).await?;
+                wallets::write_off(tx, &self.org, &id, at, birthday).await?;
             }
-            wallet_index::db::restart(tx, &id, birthday).await?;
-            let sent = transaction::db::find_sent(tx, &id).await?;
-            transactions::forget(tx, &sent, Why::Jump).await?;
+            wallet_index::db::restart(tx, &self.org, &id, birthday).await?;
+            let sent = transaction::db::find_sent(tx, &self.org, &id).await?;
+            transactions::forget(tx, &self.org, &sent, Why::Jump).await?;
             Ok::<_, error::Error>(())
         })
         .await

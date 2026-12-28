@@ -15,17 +15,19 @@ use serde::{Deserialize, Serialize};
 use tasks::{Job, Worker as _};
 
 use crate::{
-    models::trigger::Amount,
+    models::{organization::OrgId, trigger::Amount},
     usecase::workers::broadcast::{Broadcast, SendIntent},
 };
 
-/// Every action a trigger of this server may call.
-pub(crate) fn registry() -> Registry<Job> {
-    Registry::new().add(Transfer)
+/// Every action a trigger of `org` may call.
+pub(crate) fn registry(org: OrgId) -> Registry<Job> {
+    Registry::new().add(Transfer { org })
 }
 
-/// `send`: moves funds, one broadcast job per payment.
-pub(crate) struct Transfer;
+/// `send`: moves funds of `org`, one broadcast job per payment.
+pub(crate) struct Transfer {
+    pub(crate) org: OrgId,
+}
 
 /// What `send` moves: `amount` of `asset` from the `source` wallet indexes
 /// to the `destination` addresses. At most one side may be many: many
@@ -139,6 +141,7 @@ impl Action<Job> for Transfer {
                 continue;
             };
             jobs.push(Broadcast::job(&SendIntent {
+                org: self.org.clone(),
                 chain: network.chain.as_str().to_owned(),
                 network: network.name.clone(),
                 address: from.address.value.clone(),

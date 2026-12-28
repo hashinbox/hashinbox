@@ -1,11 +1,11 @@
 //! A smoke test against a running server: skipped unless `HASHINBOX_URL`
 //! is set; with `HASHINBOX_KEY_ID` and `HASHINBOX_SECRET` too, a key's
-//! signed session is read back.
+//! signed session makes a call.
 #![cfg(feature = "reqwest")]
 
 use hashinbox_client::middleware::token;
 use hashinbox_client::operations::{
-    SessionGetRequest, VersionGetRequest, session_get, version_get,
+    AssetsListRequest, VersionGetRequest, assets_list, version_get,
 };
 use hashinbox_client::{HttpClient, Issue, Secret};
 
@@ -27,6 +27,5 @@ async fn a_live_server_answers() {
     let secret = Secret::parse(id, value).unwrap();
     let signed = secret.issue(Issue::new()).unwrap();
     let client = HttpClient::new(url).with(token(signed.token));
-    let read = session_get(&client, SessionGetRequest).await.unwrap();
-    assert_eq!(read.key.map(|key| key.id).as_deref(), Some(secret.id()));
+    assets_list(&client, AssetsListRequest).await.unwrap();
 }

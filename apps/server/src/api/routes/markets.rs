@@ -1,4 +1,4 @@
-//! `/v1/markets`: the market data sources, with each asset's latest USD
+//! `/api/markets`: the market data sources, with each asset's latest USD
 //! price from memory; turning one's feed on or off; and one market's
 //! hourly candles of an asset over the last 7 days.
 
@@ -13,12 +13,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::models::Session;
 
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, session},
+    },
     events,
     models::{
         market,
@@ -32,14 +35,15 @@ use error::{Error, ResultExt as _, ensure};
 /// How far back candles are read, Unix seconds.
 const WEEK_S: i64 = 7 * 24 * 60 * 60;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list))
-        .routes(routes!(set_feed))
-        .routes(routes!(list_candles))
+pub(super) fn routes(r: &mut Router) {
+    r.group([session], |r| {
+        r.routes(routes!(list));
+        r.routes(routes!(set_feed));
+        r.routes(routes!(list_candles));
+    });
 }
 
-/// `GET /v1/markets`.
+/// `GET /api/markets`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = MarketList)]
 struct ListResponse {
@@ -53,7 +57,7 @@ struct ListResponse {
 
 #[utoipa::path(
     get,
-    path = "/v1/markets",
+    path = "/api/markets",
     operation_id = "markets_list",
     summary = "List the markets and the latest prices",
     description = "Every market data source: its name, whether it is asked for quotes \
@@ -87,11 +91,11 @@ async fn list(
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Path)]
 struct MarketPath {
-    /// Its name, as `GET /v1/markets` lists it.
+    /// Its name, as `GET /api/markets` lists it.
     name: String,
 }
 
-/// `PATCH /v1/markets/{name}` body.
+/// `PATCH /api/markets/{name}` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = SetMarketRequest)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +106,7 @@ struct SetRequest {
 
 #[scope::utoipa(
     patch,
-    path = "/v1/markets/{name}",
+    path = "/api/markets/{name}",
     operation_id = "market_update",
     summary = "Turn a market's feed on or off",
     description = "Stores whether the market is asked for quotes; the market job reads it \
@@ -142,7 +146,7 @@ async fn set_feed(
     Ok(Json(quoted))
 }
 
-/// Which candles `GET /v1/markets/{name}/candles` reads.
+/// Which candles `GET /api/markets/{name}/candles` reads.
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct CandlesQuery {
@@ -153,7 +157,7 @@ struct CandlesQuery {
     after: Option<i64>,
 }
 
-/// `GET /v1/markets/{name}/candles`.
+/// `GET /api/markets/{name}/candles`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = MarketCandles)]
 struct CandlesResponse {
@@ -163,7 +167,7 @@ struct CandlesResponse {
 
 #[utoipa::path(
     get,
-    path = "/v1/markets/{name}/candles",
+    path = "/api/markets/{name}/candles",
     operation_id = "market_candles_list",
     summary = "List a market's hourly candles of an asset",
     description = "The market's own hourly USD candles of the asset (open, high, low and \

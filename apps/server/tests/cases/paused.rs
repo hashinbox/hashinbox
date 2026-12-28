@@ -103,7 +103,7 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     })
     .await;
     reaches(app, &wallet, "native", "balance_confirmed", &left).await;
-    let uri = format!("/v1/wallets/{}/indexes/native/legs", wallet.id);
+    let uri = format!("/api/org/wallets/{}/indexes/native/legs", wallet.id);
     let all = app.api.get(&uri).await["legs"].clone();
     let all = all.as_array().cloned().unwrap_or_default();
     let adjustments = all.iter().filter(|leg| leg["kind"] == 6).count();
@@ -114,7 +114,7 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
 
 /// Sets `wallet`'s native index to `state`.
 async fn set_state(app: &App, wallet: &Wallet, state: &str) {
-    let uri = format!("/v1/wallets/{}/indexes/native", wallet.id);
+    let uri = format!("/api/org/wallets/{}/indexes/native", wallet.id);
     let body = json!({ "index_state": state });
     let (status, answer) = app.api.call(Method::PATCH, &uri, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -124,7 +124,7 @@ async fn set_state(app: &App, wallet: &Wallet, state: &str) {
 async fn transaction<T: TestChain>(app: &App, chain: &T, txid: &Value) -> Value {
     let network = chain.network().network;
     let uri = format!(
-        "/v1/networks/{}/{}/transactions",
+        "/api/org/networks/{}/{}/transactions",
         network.chain.as_str(),
         network.name
     );
@@ -143,7 +143,7 @@ async fn transaction<T: TestChain>(app: &App, chain: &T, txid: &Value) -> Value 
 /// message.
 async fn refused(app: &App, wallet: &Wallet, asset: &str, to: &str) -> String {
     let body = json!({"asset": asset, "destination": to, "amount": "1"});
-    let uri = format!("/v1/wallets/{}/transactions", wallet.id);
+    let uri = format!("/api/org/wallets/{}/transactions", wallet.id);
     let (status, answer) = app.api.call(Method::POST, &uri, Some(body)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
     answer["message"].as_str().unwrap_or_default().to_owned()

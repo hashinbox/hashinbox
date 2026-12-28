@@ -1,53 +1,47 @@
-// This tab's session and the user it is. Only the token is kept (in
-// sessionStorage, `hashinbox.session`); the session is parsed from it again
-// on load. `api` (`@/api/client`) sends the session held here.
+// Who is logged in. The session itself is the browser's cookie
+// (`hashinbox_session`), which no script sees: this holds the user it is
+// (`GET /api/user`) and what they may do here.
 import { create } from 'zustand';
-import { createJSONStorage, persist } from 'zustand/middleware';
-import { Session, type Operation, type UserRead } from '@hashinbox/client';
+import {
+  can,
+  DEPENDS,
+  Scopes,
+  type Operation,
+  type OrganizationRead,
+  type UserRead,
+} from '@hashinbox/client';
 
 interface SessionState {
-  session: Session | undefined;
-  /** The logged-in user (`GET /v1/user`), once read. */
-  me: UserRead | null;
+  /** The logged-in user; null: nobody; undefined: not asked yet. */
+  me: UserRead | null | undefined;
+  /** What `me` may do: everywhere, and in this organization. */
+  held: Scopes;
   /** The server refused the session sent: the layout says so. */
   ended: boolean;
-  setSession: (session: Session | undefined) => void;
-  setMe: (me: UserRead | null) => void;
-  /** Forgets the session; `ended`: the server refused it. */
+  /** `me` read, in organization `org`. */
+  setMe: (me: UserRead, org: OrganizationRead | null) => void;
+  /** Forgets the user; `ended`: the server refused the session. */
   logout: (ended?: boolean) => void;
 }
 
-/** The session of a kept token, if it parses. */
-function restore(kept: unknown): Session | undefined {
-  const token = (kept as { token?: unknown } | undefined)?.token;
-  if (typeof token !== 'string') return undefined;
-  try {
-    return Session.parse(token);
-  } catch {
-    return undefined;
-  }
+export const useSession = create<SessionState>()((set) => ({
+  me: undefined,
+  held: new Scopes(),
+  ended: false,
+  setMe: (me, org) => {
+    const here = me.organizations.find((organization) => organization.id === org?.id);
+    const held = [...Scopes.parse(me.user.scopes), ...Scopes.parse(here?.scopes ?? {})];
+    set({ me, held: new Scopes(held).compress(), ended: false });
+  },
+  logout: (ended = false) => set({ me: null, held: new Scopes(), ended }),
+}));
+
+/** [`useCan`], asked once, outside a component. */
+export function may(operation: Operation): boolean {
+  return can(useSession.getState().held.expand(DEPENDS), operation, {});
 }
 
-export const useSession = create<SessionState>()(
-  persist(
-    (set) => ({
-      session: undefined,
-      me: null,
-      ended: false,
-      setSession: (session) => set(session ? { session, ended: false } : { session, me: null }),
-      setMe: (me) => set({ me }),
-      logout: (ended = false) => set({ session: undefined, me: null, ended }),
-    }),
-    {
-      name: 'hashinbox.session',
-      storage: createJSONStorage(() => sessionStorage),
-      partialize: (state) => ({ token: state.session?.token }),
-      merge: (kept, current) => ({ ...current, session: restore(kept) }),
-    },
-  ),
-);
-
-/** Whether the session holds every scope `operation` needs for `params`. */
+/** Whether the user holds every scope `operation` needs for `params`. */
 export function useCan(operation: Operation, params: object = {}): boolean {
-  return useSession((state) => state.session?.can(operation, params) === true);
+  return useSession(({ me, held }) => !!me && can(held.expand(DEPENDS), operation, params));
 }

@@ -26,18 +26,23 @@ const OPEN: &str = r#"<script id="settings" type="application/json">"#;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
     api_base: String,
+    multitenant: bool,
 }
 
 /// The values a [`Settings`] is built from.
 pub(crate) struct SettingsParams {
     /// Where the page sends its API calls; empty means its own origin.
     pub(crate) api_base: String,
+    /// Whether the server holds many organizations: the page then shows its
+    /// own alone, whoever looks.
+    pub(crate) multitenant: bool,
 }
 
 impl Settings {
     pub(crate) fn from_params(params: SettingsParams) -> Self {
         Self {
             api_base: params.api_base,
+            multitenant: params.multitenant,
         }
     }
 

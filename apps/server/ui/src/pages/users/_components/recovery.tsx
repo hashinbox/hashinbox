@@ -1,157 +1,177 @@
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
+import Dialog from '@mui/material/Dialog';
+import DialogActions from '@mui/material/DialogActions';
+import DialogContent from '@mui/material/DialogContent';
+import DialogContentText from '@mui/material/DialogContentText';
+import DialogTitle from '@mui/material/DialogTitle';
 import Link from '@mui/material/Link';
+import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useEffect, useRef, useState } from 'react';
-import { settingUpdate, settingsList, type Listed } from '@hashinbox/client';
-import { api } from '@/api/client';
-import { Confirm } from '@/_components/confirm';
+import { useEffect, useRef, useState, type ReactNode, type SubmitEvent } from 'react';
+import { recoveryDelete, recoveryUpdate } from '@hashinbox/client';
+import { ApiError, Reason, api } from '@/api/client';
 import { go, href } from '@/route';
 import { generateMnemonic } from './mnemonic';
 import { NewPassphrase } from './passphrase';
 import { Row, Section } from './section';
-import { fail, notify } from '@/store/app';
+import { notify } from '@/store/app';
 
 /** The section's anchor, which the dashboard's banner links to. */
 const ANCHOR = 'recovery';
 /** Where this browser remembers the banner was dismissed. */
 const DISMISSED_KEY = 'hashinbox.recovery.dismissed';
-/** The secret setting that keeps the passphrase's hash. */
-const KEY = 'recovery_passphrase';
-
-/** Whether the passphrase is set, and since when (Unix ms). */
-interface State {
-  set: boolean;
-  updated_at: number | null;
-}
-
-/** `listed` (the setting as the server answers it) as a state. */
-function stateOf(listed: Listed | undefined): State {
-  if (!listed || !('set' in listed)) return { set: false, updated_at: null };
-  return { set: listed.set, updated_at: listed.updated_at ?? null };
-}
-
-/** The passphrase's state, from `GET /v1/settings`. */
-async function read(): Promise<State> {
-  const { settings } = await settingsList(api);
-  return stateOf(settings.find((listed) => listed.key === KEY));
-}
-
-/** Writes `value` (12 words, or `null` to remove it): the state it leaves. */
-async function write(value: string | null): Promise<State> {
-  return stateOf(await settingUpdate(api, { key: KEY, body: { value } }));
-}
 
 /**
- * The organization's recovery passphrase (the secret setting
- * `recovery_passphrase`): whether it is set, and create, replace or remove
- * it. The words are made here, sent once and shown once. Shown to a holder
- * of `settings` and `recovery`.
+ * The logged-in user's own recovery passphrase (`/api/user/recovery`):
+ * whether it is set, and create, replace or remove it, each asking for the
+ * current password. The words are made here, sent once and shown once.
  */
-export function Recovery() {
-  const [state, setState] = useState<State | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [replacing, setReplacing] = useState(false);
-  const [removing, setRemoving] = useState(false);
+export function Recovery({ set, onChanged }: { set: boolean; onChanged: () => void }) {
+  const [asking, setAsking] = useState<'create' | 'remove' | null>(null);
   const [words, setWords] = useState<string[] | null>(null);
   const anchor = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    read().then(setState).catch(fail);
-  }, []);
-
   // Linked from the dashboard's banner: scrolled to once shown.
   useEffect(() => {
-    if (state && window.location.hash === `#${ANCHOR}`)
+    if (window.location.hash === `#${ANCHOR}`)
       anchor.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [state]);
+  }, []);
 
   // Made here; the server keeps only their hash.
-  const create = () => {
-    setBusy(true);
-    generateMnemonic()
-      .then(async (passphrase) => {
-        setState(await write(passphrase));
-        setWords(passphrase.split(' '));
-      })
-      .catch(fail)
-      .finally(() => setBusy(false));
+  const create = async (current_password: string) => {
+    const passphrase = await generateMnemonic();
+    await recoveryUpdate(api, { body: { passphrase, current_password } });
+    setWords(passphrase.split(' '));
   };
 
-  const remove = () => {
-    write(null)
-      .then((state) => {
-        setState(state);
-        notify('Recovery passphrase removed: passphrase sign-in is off.');
-      })
-      .catch(fail);
+  const remove = async (current_password: string) => {
+    await recoveryDelete(api, { body: { current_password } });
+    notify('Recovery passphrase removed: the words sign you in no more.');
   };
 
-  const set = state?.set === true;
+  const close = () => setAsking(null);
+  const done = () => {
+    close();
+    onChanged();
+  };
 
   return (
     <Box ref={anchor} id={ANCHOR}>
       <Section
         title="Recovery passphrase"
         actions={
-          state && (
-            <>
-              <Button disabled={busy} onClick={set ? () => setReplacing(true) : create}>
-                {busy ? 'Creating…' : set ? 'Replace' : 'Create'}
+          <>
+            <Button onClick={() => setAsking('create')}>{set ? 'Replace' : 'Create'}</Button>
+            {set && (
+              <Button color="error" onClick={() => setAsking('remove')}>
+                Remove
               </Button>
-              {set && (
-                <Button color="error" disabled={busy} onClick={() => setRemoving(true)}>
-                  Remove
-                </Button>
-              )}
-            </>
-          )
+            )}
+          </>
         }
       >
-        <Row label="State">
-          {state === null
-            ? '…'
-            : set && state.updated_at != null
-              ? `Set since ${new Date(state.updated_at).toLocaleDateString()}`
-              : 'Not set'}
-        </Row>
+        <Row label="State">{set ? 'Set' : 'Not set'}</Row>
         <Typography color="text.secondary" sx={{ fontSize: 13, mt: 1 }}>
-          With its 12 words anyone can sign in to any account without two-factor. Keep them offline.
+          12 words that sign you in without your password. Keep them offline.
         </Typography>
       </Section>
 
-      <Confirm
-        open={replacing}
-        title="Replace the recovery passphrase"
-        phrase="replace"
-        action="Replace"
-        onClose={() => setReplacing(false)}
-        onConfirm={() => {
-          setReplacing(false);
-          create();
-        }}
-      >
-        The old words stop working.
-      </Confirm>
-      <Confirm
-        open={removing}
-        title="Remove the recovery passphrase"
-        phrase="remove"
-        action="Remove"
-        onClose={() => setRemoving(false)}
-        onConfirm={() => {
-          setRemoving(false);
-          remove();
-        }}
-      >
-        Passphrase sign-in is off until a new one is created, and anyone signed in with the words is
-        signed out.
-      </Confirm>
+      {asking === 'create' && (
+        <Prove
+          title={set ? 'Replace the recovery passphrase' : 'Create a recovery passphrase'}
+          action={set ? 'Replace' : 'Create'}
+          prove={create}
+          onClose={close}
+          onDone={done}
+        >
+          {set && 'The old words stop working. '}Your other sessions are signed out.
+        </Prove>
+      )}
+      {asking === 'remove' && (
+        <Prove
+          title="Remove the recovery passphrase"
+          action="Remove"
+          prove={remove}
+          onClose={close}
+          onDone={done}
+        >
+          The words sign you in no more.
+        </Prove>
+      )}
       {words && (
         <NewPassphrase key={words.join(' ')} words={words} onClose={() => setWords(null)} />
       )}
     </Box>
+  );
+}
+
+/** Asks for the current password, then does `prove` with it; `onDone` after. */
+function Prove({
+  title,
+  action,
+  prove,
+  onClose,
+  onDone,
+  children,
+}: {
+  title: string;
+  action: string;
+  prove: (password: string) => Promise<void>;
+  onClose: () => void;
+  onDone: () => void;
+  children: ReactNode;
+}) {
+  const [password, setPassword] = useState('');
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setProblem(null);
+    prove(password)
+      .then(onDone)
+      .catch((error: unknown) => {
+        const failure = ApiError.wrap(error);
+        const wrong = failure.reason === Reason.WrongCredentials;
+        setProblem(wrong ? 'The password is wrong.' : failure.message);
+        setBusy(false);
+      });
+  };
+
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="xs">
+      <Box component="form" onSubmit={submit}>
+        <DialogTitle variant="h3">{title}</DialogTitle>
+        <DialogContent>
+          <DialogContentText sx={{ fontSize: 13, mb: 2 }}>{children}</DialogContentText>
+          <TextField
+            label="Current password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoFocus
+            required
+          />
+          {problem && (
+            <Alert severity="error" sx={{ mt: 2 }}>
+              {problem}
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button color="inherit" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="contained" loading={busy}>
+            {action}
+          </Button>
+        </DialogActions>
+      </Box>
+    </Dialog>
   );
 }
 
@@ -163,25 +183,9 @@ function dismissed(): boolean {
   }
 }
 
-/**
- * The dashboard's dismissible nudge while no recovery passphrase is set
- * (`GET /v1/settings`); for a holder of `settings` and `recovery`.
- */
+/** The dashboard's dismissible nudge for a user without a recovery passphrase. */
 export function RecoveryBanner() {
-  const [shown, setShown] = useState(false);
-
-  useEffect(() => {
-    if (dismissed()) return;
-    let live = true;
-    read()
-      .then((state) => {
-        if (live) setShown(!state.set);
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, []);
+  const [shown, setShown] = useState(() => !dismissed());
 
   if (!shown) return null;
   const target = `${href(['user'])}#${ANCHOR}`;

@@ -24,14 +24,14 @@ export async function depositFor(customer: string) {
   const kept = store.session;
   if (!kept || kept.expiresAt - Date.now() / 1000 < 60)
     store.session = await secret.issue({
-      scopes: "com.hashinbox.wallets",
+      scopes: "com.hashinbox.org.wallets",
       ttl: 3600,
     });
   const wallet = await walletsCreate(api, {
     body: { chain: "ethereum", network: "mainnet", external_id: customer },
   });
   const session = await secret.issue({
-    scopes: `com.hashinbox.wallets[${wallet.id}]:read`,
+    scopes: `com.hashinbox.org.wallets[${wallet.id}]:read`,
     subject: customer,
     ttl: 15 * 60,
   });

@@ -39,12 +39,15 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
         }},
     });
     let body = json!({ "triggers": [trigger] });
-    let (status, created) = app.api.call(Method::POST, "/v1/triggers", Some(body)).await;
+    let (status, created) = app
+        .api
+        .call(Method::POST, "/api/org/triggers", Some(body))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     chain.mine(1);
     at_tip(app, chain).await;
     let last = until("a round to decide", || async {
-        let last = app.api.get("/v1/triggers/mixed").await["last_round"].clone();
+        let last = app.api.get("/api/org/triggers/mixed").await["last_round"].clone();
         if last["confirmed"].as_u64().is_some() {
             return Ok(last);
         }

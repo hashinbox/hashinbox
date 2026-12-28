@@ -6,6 +6,7 @@
 //! and response bodies live in its resource file.
 
 mod extract;
+mod group;
 pub(crate) mod middleware;
 mod routes;
 mod state;
@@ -31,7 +32,7 @@ use error::{Context as _, Error};
 pub(crate) use state::AppState;
 
 use crate::{
-    models::session::SKEW,
+    models::{Rows, organization::OrgId, session::SKEW},
     usecase::sessions::{BEARER_REQUIRED, reason},
 };
 
@@ -78,13 +79,16 @@ impl utoipa::Modify for Bearer {
             .scheme(HttpAuthScheme::Bearer)
             .bearer_format("JWT")
             .description(Some(
-                "A session's JWT: a login's (`POST /v1/session`), or one a key signs itself \
+                "A session's JWT: a login's (`POST /api/session`), or one a key signs itself \
                  (HS256, its secret `his/…` the HMAC key, `kid` its id). Nothing else \
-                 authenticates; a key's secret is never sent. A GET \
-                 route also takes the JWT as `?token=`. A password or passphrase login's \
+                 authenticates; a key's secret is never sent. A login \
+                 also sets it as the cookie `hashinbox_session`, read before `Authorization` and \
+                 emptied by the 401 that refuses it. A key's works under `/api/org` only, in its \
+                 organization. A password or passphrase login's \
                  session past half its lifetime is renewed on any response but a 401: \
                  response header `X-Session` carries a new JWT (same user, scopes and `amr`, \
-                 issued now for the same length) to send from then on. A key's never is.",
+                 issued now for the same length) to send from then on, or the cookie is set \
+                 again. A key's never is.",
             ))
             .build();
         let components = document.components.get_or_insert_with(Default::default);
@@ -127,15 +131,15 @@ pub(crate) fn openapi() -> utoipa::openapi::OpenApi {
 /// contract is built from the same handlers.
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     let (routes, contract) = routes::all().split_for_parts();
-    // The order a request goes through: the bearer token read, a session
-    // JWT parsed, the caller found, its session renewed.
+    // On every route: a token is read and parsed (a malformed or expired one
+    // answers 401). Who it is, and where, each route asks for itself.
     let jwt = middleware::SessionJwt::new(jwt_rejected).with_leeway(SKEW);
-    let auth = ServiceBuilder::new()
-        .layer(BearerMiddleware::new(bearer_rejected).layer())
-        .layer(jwt.layer())
-        .layer(middleware::AuthMiddleware::new(state.clone()).layer())
-        .layer(middleware::RenewalMiddleware.layer());
-    let routes = routes.layer(auth).with_state(state);
+    let bearer = BearerMiddleware::new(bearer_rejected).with_cookie(state.cookie());
+    let layers = ServiceBuilder::new()
+        .layer(Extension(state.clone()))
+        .layer(bearer.layer())
+        .layer(jwt.layer());
+    let routes = routes.layer(layers).with_state(state);
     // A larger body is answered 413.
     let routes = routes.layer(DefaultBodyLimit::max(1024 * 1024));
     let routes = routes.layer(Extension(Arc::new(contract)));
@@ -185,5 +189,25 @@ impl IndexParams {
     /// the list's `name` otherwise.
     pub(crate) fn page<K: dsql::Cursor>(&self, name: &str) -> Result<dsql::Page<K>, Error> {
         dsql::Page::parse(self.cursor.as_deref(), self.limit).context(name)
+    }
+}
+
+/// Whose rows a route above organizations reads.
+#[derive(Clone, Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct OrgParams {
+    /// Only this organization's, by its id; `none`: only the server's own,
+    /// no organization's. Absent: every one.
+    org: Option<String>,
+}
+
+impl OrgParams {
+    /// The rows it asks for; a 400 for what is no organization id.
+    pub(crate) fn rows(&self) -> Result<Rows, Error> {
+        match self.org.as_deref() {
+            None => Ok(Rows::All),
+            Some("none") => Ok(Rows::Server),
+            Some(org) => Ok(Rows::Of(OrgId::parse(org)?)),
+        }
     }
 }

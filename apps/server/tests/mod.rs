@@ -13,6 +13,7 @@ mod cases;
 mod check;
 mod events;
 mod market;
+mod org;
 mod pipe;
 mod routes;
 mod send;

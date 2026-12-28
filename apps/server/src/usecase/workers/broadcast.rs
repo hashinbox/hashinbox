@@ -1,6 +1,6 @@
 //! The broadcast job (designs 066, 084, 085, 087): one per [`SendIntent`],
 //! one payment, owned until it is resolved. It locks its sender on its
-//! network (`chain:network.address`), so a sender's runs go one at a time,
+//! network (`org.chain:network.address`), so a sender's runs go one at a time,
 //! and a trigger round (the whole network) never runs beside one. Several
 //! payments are several jobs.
 //!
@@ -80,12 +80,14 @@ use tracing::Instrument as _;
 
 use super::TIMEOUT;
 
-/// The longest run, below the executor's [`TIMEOUT`]: see [`Broadcast::cut`].
+/// The longest run, below the executor's [`TIMEOUT`]: see [`Payment::cut`].
 const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
-        Task as Row, block, network_index, task,
+        Task as Row, block, network_index,
+        organization::OrgId,
+        task,
         task_job::{Outcome, Progress},
         transaction,
         transaction::{Transaction, TransactionId},
@@ -94,7 +96,10 @@ use crate::{
         wallet,
         wallet::WalletId,
     },
-    usecase::{NO_ENABLED_ENDPOINT, Served as _, indexes::transaction as transaction_indexes},
+    usecase::{
+        Containers, NO_ENABLED_ENDPOINT, Served as _, containers::Container,
+        indexes::transaction as transaction_indexes,
+    },
 };
 
 /// The job kind.
@@ -104,6 +109,8 @@ pub(crate) const KIND: &str = "broadcast";
 /// and nothing else.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SendIntent {
+    /// The organization that keeps the wallet.
+    pub(crate) org: OrgId,
     /// The sender's chain.
     pub(crate) chain: String,
     /// The sender's network.
@@ -137,10 +144,17 @@ impl SendIntent {
     }
 }
 
-/// The broadcast worker: the container that signs and sends, and the
+/// The broadcast worker: the containers that sign and send, and the
 /// database that records.
 pub(crate) struct Broadcast {
-    container: Arc<base::Container<crate::usecase::Transport>>,
+    containers: Arc<Containers>,
+    db: Db,
+}
+
+/// One run of one payment: its organization, and that one's container.
+struct Payment {
+    org: OrgId,
+    container: Arc<Container>,
     db: Db,
 }
 
@@ -227,14 +241,13 @@ enum Bumped {
 }
 
 impl Broadcast {
-    /// Signs and sends through `container`, records in `db`.
-    pub(crate) const fn new(
-        container: Arc<base::Container<crate::usecase::Transport>>,
-        db: Db,
-    ) -> Self {
-        Self { container, db }
+    /// Signs and sends through `containers`, records in `db`.
+    pub(crate) const fn new(containers: Arc<Containers>, db: Db) -> Self {
+        Self { containers, db }
     }
+}
 
+impl Payment {
     /// How `network`'s payments are checked and bumped; while it is not
     /// built, checked every minute and never bumped.
     fn tracking(&self, network: &Network) -> Tracking {
@@ -261,7 +274,7 @@ impl Broadcast {
         };
         let mut pending = Transaction::try_from(&signed)?;
         let recorded = self.record(task, progress.clone(), async |tx| {
-            transaction_indexes::record(tx, &mut pending, &index).await
+            transaction_indexes::record(tx, &self.org, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
             bail!(Stop::Fail(refused.to_string()));
@@ -279,7 +292,7 @@ impl Broadcast {
         let factory = self.container.service(sender)?.wallets.factory.clone();
         let id = WalletId::of(sender)?;
         let signer = dsql::with_conn(&self.db, async |c| {
-            wallet::db::get_signer(c, &id).await.optional()
+            wallet::db::get_signer(c, &self.org, &id).await.optional()
         })
         .await?
         .flatten()
@@ -412,15 +425,21 @@ impl Broadcast {
         let (indexes, height) = dsql::read(&mut conn, async |tx| {
             let mut indexes = Vec::with_capacity(ids.len());
             for id in &ids {
-                indexes.push(transaction_index::db::get(tx, id).await.optional()?);
+                indexes.push(
+                    transaction_index::db::get(tx, &self.org, id)
+                        .await
+                        .optional()?,
+                );
             }
-            let confirmed = network_index::db::get_confirmed(tx, network)
+            let confirmed = network_index::db::get_confirmed(tx, &self.org, network)
                 .await
                 .optional()?;
             let height = match confirmed {
-                Some(confirmed) => block::db::get_height_at_or_below(tx, network, confirmed)
-                    .await
-                    .optional()?,
+                Some(confirmed) => {
+                    block::db::get_height_at_or_below(tx, &self.org, network, confirmed)
+                        .await
+                        .optional()?
+                }
                 None => None,
             };
             Ok::<_, error::Error>((indexes, height))
@@ -549,7 +568,7 @@ impl Broadcast {
             };
             let (old, mut pending) = (current.id.clone(), Transaction::try_from(&next)?);
             let replaced = self.record(task, bumped.clone(), async |tx| {
-                transaction_indexes::replace(tx, &old, &mut pending, &index).await
+                transaction_indexes::replace(tx, &self.org, &old, &mut pending, &index).await
             });
             match replaced.await? {
                 Ok(()) => break bumped,
@@ -570,7 +589,7 @@ impl Broadcast {
         };
         let (mut current, next) = (current, TransactionId::new(network, &bumped.txid)?);
         let undone = self.record(task, restored, async |tx| {
-            transaction_indexes::restore(tx, &mut current, &next).await
+            transaction_indexes::restore(tx, &self.org, &mut current, &next).await
         });
         if let Err(refused) = undone.await? {
             error::bail!(
@@ -594,7 +613,7 @@ impl Broadcast {
             return Ok(());
         }
         let dropped = self.record(task, progress.clone(), async |tx| {
-            delete(tx, &versions).await
+            delete(tx, &self.org, &versions).await
         });
         dropped.await??;
         Ok(())
@@ -626,8 +645,8 @@ impl Broadcast {
         };
         let mut pending = Transaction::try_from(&next)?;
         let recorded = self.record(task, renewed, async |tx| {
-            delete(tx, &expired).await?;
-            transaction_indexes::record(tx, &mut pending, &index).await
+            delete(tx, &self.org, &expired).await?;
+            transaction_indexes::record(tx, &self.org, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
             bail!(Stop::Fail(refused.to_string()));
@@ -681,7 +700,7 @@ impl Broadcast {
     async fn kept(&self, network: &Network, txid: &str) -> error::Result<Option<Transaction>> {
         let id = TransactionId::new(network, txid)?;
         dsql::with_conn(&self.db, async |c| {
-            transaction::db::get(c, &id).await.optional()
+            transaction::db::get(c, &self.org, &id).await.optional()
         })
         .await
     }
@@ -712,7 +731,7 @@ impl Broadcast {
         };
         let txid = ended.txid.clone();
         let versions = ended.replaced.len() + 1;
-        let written = self.record(task, ended, async |tx| delete(tx, &ids).await);
+        let written = self.record(task, ended, async |tx| delete(tx, &self.org, &ids).await);
         match written.await {
             Ok(Ok(())) => {
                 let name = serde_json::to_value(outcome).unwrap_or_default();
@@ -747,9 +766,10 @@ impl Worker for Broadcast {
     type Input = SendIntent;
     type State = Progress;
 
-    /// `chain:network.address`: its sender on its network.
+    /// `org.chain:network.address`: its sender on its network.
     fn topic(intent: &SendIntent) -> Option<Topic> {
         Topic::new([
+            intent.org.to_string(),
             format!("{}:{}", intent.chain, intent.network),
             intent.address.clone(),
         ])
@@ -765,24 +785,39 @@ impl Worker for Broadcast {
     /// recorded payment waits for the next check too.
     async fn run(&self, mut task: Context<'_, SendIntent, Progress>) -> Ack {
         let network = task.input().sender().network;
-        let span = crate::usecase::network_span(&network);
+        let org = task.input().org.clone();
+        let span = crate::usecase::network_span(&org, &network);
         let payment =
             span.in_scope(|| tracing::info_span!("payment", wallet = %task.input().address));
-        let run = self.payment(&mut task).instrument(payment).instrument(span);
+        let one = match self.containers.get(&org).await {
+            Ok(container) => Payment {
+                org,
+                container,
+                db: self.db.clone(),
+            },
+            Err(error) => return waits(&task, Tracking::default(), Ack::from(error)),
+        };
+        let run = one.run(&mut task).instrument(payment).instrument(span);
         let ack = match tokio::time::timeout(RUN, run).await {
             Ok(ack) => ack,
-            Err(_elapsed) => self.cut(&mut task).await,
+            Err(_elapsed) => one.cut(&mut task).await,
         };
-        match ack {
-            Ack::Retry(why) if task.job().state.is_some() => {
-                Ack::Again(next_check(self.tracking(&network).check), Some(why))
-            }
-            ack => ack,
-        }
+        waits(&task, one.tracking(&network), ack)
     }
 }
 
-impl Broadcast {
+/// `ack` of a run of `task`; of a payment already recorded, a transient
+/// failure waits for the next check instead.
+fn waits(task: &Context<'_, SendIntent, Progress>, tracking: Tracking, ack: Ack) -> Ack {
+    match ack {
+        Ack::Retry(why) if task.job().state.is_some() => {
+            Ack::Again(next_check(tracking.check), Some(why))
+        }
+        ack => ack,
+    }
+}
+
+impl Payment {
     /// A run cut at [`RUN`]. Its record may have committed while the run was
     /// dropped before keeping it on `task`: the stored state is kept again,
     /// so the executor never writes the job back without it.
@@ -808,8 +843,9 @@ impl Broadcast {
     }
 
     /// [`Worker::run`]'s work.
-    async fn payment(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
-        let network = task.input().sender().network;
+    async fn run(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
+        let sender = task.input().sender();
+        let network = sender.network;
         let tracking = self.tracking(&network);
         let again = |why: Option<String>| Ack::Again(next_check(tracking.check), why);
 
@@ -964,13 +1000,13 @@ impl Broadcast {
     }
 }
 
-/// Deletes versions `ids` in the caller's write: each one's pending row
+/// Deletes versions `ids` of `org` in the caller's write: each one's pending row
 /// with its legs (the `transaction` model; a mined one stays) and its
 /// index (the `transaction_index` model).
-async fn delete(conn: &mut Conn, ids: &[TransactionId]) -> error::Result<()> {
-    transaction::db::delete_pending(conn, ids).await?;
+async fn delete(conn: &mut Conn, org: &OrgId, ids: &[TransactionId]) -> error::Result<()> {
+    transaction::db::delete_pending(conn, org, ids).await?;
     for id in ids {
-        transaction_index::db::delete(conn, id).await?;
+        transaction_index::db::delete(conn, org, id).await?;
     }
     Ok(())
 }

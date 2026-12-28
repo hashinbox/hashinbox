@@ -7,12 +7,18 @@ use error::Context as _;
 use error::Wrap as _;
 use tasks::{Id, Job, Status, Topic};
 
-use super::schema::q;
+use super::{
+    organization::{OrgId, Rows},
+    schema::q,
+};
 
 /// One queued job as written; its id is the row's.
 #[derive(Debug, Queryable, Selectable, Insertable, AsChangeset)]
 #[diesel(table_name = q, check_for_backend(dsql::Backend), treat_none_as_null = true)]
 pub(crate) struct Task {
+    /// The organization it works for, its input's `org`; `None`: the
+    /// server's own.
+    pub(crate) org_id: Option<OrgId>,
     pub(crate) topic: String,
     pub(crate) kind: String,
     pub(crate) status: i32,
@@ -24,8 +30,11 @@ pub(crate) struct Task {
     pub(crate) state: Option<String>,
 }
 
-/// Which jobs a page reads: each part narrows it when given.
+/// Which jobs a page reads: whose, each other part narrowing them
+/// when given.
 pub(crate) struct Filter<'a> {
+    /// Whose.
+    pub(crate) rows: &'a Rows,
     /// The network its input names.
     pub(crate) network: Option<&'a base::Network>,
     /// Its kind.
@@ -58,13 +67,16 @@ pub(crate) const fn status_of(status: i32) -> Status {
     }
 }
 
-/// The row of a job. Fails when a time or the attempts are above the
+/// The row of a job, its organization the one its input names (`org`).
+/// Fails when that is none, or a time or the attempts are above the
 /// database's integer range.
 impl TryFrom<&Job> for Task {
     type Error = error::Error;
 
     fn try_from(job: &Job) -> error::Result<Self> {
+        let org = job.input.get("org").and_then(serde_json::Value::as_str);
         Ok(Self {
+            org_id: org.map(OrgId::parse).transpose()?,
             topic: job.topic.to_string(),
             kind: job.kind.clone(),
             status: status(job.status),
@@ -111,13 +123,14 @@ impl Task {
 /// The `q` table's statements.
 pub(crate) mod db {
     use diesel::{
+        dsl::sql,
         prelude::*,
-        sql_types::{BigInt, Bool, Text},
+        sql_types::{BigInt, Bool, Integer, Text},
     };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    use super::{Filter, Task};
-    use crate::models::schema::q;
+    use super::{Filter, Rows, Task};
+    use crate::models::{organization::rows_of, schema::q};
 
     /// Inserts `task` stamped `now`; its id, the next place in line.
     pub(crate) async fn insert(conn: &mut Conn, task: &Task, now: i64) -> QueryResult<i64> {
@@ -272,10 +285,23 @@ pub(crate) mod db {
     }
 
     /// The job `id` with its id, `created_at` and `updated_at`; not found
-    /// unless kept.
+    /// unless kept. Whoever's: for the queue itself and a job's own worker.
     pub(crate) async fn get_by_id(conn: &mut Conn, id: i64) -> QueryResult<(i64, Task, i64, i64)> {
         q::table
             .find(id)
+            .select((q::id, Task::as_select(), q::created_at, q::updated_at))
+            .first(conn)
+            .await
+    }
+
+    /// As [`get_by_id`], among `rows`: not found unless the job is one it
+    /// reads, so another organization's is no job to it.
+    pub(crate) async fn get_by_id_for(
+        conn: &mut Conn,
+        rows: &Rows,
+        id: i64,
+    ) -> QueryResult<(i64, Task, i64, i64)> {
+        rows_of!(q::table.find(id), q::org_id, rows)
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
             .first(conn)
             .await
@@ -298,24 +324,27 @@ pub(crate) mod db {
         .await
     }
 
-    /// How many jobs are in each status, as (status, count).
-    pub(crate) async fn count_by_status(conn: &mut Conn) -> QueryResult<Vec<(i32, i64)>> {
-        q::table
+    /// How many of the jobs `rows` takes are in each status, as (status,
+    /// count).
+    pub(crate) async fn count_by_status(
+        conn: &mut Conn,
+        rows: &Rows,
+    ) -> QueryResult<Vec<(i32, i64)>> {
+        let jobs = q::table
             .group_by(q::status)
-            .select((q::status, diesel::dsl::count_star()))
-            .load(conn)
-            .await
+            .select((q::status, diesel::dsl::count_star()));
+        rows_of!(jobs, q::org_id, rows).load(conn).await
     }
 
-    /// How many jobs finished (succeeded or failed) in each hour from `since`
-    /// (Unix seconds) on, by their last write, as (hour, status, count); hour
-    /// 0 starts at `since`.
+    /// How many of the jobs `rows` takes finished (succeeded or failed) in
+    /// each hour from `since` (Unix seconds) on, by their last write, as
+    /// (hour, status, count); hour 0 starts at `since`.
     pub(crate) async fn count_finished_by_hour(
         conn: &mut Conn,
+        rows: &Rows,
         since: i64,
     ) -> QueryResult<Vec<(i64, i32, i64)>> {
-        use diesel::{dsl::sql, sql_types::Integer};
-        q::table
+        let finished = q::table
             .filter(q::status.eq_any([2, 3]))
             .filter(q::updated_at.ge(since * 1_000))
             .group_by(sql::<(BigInt, Integer)>("hour, status"))
@@ -323,9 +352,8 @@ pub(crate) mod db {
                 sql::<(BigInt, Integer, BigInt)>("(updated_at / 1000 - ")
                     .bind::<BigInt, _>(since)
                     .sql(") / 3600 AS hour, status, COUNT(*)"),
-            )
-            .load(conn)
-            .await
+            );
+        rows_of!(finished, q::org_id, rows).load(conn).await
     }
 
     /// At most `page.limit` jobs last written, latest first, that `filter`
@@ -338,8 +366,7 @@ pub(crate) mod db {
         filter: &Filter<'_>,
         page: Page<(i64, i64)>,
     ) -> QueryResult<Vec<(i64, Task, i64, i64)>> {
-        use diesel::dsl::sql;
-        let mut query = q::table.into_boxed();
+        let mut query = rows_of!(q::table, q::org_id, filter.rows);
         if let Some(network) = filter.network {
             query = query
                 .filter(

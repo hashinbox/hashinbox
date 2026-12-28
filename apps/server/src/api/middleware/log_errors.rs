@@ -65,7 +65,7 @@ mod tests {
             Err(Error::unavailable("node down"))
         }
         async fn denied() -> Result<(), Error> {
-            let needed: scope::Scope = "com.hashinbox.wallets:read".parse().unwrap();
+            let needed: scope::Scope = "com.hashinbox.org.wallets:read".parse().unwrap();
             Err(scope::Denied::new(needed).into())
         }
         let router = Router::new()
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(events::AUTH_DENIED), "{lines:?}");
         assert!(
-            lines[0].contains("scope=\"com.hashinbox.wallets:read\""),
+            lines[0].contains("scope=\"com.hashinbox.org.wallets:read\""),
             "{lines:?}"
         );
     }

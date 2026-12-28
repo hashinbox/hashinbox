@@ -27,7 +27,6 @@ from .models import (
     JobState,
     KeyList,
     LegPage,
-    Listed,
     LogList,
     LogMessages,
     LogTargets,
@@ -40,6 +39,10 @@ from .models import (
     NetworkRoutes,
     NetworkTransactions,
     NewNetwork,
+    OrganizationRead,
+    OrgUser,
+    OrgUserList,
+    RecoveryProof,
     Report,
     RpcAdditions,
     RpcNodeFailureList,
@@ -52,6 +55,7 @@ from .models import (
     SessionRead,
     SetMarketRequest,
     SetRpcNodeState,
+    Setting,
     SettingList,
     Stats,
     TagList,
@@ -65,7 +69,6 @@ from .models import (
     UpdateOwnUserRequest,
     UpdateUserRequest,
     UpdateWalletIndexRequest,
-    User,
     UserKey,
     UserList,
     UserRead,
@@ -73,22 +76,27 @@ from .models import (
     Wallet,
     WalletIndex,
     WalletList,
+    WriteRecoveryRequest,
     WriteSettingRequest,
-    listed_from_json,
 )
 
 # What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
 DEPENDS: dict[str, tuple[str, ...]] = {
-    "com.hashinbox.networks.endpoints": ("com.hashinbox.networks:read",),
-    "com.hashinbox.networks.routes": ("com.hashinbox.networks.endpoints:read",),
-    "com.hashinbox.networks.transactions": ("com.hashinbox.networks:read",),
-    "com.hashinbox.triggers": ("com.hashinbox.wallets",),
-    "com.hashinbox.wallets": ("com.hashinbox.jobs",),
+    "com.hashinbox.org.networks.endpoints": ("com.hashinbox.org.networks:read",),
+    "com.hashinbox.org.networks.routes": ("com.hashinbox.org.networks.endpoints:read",),
+    "com.hashinbox.org.networks.transactions": ("com.hashinbox.org.networks:read",),
+    "com.hashinbox.org.triggers": ("com.hashinbox.org.wallets",),
+    "com.hashinbox.org.wallets": ("com.hashinbox.org.jobs",),
 }
 
 
-# `GET /v1/assets`.
-ASSETS_LIST = Operation(id="assets_list", method="GET", path="/v1/assets", templates=())
+# `GET /api/org/assets`.
+ASSETS_LIST = Operation(
+    id="assets_list",
+    method="GET",
+    path="/api/org/assets",
+    templates=(),
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -107,19 +115,64 @@ async def assets_list(
     client: Client,
     request: AssetsListRequest = AssetsListRequest(),
 ) -> AssetsListResponse:
-    """List every configured asset: `GET /v1/assets`.
+    """List every configured asset: `GET /api/org/assets`.
 
     Every asset of every configured network, with its metadata. This is the only list of assets the wallet routes accept. Any session may read it: every wallet page shows its tickers, decimals and icons.
     """
     return AssetList.from_json(await client.send(request))
 
 
-# `DELETE /v1/user/keys/{id}`.
+# `GET /api/users`.
+ALL_USERS_LIST = Operation(
+    id="all_users_list",
+    method="GET",
+    path="/api/users",
+    templates=("com.hashinbox.users:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllUsersListRequest(Request):
+    """The input of `all_users_list`."""
+
+    # `next_cursor` of the previous page; absent for the first page.
+    cursor: str | None = None
+    # Page size, 1 to 500.
+    limit: int | None = None
+
+    def operation(self) -> Operation:
+        return ALL_USERS_LIST
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.cursor is not None:
+            pairs.append(("cursor", self.cursor))
+        if self.limit is not None:
+            pairs.append(("limit", text(self.limit)))
+        return pairs
+
+
+# The output of `all_users_list`.
+AllUsersListResponse: TypeAlias = UserList
+
+
+async def all_users_list(
+    client: Client,
+    request: AllUsersListRequest = AllUsersListRequest(),
+) -> AllUsersListResponse:
+    """List every user: `GET /api/users`.
+
+    Every user of every organization, or of none, a page in id order; never a password or a secret.
+    """
+    return UserList.from_json(await client.send(request))
+
+
+# `DELETE /api/org/keys/{id}`.
 KEY_REVOKE = Operation(
     id="key_revoke",
     method="DELETE",
-    path="/v1/user/keys/{id}",
-    templates=("com.hashinbox.users.keys",),
+    path="/api/org/keys/{id}",
+    templates=("com.hashinbox.org.keys",),
 )
 
 
@@ -142,19 +195,19 @@ KeyRevokeResponse: TypeAlias = None
 
 
 async def key_revoke(client: Client, request: KeyRevokeRequest) -> KeyRevokeResponse:
-    """Revoke a key: `DELETE /v1/user/keys/{id}`.
+    """Revoke a key: `DELETE /api/org/keys/{id}`.
 
     Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
     """
     await client.send(request)
 
 
-# `POST /v1/user/keys/{id}/rotate`.
+# `POST /api/org/keys/{id}/rotate`.
 KEY_ROTATE = Operation(
     id="key_rotate",
     method="POST",
-    path="/v1/user/keys/{id}/rotate",
-    templates=("com.hashinbox.users.keys",),
+    path="/api/org/keys/{id}/rotate",
+    templates=("com.hashinbox.org.keys",),
 )
 
 
@@ -177,19 +230,19 @@ KeyRotateResponse: TypeAlias = UserKey
 
 
 async def key_rotate(client: Client, request: KeyRotateRequest) -> KeyRotateResponse:
-    """Rotate a key's sessions: `POST /v1/user/keys/{id}/rotate`.
+    """Rotate a key's sessions: `POST /api/org/keys/{id}/rotate`.
 
     Every session the key signed until now answers 401; the key itself keeps working. `id` is the key's id without `hip/`.
     """
     return UserKey.from_json(await client.send(request))
 
 
-# `POST /v1/user/keys`.
+# `POST /api/org/keys`.
 KEYS_CREATE = Operation(
     id="keys_create",
     method="POST",
-    path="/v1/user/keys",
-    templates=("com.hashinbox.users.keys",),
+    path="/api/org/keys",
+    templates=("com.hashinbox.org.keys",),
 )
 
 
@@ -211,19 +264,19 @@ KeysCreateResponse: TypeAlias = CreatedKey
 
 
 async def keys_create(client: Client, request: KeysCreateRequest) -> KeysCreateResponse:
-    """Create a key: `POST /v1/user/keys`.
+    """Create a key: `POST /api/org/keys`.
 
     A key of the caller's user, its scopes covered by the caller's. Its secret is in this answer only.
     """
     return CreatedKey.from_json(await client.send(request))
 
 
-# `GET /v1/user/keys`.
+# `GET /api/org/keys`.
 KEYS_LIST = Operation(
     id="keys_list",
     method="GET",
-    path="/v1/user/keys",
-    templates=("com.hashinbox.users.keys:read",),
+    path="/api/org/keys",
+    templates=("com.hashinbox.org.keys:read",),
 )
 
 
@@ -256,15 +309,52 @@ async def keys_list(
     client: Client,
     request: KeysListRequest = KeysListRequest(),
 ) -> KeysListResponse:
-    """List the keys: `GET /v1/user/keys`.
+    """List the keys: `GET /api/org/keys`.
 
     The caller's user's keys, revoked ones too, a page in id order; never a secret.
     """
     return KeyList.from_json(await client.send(request))
 
 
-# `GET /v1/user`.
-OWN_USER_GET = Operation(id="own_user_get", method="GET", path="/v1/user", templates=())
+# `GET /api/org`.
+ORGANIZATION_GET = Operation(
+    id="organization_get",
+    method="GET",
+    path="/api/org",
+    templates=(),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class OrganizationGetRequest(Request):
+    """The input of `organization_get`."""
+
+    def operation(self) -> Operation:
+        return ORGANIZATION_GET
+
+
+# The output of `organization_get`.
+OrganizationGetResponse: TypeAlias = OrganizationRead
+
+
+async def organization_get(
+    client: Client,
+    request: OrganizationGetRequest = OrganizationGetRequest(),
+) -> OrganizationGetResponse:
+    """Read the organization: `GET /api/org`.
+
+    Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).
+    """
+    return OrganizationRead.from_json(await client.send(request))
+
+
+# `GET /api/user`.
+OWN_USER_GET = Operation(
+    id="own_user_get",
+    method="GET",
+    path="/api/user",
+    templates=(),
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -283,18 +373,18 @@ async def own_user_get(
     client: Client,
     request: OwnUserGetRequest = OwnUserGetRequest(),
 ) -> OwnUserGetResponse:
-    """Read the logged-in user: `GET /v1/user`.
+    """Read the logged-in user: `GET /api/user`.
 
-    The caller's user, its scopes and its two-factor; the calling key too, when a key calls.
+    The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.
     """
     return UserRead.from_json(await client.send(request))
 
 
-# `PUT /v1/user`.
+# `PUT /api/user`.
 OWN_USER_UPDATE = Operation(
     id="own_user_update",
     method="PUT",
-    path="/v1/user",
+    path="/api/user",
     templates=(),
 )
 
@@ -320,18 +410,92 @@ async def own_user_update(
     client: Client,
     request: OwnUserUpdateRequest,
 ) -> OwnUserUpdateResponse:
-    """Change the logged-in user's password: `PUT /v1/user`.
+    """Change the logged-in user's password: `PUT /api/user`.
 
-    Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.
+    Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
     """
     return IssuedSession.from_json(await client.send(request))
 
 
-# `POST /v1/session`.
+# `DELETE /api/user/recovery`.
+RECOVERY_DELETE = Operation(
+    id="recovery_delete",
+    method="DELETE",
+    path="/api/user/recovery",
+    templates=(),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecoveryDeleteRequest(Request):
+    """The input of `recovery_delete`."""
+
+    body: RecoveryProof
+
+    def operation(self) -> Operation:
+        return RECOVERY_DELETE
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `recovery_delete`.
+RecoveryDeleteResponse: TypeAlias = None
+
+
+async def recovery_delete(
+    client: Client,
+    request: RecoveryDeleteRequest,
+) -> RecoveryDeleteResponse:
+    """Remove the logged-in user's recovery passphrase: `DELETE /api/user/recovery`.
+
+    The words log in no more; sessions stay. Asks for the current password or the current words.
+    """
+    await client.send(request)
+
+
+# `PUT /api/user/recovery`.
+RECOVERY_UPDATE = Operation(
+    id="recovery_update",
+    method="PUT",
+    path="/api/user/recovery",
+    templates=(),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecoveryUpdateRequest(Request):
+    """The input of `recovery_update`."""
+
+    body: WriteRecoveryRequest
+
+    def operation(self) -> Operation:
+        return RECOVERY_UPDATE
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `recovery_update`.
+RecoveryUpdateResponse: TypeAlias = IssuedSession
+
+
+async def recovery_update(
+    client: Client,
+    request: RecoveryUpdateRequest,
+) -> RecoveryUpdateResponse:
+    """Set or replace the logged-in user's recovery passphrase: `PUT /api/user/recovery`.
+
+    12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.
+    """
+    return IssuedSession.from_json(await client.send(request))
+
+
+# `POST /api/session`.
 SESSION_CREATE = Operation(
     id="session_create",
     method="POST",
-    path="/v1/session",
+    path="/api/session",
     templates=(),
 )
 
@@ -357,18 +521,18 @@ async def session_create(
     client: Client,
     request: SessionCreateRequest,
 ) -> SessionCreateResponse:
-    """Log in: `POST /v1/session`.
+    """Log in: `POST /api/session`.
 
-    With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
+    With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
     """
     return IssuedSession.from_json(await client.send(request))
 
 
-# `DELETE /v1/session`.
+# `DELETE /api/session`.
 SESSION_DELETE = Operation(
     id="session_delete",
     method="DELETE",
-    path="/v1/session",
+    path="/api/session",
     templates=(),
 )
 
@@ -377,8 +541,7 @@ SESSION_DELETE = Operation(
 class SessionDeleteRequest(Request):
     """The input of `session_delete`."""
 
-    # Every session the issuer (the user, or the key) issued until now:
-    # refused.
+    # Every session the user and their keys issued until now: refused.
     all: bool | None = None
 
     def operation(self) -> Operation:
@@ -399,18 +562,18 @@ async def session_delete(
     client: Client,
     request: SessionDeleteRequest = SessionDeleteRequest(),
 ) -> SessionDeleteResponse:
-    """Log out: `DELETE /v1/session`.
+    """Log out: `DELETE /api/session`.
 
-    Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.
+    Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.
     """
     await client.send(request)
 
 
-# `GET /v1/session`.
+# `GET /api/session`.
 SESSION_GET = Operation(
     id="session_get",
     method="GET",
-    path="/v1/session",
+    path="/api/session",
     templates=(),
 )
 
@@ -431,18 +594,18 @@ async def session_get(
     client: Client,
     request: SessionGetRequest = SessionGetRequest(),
 ) -> SessionGetResponse:
-    """Read the caller's session: `GET /v1/session`.
+    """Read the caller's session: `GET /api/session`.
 
-    The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.
+    The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.
     """
     return SessionRead.from_json(await client.send(request))
 
 
-# `POST /v1/user/2fa/confirm`.
+# `POST /api/user/2fa/confirm`.
 TWO_FACTOR_CONFIRM = Operation(
     id="two_factor_confirm",
     method="POST",
-    path="/v1/user/2fa/confirm",
+    path="/api/user/2fa/confirm",
     templates=(),
 )
 
@@ -463,18 +626,18 @@ async def two_factor_confirm(
     client: Client,
     request: TwoFactorConfirmRequest = TwoFactorConfirmRequest(),
 ) -> TwoFactorConfirmResponse:
-    """Confirm two-factor: `POST /v1/user/2fa/confirm`.
+    """Confirm two-factor: `POST /api/user/2fa/confirm`.
 
     Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
     """
     await client.send(request)
 
 
-# `POST /v1/user/2fa`.
+# `POST /api/user/2fa`.
 TWO_FACTOR_START = Operation(
     id="two_factor_start",
     method="POST",
-    path="/v1/user/2fa",
+    path="/api/user/2fa",
     templates=(),
 )
 
@@ -495,18 +658,18 @@ async def two_factor_start(
     client: Client,
     request: TwoFactorStartRequest = TwoFactorStartRequest(),
 ) -> TwoFactorStartResponse:
-    """Start two-factor: `POST /v1/user/2fa`.
+    """Start two-factor: `POST /api/user/2fa`.
 
-    A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.
+    A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.
     """
     return TwoFactorStarted.from_json(await client.send(request))
 
 
-# `DELETE /v1/user/2fa`.
+# `DELETE /api/user/2fa`.
 TWO_FACTOR_STOP = Operation(
     id="two_factor_stop",
     method="DELETE",
-    path="/v1/user/2fa",
+    path="/api/user/2fa",
     templates=(),
 )
 
@@ -527,19 +690,19 @@ async def two_factor_stop(
     client: Client,
     request: TwoFactorStopRequest = TwoFactorStopRequest(),
 ) -> TwoFactorStopResponse:
-    """Turn two-factor off: `DELETE /v1/user/2fa`.
+    """Turn two-factor off: `DELETE /api/user/2fa`.
 
     Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
     """
     await client.send(request)
 
 
-# `PATCH /v1/users/{id}`.
+# `PATCH /api/org/users/{id}`.
 USER_UPDATE = Operation(
     id="user_update",
     method="PATCH",
-    path="/v1/users/{id}",
-    templates=("com.hashinbox.users",),
+    path="/api/org/users/{id}",
+    templates=("com.hashinbox.org.users",),
 )
 
 
@@ -562,23 +725,23 @@ class UserUpdateRequest(Request):
 
 
 # The output of `user_update`.
-UserUpdateResponse: TypeAlias = User
+UserUpdateResponse: TypeAlias = OrgUser
 
 
 async def user_update(client: Client, request: UserUpdateRequest) -> UserUpdateResponse:
-    """Change a user's scopes, or disable it: `PATCH /v1/users/{id}`.
+    """Change a user's scopes in the organization, or disable it there: `PATCH /api/org/users/{id}`.
 
-    Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.
+    Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.
     """
-    return User.from_json(await client.send(request))
+    return OrgUser.from_json(await client.send(request))
 
 
-# `POST /v1/users`.
+# `POST /api/org/users`.
 USERS_CREATE = Operation(
     id="users_create",
     method="POST",
-    path="/v1/users",
-    templates=("com.hashinbox.users",),
+    path="/api/org/users",
+    templates=("com.hashinbox.org.users",),
 )
 
 
@@ -603,19 +766,19 @@ async def users_create(
     client: Client,
     request: UsersCreateRequest,
 ) -> UsersCreateResponse:
-    """Create a user, or the root user on a fresh install: `POST /v1/users`.
+    """Create a user, or the root user on a fresh install: `POST /api/org/users`.
 
-    With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.
+    With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.
     """
     return CreatedUser.from_json(await client.send(request))
 
 
-# `GET /v1/users`.
+# `GET /api/org/users`.
 USERS_LIST = Operation(
     id="users_list",
     method="GET",
-    path="/v1/users",
-    templates=("com.hashinbox.users:read",),
+    path="/api/org/users",
+    templates=("com.hashinbox.org.users:read",),
 )
 
 
@@ -641,18 +804,18 @@ class UsersListRequest(Request):
 
 
 # The output of `users_list`.
-UsersListResponse: TypeAlias = UserList
+UsersListResponse: TypeAlias = OrgUserList
 
 
 async def users_list(
     client: Client,
     request: UsersListRequest = UsersListRequest(),
 ) -> UsersListResponse:
-    """List the users: `GET /v1/users`.
+    """List the organization's users: `GET /api/org/users`.
 
-    Every user, a page in id order; never a password or a secret.
+    Every user in the organization, a page in id order; never a password or a secret.
     """
-    return UserList.from_json(await client.send(request))
+    return OrgUserList.from_json(await client.send(request))
 
 
 # `GET /health`.
@@ -677,16 +840,16 @@ async def health_get(
 ) -> HealthGetResponse:
     """Read readiness and every indexed network's indexing: `GET /health`.
 
-    Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.
+    Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
     """
     return Report.from_json(await client.send(request))
 
 
-# `GET /v1/version`.
+# `GET /api/version`.
 VERSION_GET = Operation(
     id="version_get",
     method="GET",
-    path="/v1/version",
+    path="/api/version",
     templates=(),
 )
 
@@ -707,19 +870,120 @@ async def version_get(
     client: Client,
     request: VersionGetRequest = VersionGetRequest(),
 ) -> VersionGetResponse:
-    """Read the server's version: `GET /v1/version`.
+    """Read the server's version: `GET /api/version`.
 
-    Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.
+    Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.
     """
     return Version.from_json(await client.send(request))
 
 
-# `GET /v1/jobs/{id}`.
+# `GET /api/jobs`.
+ALL_JOBS_LIST = Operation(
+    id="all_jobs_list",
+    method="GET",
+    path="/api/jobs",
+    templates=("com.hashinbox.jobs:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllJobsListRequest(Request):
+    """The input of `all_jobs_list`."""
+
+    # Only this organization's, by its id; `none`: only the server's own,
+    # no organization's. Absent: every one.
+    org: str | None = None
+    # Only jobs of this chain; with `network`.
+    chain: str | None = None
+    # Only jobs of this network of `chain`.
+    network: str | None = None
+    # Only this kind (`index`, `triggers`, `broadcast`, `prune`).
+    kind: str | None = None
+    # Only jobs in this state; absent, every state but `idle`.
+    state: JobState | None = None
+    # `next_cursor` of the previous page; absent for the first page.
+    cursor: str | None = None
+    # Page size, 1 to 500.
+    limit: int | None = None
+
+    def operation(self) -> Operation:
+        return ALL_JOBS_LIST
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.org is not None:
+            pairs.append(("org", self.org))
+        if self.chain is not None:
+            pairs.append(("chain", self.chain))
+        if self.network is not None:
+            pairs.append(("network", self.network))
+        if self.kind is not None:
+            pairs.append(("kind", self.kind))
+        if self.state is not None:
+            pairs.append(("state", text(self.state)))
+        if self.cursor is not None:
+            pairs.append(("cursor", self.cursor))
+        if self.limit is not None:
+            pairs.append(("limit", text(self.limit)))
+        return pairs
+
+
+# The output of `all_jobs_list`.
+AllJobsListResponse: TypeAlias = JobList
+
+
+async def all_jobs_list(
+    client: Client,
+    request: AllJobsListRequest = AllJobsListRequest(),
+) -> AllJobsListResponse:
+    """List every organization's queued jobs: `GET /api/jobs`.
+
+    As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).
+    """
+    return JobList.from_json(await client.send(request))
+
+
+# `GET /api/jobs/{id}`.
+ANY_JOB_GET = Operation(
+    id="any_job_get",
+    method="GET",
+    path="/api/jobs/{id}",
+    templates=("com.hashinbox.jobs:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AnyJobGetRequest(Request):
+    """The input of `any_job_get`."""
+
+    # The id a send returned.
+    id: str
+
+    def operation(self) -> Operation:
+        return ANY_JOB_GET
+
+    def params(self) -> dict[str, str]:
+        return {"id": self.id}
+
+
+# The output of `any_job_get`.
+AnyJobGetResponse: TypeAlias = Job
+
+
+async def any_job_get(client: Client, request: AnyJobGetRequest) -> AnyJobGetResponse:
+    """Read a queued job of any organization: `GET /api/jobs/{id}`.
+
+    As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.
+    """
+    return Job.from_json(await client.send(request))
+
+
+# `GET /api/org/jobs/{id}`.
 JOB_GET = Operation(
     id="job_get",
     method="GET",
-    path="/v1/jobs/{id}",
-    templates=("com.hashinbox.jobs:read",),
+    path="/api/org/jobs/{id}",
+    templates=("com.hashinbox.org.jobs:read",),
 )
 
 
@@ -742,19 +1006,19 @@ JobGetResponse: TypeAlias = Job
 
 
 async def job_get(client: Client, request: JobGetRequest) -> JobGetResponse:
-    """Read a queued job: `GET /v1/jobs/{id}`.
+    """Read a queued job: `GET /api/org/jobs/{id}`.
 
     The job's outcome, what it was given and what its worker has done; for a broadcast, the transaction it recorded and whether it was sent.
     """
     return Job.from_json(await client.send(request))
 
 
-# `GET /v1/jobs`.
+# `GET /api/org/jobs`.
 JOBS_LIST = Operation(
     id="jobs_list",
     method="GET",
-    path="/v1/jobs",
-    templates=("com.hashinbox.jobs:read",),
+    path="/api/org/jobs",
+    templates=("com.hashinbox.org.jobs:read",),
 )
 
 
@@ -803,16 +1067,241 @@ async def jobs_list(
     client: Client,
     request: JobsListRequest = JobsListRequest(),
 ) -> JobsListResponse:
-    """List queued jobs: `GET /v1/jobs`."""
+    """List queued jobs: `GET /api/org/jobs`."""
     return JobList.from_json(await client.send(request))
 
 
-# `GET /v1/logs/messages`.
+# `GET /api/logs/targets`.
+ALL_LOG_TARGETS_LIST = Operation(
+    id="all_log_targets_list",
+    method="GET",
+    path="/api/logs/targets",
+    templates=("com.hashinbox.logs:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllLogTargetsListRequest(Request):
+    """The input of `all_log_targets_list`."""
+
+    # Only this organization's, by its id; `none`: only the server's own,
+    # no organization's. Absent: every one.
+    org: str | None = None
+
+    def operation(self) -> Operation:
+        return ALL_LOG_TARGETS_LIST
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.org is not None:
+            pairs.append(("org", self.org))
+        return pairs
+
+
+# The output of `all_log_targets_list`.
+AllLogTargetsListResponse: TypeAlias = LogTargets
+
+
+async def all_log_targets_list(
+    client: Client,
+    request: AllLogTargetsListRequest = AllLogTargetsListRequest(),
+) -> AllLogTargetsListResponse:
+    """List the events logged for anyone: `GET /api/logs/targets`.
+
+    As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.
+    """
+    return LogTargets.from_json(await client.send(request))
+
+
+# `GET /api/logs`.
+ALL_LOGS_LIST = Operation(
+    id="all_logs_list",
+    method="GET",
+    path="/api/logs",
+    templates=("com.hashinbox.logs:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllLogsListRequest(Request):
+    """The input of `all_logs_list`."""
+
+    # Only this organization's, by its id; `none`: only the server's own,
+    # no organization's. Absent: every one.
+    org: str | None = None
+    # Only entries of this network, `chain/name` (`bitcoin/regtest`).
+    network: str | None = None
+    # Only entries of this job.
+    job_id: int | None = None
+    # Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+    wallet_id: str | None = None
+    # Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+    transaction_id: str | None = None
+    # Only entries of this trigger, its id.
+    trigger_id: str | None = None
+    # Only entries of this market, its name (`binance`).
+    market: str | None = None
+    # Only entries at this level or more severe: `error`, `warn`, `info`,
+    # `debug` or `trace`.
+    level: str | None = None
+    # With `level`: only entries at exactly that level.
+    only: bool | None = None
+    # Only entries of these events, comma-separated (`rpc.http,index.leg`).
+    target: str | None = None
+    # Only entries from before this Unix ms.
+    before: int | None = None
+    # Only entries from this Unix ms on; a page then lists oldest first.
+    after: int | None = None
+    # `next_cursor` of the previous page; absent for the first page.
+    cursor: str | None = None
+    # Page size, 1 to 500.
+    limit: int | None = None
+
+    def operation(self) -> Operation:
+        return ALL_LOGS_LIST
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.org is not None:
+            pairs.append(("org", self.org))
+        if self.network is not None:
+            pairs.append(("network", self.network))
+        if self.job_id is not None:
+            pairs.append(("job_id", text(self.job_id)))
+        if self.wallet_id is not None:
+            pairs.append(("wallet_id", self.wallet_id))
+        if self.transaction_id is not None:
+            pairs.append(("transaction_id", self.transaction_id))
+        if self.trigger_id is not None:
+            pairs.append(("trigger_id", self.trigger_id))
+        if self.market is not None:
+            pairs.append(("market", self.market))
+        if self.level is not None:
+            pairs.append(("level", self.level))
+        if self.only is not None:
+            pairs.append(("only", text(self.only)))
+        if self.target is not None:
+            pairs.append(("target", self.target))
+        if self.before is not None:
+            pairs.append(("before", text(self.before)))
+        if self.after is not None:
+            pairs.append(("after", text(self.after)))
+        if self.cursor is not None:
+            pairs.append(("cursor", self.cursor))
+        if self.limit is not None:
+            pairs.append(("limit", text(self.limit)))
+        return pairs
+
+
+# The output of `all_logs_list`.
+AllLogsListResponse: TypeAlias = LogList
+
+
+async def all_logs_list(
+    client: Client,
+    request: AllLogsListRequest = AllLogsListRequest(),
+) -> AllLogsListResponse:
+    """List every organization's kept log entries: `GET /api/logs`.
+
+    As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.
+    """
+    return LogList.from_json(await client.send(request))
+
+
+# `GET /api/logs/stream`.
+ALL_LOGS_STREAM = Operation(
+    id="all_logs_stream",
+    method="GET",
+    path="/api/logs/stream",
+    templates=("com.hashinbox.logs:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllLogsStreamRequest(Request):
+    """The input of `all_logs_stream`."""
+
+    # Only this organization's, by its id; `none`: only the server's own,
+    # no organization's. Absent: every one.
+    org: str | None = None
+    # Only entries of this network, `chain/name` (`bitcoin/regtest`).
+    network: str | None = None
+    # Only entries of this job.
+    job_id: int | None = None
+    # Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+    wallet_id: str | None = None
+    # Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+    transaction_id: str | None = None
+    # Only entries of this trigger, its id.
+    trigger_id: str | None = None
+    # Only entries of this market, its name (`binance`).
+    market: str | None = None
+    # Only entries at this level or more severe: `error`, `warn`, `info`,
+    # `debug` or `trace`.
+    level: str | None = None
+    # With `level`: only entries at exactly that level.
+    only: bool | None = None
+    # Only entries of these events, comma-separated (`rpc.http,index.leg`).
+    target: str | None = None
+    # Only entries from before this Unix ms.
+    before: int | None = None
+    # Only entries from this Unix ms on; a page then lists oldest first.
+    after: int | None = None
+    # The last event `id` read: every entry after it first, then the new
+    # ones; absent, the new ones alone.
+    cursor: str | None = None
+
+    def operation(self) -> Operation:
+        return ALL_LOGS_STREAM
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.org is not None:
+            pairs.append(("org", self.org))
+        if self.network is not None:
+            pairs.append(("network", self.network))
+        if self.job_id is not None:
+            pairs.append(("job_id", text(self.job_id)))
+        if self.wallet_id is not None:
+            pairs.append(("wallet_id", self.wallet_id))
+        if self.transaction_id is not None:
+            pairs.append(("transaction_id", self.transaction_id))
+        if self.trigger_id is not None:
+            pairs.append(("trigger_id", self.trigger_id))
+        if self.market is not None:
+            pairs.append(("market", self.market))
+        if self.level is not None:
+            pairs.append(("level", self.level))
+        if self.only is not None:
+            pairs.append(("only", text(self.only)))
+        if self.target is not None:
+            pairs.append(("target", self.target))
+        if self.before is not None:
+            pairs.append(("before", text(self.before)))
+        if self.after is not None:
+            pairs.append(("after", text(self.after)))
+        if self.cursor is not None:
+            pairs.append(("cursor", self.cursor))
+        return pairs
+
+
+def all_logs_stream(
+    streamer: Streamer,
+    request: AllLogsStreamRequest = AllLogsStreamRequest(),
+) -> Stream[RawEvent]:
+    """Stream every organization's new log entries: `GET /api/logs/stream`.
+
+    As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.
+    """
+    return streamer.open(request)
+
+
+# `GET /api/logs/messages`.
 LOG_MESSAGES_LIST = Operation(
     id="log_messages_list",
     method="GET",
-    path="/v1/logs/messages",
-    templates=("com.hashinbox.logs:read",),
+    path="/api/logs/messages",
+    templates=(),
 )
 
 
@@ -832,19 +1321,19 @@ async def log_messages_list(
     client: Client,
     request: LogMessagesListRequest = LogMessagesListRequest(),
 ) -> LogMessagesListResponse:
-    """List the log message templates: `GET /v1/logs/messages`.
+    """List the log message templates: `GET /api/logs/messages`.
 
-    Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.
+    Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.
     """
     return LogMessages.from_json(await client.send(request))
 
 
-# `GET /v1/logs/targets`.
+# `GET /api/org/logs/targets`.
 LOG_TARGETS_LIST = Operation(
     id="log_targets_list",
     method="GET",
-    path="/v1/logs/targets",
-    templates=("com.hashinbox.logs:read",),
+    path="/api/org/logs/targets",
+    templates=("com.hashinbox.org.logs:read",),
 )
 
 
@@ -864,19 +1353,19 @@ async def log_targets_list(
     client: Client,
     request: LogTargetsListRequest = LogTargetsListRequest(),
 ) -> LogTargetsListResponse:
-    """List the logged events: `GET /v1/logs/targets`.
+    """List the logged events: `GET /api/org/logs/targets`.
 
     Every event (`target`) a kept entry has, each once, in order: the values the `target` filter of the log lists and the stream takes.
     """
     return LogTargets.from_json(await client.send(request))
 
 
-# `GET /v1/logs`.
+# `GET /api/org/logs`.
 LOGS_LIST = Operation(
     id="logs_list",
     method="GET",
-    path="/v1/logs",
-    templates=("com.hashinbox.logs:read",),
+    path="/api/org/logs",
+    templates=("com.hashinbox.org.logs:read",),
 )
 
 
@@ -954,19 +1443,19 @@ async def logs_list(
     client: Client,
     request: LogsListRequest = LogsListRequest(),
 ) -> LogsListResponse:
-    """List the kept log entries: `GET /v1/logs`.
+    """List the kept log entries: `GET /api/org/logs`.
 
-    The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
+    The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
     """
     return LogList.from_json(await client.send(request))
 
 
-# `GET /v1/logs/stream`.
+# `GET /api/org/logs/stream`.
 LOGS_STREAM = Operation(
     id="logs_stream",
     method="GET",
-    path="/v1/logs/stream",
-    templates=("com.hashinbox.logs:read",),
+    path="/api/org/logs/stream",
+    templates=("com.hashinbox.org.logs:read",),
 )
 
 
@@ -1037,18 +1526,18 @@ def logs_stream(
     streamer: Streamer,
     request: LogsStreamRequest = LogsStreamRequest(),
 ) -> Stream[RawEvent]:
-    """Stream new log entries: `GET /v1/logs/stream`.
+    """Stream new log entries: `GET /api/org/logs/stream`.
 
     `text/event-stream` of every entry kept from now on that the filters read (those of the list): one event per entry, its `data` a `LogEntry`, its `id` the entry's. A reader too slow for the feed gets `event: missed` with `{"missed": n}`, then the entries after. Comments keep the connection alive. After the stream window (15 s) the answer ends with `event: close`: ask again with the last `id` as `cursor` and every entry since is sent first, none twice.
     """
     return streamer.open(request)
 
 
-# `GET /v1/markets/{name}/candles`.
+# `GET /api/markets/{name}/candles`.
 MARKET_CANDLES_LIST = Operation(
     id="market_candles_list",
     method="GET",
-    path="/v1/markets/{name}/candles",
+    path="/api/markets/{name}/candles",
     templates=(),
 )
 
@@ -1057,7 +1546,7 @@ MARKET_CANDLES_LIST = Operation(
 class MarketCandlesListRequest(Request):
     """The input of `market_candles_list`."""
 
-    # Its name, as `GET /v1/markets` lists it.
+    # Its name, as `GET /api/markets` lists it.
     name: str
     # The asset's ticker (`BTC`).
     asset: str
@@ -1087,18 +1576,18 @@ async def market_candles_list(
     client: Client,
     request: MarketCandlesListRequest,
 ) -> MarketCandlesListResponse:
-    """List a market's hourly candles of an asset: `GET /v1/markets/{name}/candles`.
+    """List a market's hourly candles of an asset: `GET /api/markets/{name}/candles`.
 
     The market's own hourly USD candles of the asset (open, high, low and close of its quotes) from `after` on, at most the last 7 days, oldest first; the current hour's moves until the hour ends. Any session may read them.
     """
     return MarketCandles.from_json(await client.send(request))
 
 
-# `PATCH /v1/markets/{name}`.
+# `PATCH /api/markets/{name}`.
 MARKET_UPDATE = Operation(
     id="market_update",
     method="PATCH",
-    path="/v1/markets/{name}",
+    path="/api/markets/{name}",
     templates=("com.hashinbox.markets",),
 )
 
@@ -1107,7 +1596,7 @@ MARKET_UPDATE = Operation(
 class MarketUpdateRequest(Request):
     """The input of `market_update`."""
 
-    # Its name, as `GET /v1/markets` lists it.
+    # Its name, as `GET /api/markets` lists it.
     name: str
     body: SetMarketRequest
 
@@ -1129,18 +1618,18 @@ async def market_update(
     client: Client,
     request: MarketUpdateRequest,
 ) -> MarketUpdateResponse:
-    """Turn a market's feed on or off: `PATCH /v1/markets/{name}`.
+    """Turn a market's feed on or off: `PATCH /api/markets/{name}`.
 
     Stores whether the market is asked for quotes; the market job reads it on its next tick (within 10 s).
     """
     return MarketListing.from_json(await client.send(request))
 
 
-# `GET /v1/markets`.
+# `GET /api/markets`.
 MARKETS_LIST = Operation(
     id="markets_list",
     method="GET",
-    path="/v1/markets",
+    path="/api/markets",
     templates=(),
 )
 
@@ -1161,19 +1650,19 @@ async def markets_list(
     client: Client,
     request: MarketsListRequest = MarketsListRequest(),
 ) -> MarketsListResponse:
-    """List the markets and the latest prices: `GET /v1/markets`.
+    """List the markets and the latest prices: `GET /api/markets`.
 
     Every market data source: its name, whether it is asked for quotes (`feed`), when it was last changed and when its last quote answered (`last_at`); and, by ticker, each asset's latest USD price: the median close of the current hour's candles. Any session may read it.
     """
     return MarketList.from_json(await client.send(request))
 
 
-# `POST /v1/networks/endpoints`.
+# `POST /api/org/networks/endpoints`.
 ENDPOINTS_CREATE = Operation(
     id="endpoints_create",
     method="POST",
-    path="/v1/networks/endpoints",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/endpoints",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1198,19 +1687,19 @@ async def endpoints_create(
     client: Client,
     request: EndpointsCreateRequest,
 ) -> EndpointsCreateResponse:
-    """Add RPC nodes to one or more networks: `POST /v1/networks/endpoints`.
+    """Add RPC nodes to one or more networks: `POST /api/org/networks/endpoints`.
 
     Appends each node after its network's current ones, stores every changed list in one write (all or none), then sends every later call of those networks to their new lists. A provider's nodes for several networks are added at once this way.
     """
     return NetworkEndpointsChanged.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/blocks/{position}`.
+# `GET /api/org/networks/{chain}/{network}/blocks/{position}`.
 NETWORK_BLOCK_GET = Operation(
     id="network_block_get",
     method="GET",
-    path="/v1/networks/{chain}/{network}/blocks/{position}",
-    templates=("com.hashinbox.networks:read",),
+    path="/api/org/networks/{chain}/{network}/blocks/{position}",
+    templates=("com.hashinbox.org.networks:read",),
 )
 
 
@@ -1218,9 +1707,9 @@ NETWORK_BLOCK_GET = Operation(
 class NetworkBlockGetRequest(Request):
     """The input of `network_block_get`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     # Native position (height or slot).
     position: int
@@ -1244,16 +1733,16 @@ async def network_block_get(
     client: Client,
     request: NetworkBlockGetRequest,
 ) -> NetworkBlockGetResponse:
-    """Read one kept block of a network: `GET /v1/networks/{chain}/{network}/blocks/{position}`."""
+    """Read one kept block of a network: `GET /api/org/networks/{chain}/{network}/blocks/{position}`."""
     return Block.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`.
+# `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`.
 NETWORK_BLOCK_TRANSACTIONS_LIST = Operation(
     id="network_block_transactions_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/blocks/{position}/transactions",
-    templates=("com.hashinbox.networks.transactions:read",),
+    path="/api/org/networks/{chain}/{network}/blocks/{position}/transactions",
+    templates=("com.hashinbox.org.networks.transactions:read",),
 )
 
 
@@ -1261,9 +1750,9 @@ NETWORK_BLOCK_TRANSACTIONS_LIST = Operation(
 class NetworkBlockTransactionsListRequest(Request):
     """The input of `network_block_transactions_list`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     # Native position (height or slot).
     position: int
@@ -1299,16 +1788,16 @@ async def network_block_transactions_list(
     client: Client,
     request: NetworkBlockTransactionsListRequest,
 ) -> NetworkBlockTransactionsListResponse:
-    """List a live block's kept transactions: `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`."""
+    """List a live block's kept transactions: `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`."""
     return BlockTransactions.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/blocks`.
+# `GET /api/org/networks/{chain}/{network}/blocks`.
 NETWORK_BLOCKS_LIST = Operation(
     id="network_blocks_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/blocks",
-    templates=("com.hashinbox.networks:read",),
+    path="/api/org/networks/{chain}/{network}/blocks",
+    templates=("com.hashinbox.org.networks:read",),
 )
 
 
@@ -1316,9 +1805,9 @@ NETWORK_BLOCKS_LIST = Operation(
 class NetworkBlocksListRequest(Request):
     """The input of `network_blocks_list`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     # `next_cursor` of the previous page; absent for the first page.
     cursor: str | None = None
@@ -1348,19 +1837,19 @@ async def network_blocks_list(
     client: Client,
     request: NetworkBlocksListRequest,
 ) -> NetworkBlocksListResponse:
-    """List a network's last kept blocks: `GET /v1/networks/{chain}/{network}/blocks`.
+    """List a network's last kept blocks: `GET /api/org/networks/{chain}/{network}/blocks`.
 
     Live kept blocks, latest first, a page at a time.
     """
     return BlockList.from_json(await client.send(request))
 
 
-# `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+# `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 NETWORK_ENDPOINT_DELETE = Operation(
     id="network_endpoint_delete",
     method="DELETE",
-    path="/v1/networks/{chain}/{network}/endpoints/{id}",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/{chain}/{network}/endpoints/{id}",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1388,19 +1877,19 @@ async def network_endpoint_delete(
     client: Client,
     request: NetworkEndpointDeleteRequest,
 ) -> NetworkEndpointDeleteResponse:
-    """Remove one RPC node of a network: `DELETE /v1/networks/{chain}/{network}/endpoints/{id}`.
+    """Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 
     Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+# `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
 NETWORK_ENDPOINT_FAILURES_LIST = Operation(
     id="network_endpoint_failures_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/endpoints/{id}/failures",
-    templates=("com.hashinbox.networks.endpoints:read",),
+    path="/api/org/networks/{chain}/{network}/endpoints/{id}/failures",
+    templates=("com.hashinbox.org.networks.endpoints:read",),
 )
 
 
@@ -1440,19 +1929,19 @@ async def network_endpoint_failures_list(
     client: Client,
     request: NetworkEndpointFailuresListRequest,
 ) -> NetworkEndpointFailuresListResponse:
-    """List what disabled or enabled one RPC node: `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`.
+    """List what disabled or enabled one RPC node: `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`.
 
     Every failure of the node it cannot recover from (which disabled it: `http_401`, `http_403`, `http_404`, `wrong_chain`, ...) and every disable or enable by hand (`manual`, `enabled`), newest first, a page at a time: when, the kind and why. The newest is its state. A failure it may recover from (a rate limit, a timeout) is in the logs (`rpc.http`).
     """
     return RpcNodeFailureList.from_json(await client.send(request))
 
 
-# `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+# `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 NETWORK_ENDPOINT_STATE_UPDATE = Operation(
     id="network_endpoint_state_update",
     method="PUT",
-    path="/v1/networks/{chain}/{network}/endpoints/{id}/state",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/{chain}/{network}/endpoints/{id}/state",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1484,19 +1973,19 @@ async def network_endpoint_state_update(
     client: Client,
     request: NetworkEndpointStateUpdateRequest,
 ) -> NetworkEndpointStateUpdateResponse:
-    """Enable or disable one RPC node of a network: `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state`.
+    """Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 
     Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
 
-# `POST /v1/networks/{chain}/{network}/endpoints/test`.
+# `POST /api/org/networks/{chain}/{network}/endpoints/test`.
 NETWORK_ENDPOINT_TEST = Operation(
     id="network_endpoint_test",
     method="POST",
-    path="/v1/networks/{chain}/{network}/endpoints/test",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/{chain}/{network}/endpoints/test",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1504,9 +1993,9 @@ NETWORK_ENDPOINT_TEST = Operation(
 class NetworkEndpointTestRequest(Request):
     """The input of `network_endpoint_test`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     body: RpcNodeTest
 
@@ -1528,19 +2017,19 @@ async def network_endpoint_test(
     client: Client,
     request: NetworkEndpointTestRequest,
 ) -> NetworkEndpointTestResponse:
-    """Test an RPC node against a network, without adding it: `POST /v1/networks/{chain}/{network}/endpoints/test`.
+    """Test an RPC node against a network, without adding it: `POST /api/org/networks/{chain}/{network}/endpoints/test`.
 
     Asks the node its chain and tip once, as adding it would, and answers them; nothing is stored. A node that fails, or serves another chain, is refused with why (its chain id said).
     """
     return RpcNodeInfo.from_json(await client.send(request))
 
 
-# `POST /v1/networks/{chain}/{network}/endpoints`.
+# `POST /api/org/networks/{chain}/{network}/endpoints`.
 NETWORK_ENDPOINTS_CREATE = Operation(
     id="network_endpoints_create",
     method="POST",
-    path="/v1/networks/{chain}/{network}/endpoints",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1548,9 +2037,9 @@ NETWORK_ENDPOINTS_CREATE = Operation(
 class NetworkEndpointsCreateRequest(Request):
     """The input of `network_endpoints_create`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     body: RpcNodes
 
@@ -1572,19 +2061,19 @@ async def network_endpoints_create(
     client: Client,
     request: NetworkEndpointsCreateRequest,
 ) -> NetworkEndpointsCreateResponse:
-    """Add RPC nodes to a network: `POST /v1/networks/{chain}/{network}/endpoints`.
+    """Add RPC nodes to a network: `POST /api/org/networks/{chain}/{network}/endpoints`.
 
     Appends the nodes after the network's current ones, stores the list, then sends every later call of the network to it.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/endpoints`.
+# `GET /api/org/networks/{chain}/{network}/endpoints`.
 NETWORK_ENDPOINTS_LIST = Operation(
     id="network_endpoints_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/endpoints",
-    templates=("com.hashinbox.networks.endpoints:read",),
+    path="/api/org/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.org.networks.endpoints:read",),
 )
 
 
@@ -1592,9 +2081,9 @@ NETWORK_ENDPOINTS_LIST = Operation(
 class NetworkEndpointsListRequest(Request):
     """The input of `network_endpoints_list`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
 
     def operation(self) -> Operation:
@@ -1612,19 +2101,19 @@ async def network_endpoints_list(
     client: Client,
     request: NetworkEndpointsListRequest,
 ) -> NetworkEndpointsListResponse:
-    """List a network's RPC nodes: `GET /v1/networks/{chain}/{network}/endpoints`.
+    """List a network's RPC nodes: `GET /api/org/networks/{chain}/{network}/endpoints`.
 
     Its stored nodes in stored order: each one's id, URL (as `PUT` takes it) and position, its calls (`stats`, each written as it finishes) and, while disabled, the record that disabled it (`disabled`: its kind and why; null: enabled).
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
 
-# `PUT /v1/networks/{chain}/{network}/endpoints`.
+# `PUT /api/org/networks/{chain}/{network}/endpoints`.
 NETWORK_ENDPOINTS_REPLACE = Operation(
     id="network_endpoints_replace",
     method="PUT",
-    path="/v1/networks/{chain}/{network}/endpoints",
-    templates=("com.hashinbox.networks.endpoints",),
+    path="/api/org/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.org.networks.endpoints",),
 )
 
 
@@ -1632,9 +2121,9 @@ NETWORK_ENDPOINTS_REPLACE = Operation(
 class NetworkEndpointsReplaceRequest(Request):
     """The input of `network_endpoints_replace`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     body: RpcNodes
 
@@ -1656,19 +2145,19 @@ async def network_endpoints_replace(
     client: Client,
     request: NetworkEndpointsReplaceRequest,
 ) -> NetworkEndpointsReplaceResponse:
-    """Replace a network's RPC nodes: `PUT /v1/networks/{chain}/{network}/endpoints`.
+    """Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
 
     Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/routes`.
+# `GET /api/org/networks/{chain}/{network}/routes`.
 NETWORK_ROUTES_LIST = Operation(
     id="network_routes_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/routes",
-    templates=("com.hashinbox.networks.routes:read",),
+    path="/api/org/networks/{chain}/{network}/routes",
+    templates=("com.hashinbox.org.networks.routes:read",),
 )
 
 
@@ -1676,9 +2165,9 @@ NETWORK_ROUTES_LIST = Operation(
 class NetworkRoutesListRequest(Request):
     """The input of `network_routes_list`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
 
     def operation(self) -> Operation:
@@ -1696,19 +2185,19 @@ async def network_routes_list(
     client: Client,
     request: NetworkRoutesListRequest,
 ) -> NetworkRoutesListResponse:
-    """List a network's routed methods: `GET /v1/networks/{chain}/{network}/routes`.
+    """List a network's routed methods: `GET /api/org/networks/{chain}/{network}/routes`.
 
     Each routed method and the nodes taking turns serving it, round robin. Every other method goes to the network's healthy node with the highest tip.
     """
     return NetworkRoutes.from_json(await client.send(request))
 
 
-# `PUT /v1/networks/{chain}/{network}/routes`.
+# `PUT /api/org/networks/{chain}/{network}/routes`.
 NETWORK_ROUTES_REPLACE = Operation(
     id="network_routes_replace",
     method="PUT",
-    path="/v1/networks/{chain}/{network}/routes",
-    templates=("com.hashinbox.networks.routes",),
+    path="/api/org/networks/{chain}/{network}/routes",
+    templates=("com.hashinbox.org.networks.routes",),
 )
 
 
@@ -1716,9 +2205,9 @@ NETWORK_ROUTES_REPLACE = Operation(
 class NetworkRoutesReplaceRequest(Request):
     """The input of `network_routes_replace`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     body: RpcRoutes
 
@@ -1740,19 +2229,19 @@ async def network_routes_replace(
     client: Client,
     request: NetworkRoutesReplaceRequest,
 ) -> NetworkRoutesReplaceResponse:
-    """Replace a network's routed methods: `PUT /v1/networks/{chain}/{network}/routes`.
+    """Replace a network's routed methods: `PUT /api/org/networks/{chain}/{network}/routes`.
 
     Stores the routes, then sends each routed method round robin over its nodes, and every other method to the healthy node with the highest tip. A routed call failing retryably moves to the next node, then to the network's other nodes. No node is asked.
     """
     return NetworkRoutes.from_json(await client.send(request))
 
 
-# `GET /v1/networks/{chain}/{network}/transactions`.
+# `GET /api/org/networks/{chain}/{network}/transactions`.
 NETWORK_TRANSACTIONS_LIST = Operation(
     id="network_transactions_list",
     method="GET",
-    path="/v1/networks/{chain}/{network}/transactions",
-    templates=("com.hashinbox.networks.transactions:read",),
+    path="/api/org/networks/{chain}/{network}/transactions",
+    templates=("com.hashinbox.org.networks.transactions:read",),
 )
 
 
@@ -1760,9 +2249,9 @@ NETWORK_TRANSACTIONS_LIST = Operation(
 class NetworkTransactionsListRequest(Request):
     """The input of `network_transactions_list`."""
 
-    # Chain name, as `GET /v1/networks` lists it.
+    # Chain name, as `GET /api/org/networks` lists it.
     chain: str
-    # Network name, as `GET /v1/networks` lists it.
+    # Network name, as `GET /api/org/networks` lists it.
     network: str
     # Only pending ones (true), oldest sent first; otherwise (the default)
     # pending and mined in live blocks, newest first.
@@ -1797,16 +2286,16 @@ async def network_transactions_list(
     client: Client,
     request: NetworkTransactionsListRequest,
 ) -> NetworkTransactionsListResponse:
-    """List a network's transactions, or only its pending ones: `GET /v1/networks/{chain}/{network}/transactions`."""
+    """List a network's transactions, or only its pending ones: `GET /api/org/networks/{chain}/{network}/transactions`."""
     return NetworkTransactions.from_json(await client.send(request))
 
 
-# `POST /v1/networks`.
+# `POST /api/org/networks`.
 NETWORKS_CREATE = Operation(
     id="networks_create",
     method="POST",
-    path="/v1/networks",
-    templates=("com.hashinbox.networks",),
+    path="/api/org/networks",
+    templates=("com.hashinbox.org.networks",),
 )
 
 
@@ -1831,19 +2320,19 @@ async def networks_create(
     client: Client,
     request: NetworksCreateRequest,
 ) -> NetworksCreateResponse:
-    """Add a network: `POST /v1/networks`.
+    """Add a network: `POST /api/org/networks`.
 
-    Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+    Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
     """
     return ConfiguredNetwork.from_json(await client.send(request))
 
 
-# `GET /v1/networks`.
+# `GET /api/org/networks`.
 NETWORKS_LIST = Operation(
     id="networks_list",
     method="GET",
-    path="/v1/networks",
-    templates=("com.hashinbox.networks:read",),
+    path="/api/org/networks",
+    templates=("com.hashinbox.org.networks:read",),
 )
 
 
@@ -1863,7 +2352,7 @@ async def networks_list(
     client: Client,
     request: NetworksListRequest = NetworksListRequest(),
 ) -> NetworksListResponse:
-    """List every network, its assets, its RPC nodes, its indexing and its tip: `GET /v1/networks`.
+    """List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
 
     Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
     """
@@ -1903,12 +2392,12 @@ async def openapi_get(
     return response
 
 
-# `PUT /v1/settings/{key}`.
+# `PUT /api/org/settings/{key}`.
 SETTING_UPDATE = Operation(
     id="setting_update",
     method="PUT",
-    path="/v1/settings/{key}",
-    templates=("com.hashinbox.settings", "com.hashinbox.recovery"),
+    path="/api/org/settings/{key}",
+    templates=("com.hashinbox.org.settings",),
 )
 
 
@@ -1916,7 +2405,7 @@ SETTING_UPDATE = Operation(
 class SettingUpdateRequest(Request):
     """The input of `setting_update`."""
 
-    # Its key, as `GET /v1/settings` lists it.
+    # Its key, as `GET /api/org/settings` lists it.
     key: str
     body: WriteSettingRequest
 
@@ -1931,26 +2420,26 @@ class SettingUpdateRequest(Request):
 
 
 # The output of `setting_update`.
-SettingUpdateResponse: TypeAlias = Listed
+SettingUpdateResponse: TypeAlias = Setting
 
 
 async def setting_update(
     client: Client,
     request: SettingUpdateRequest,
 ) -> SettingUpdateResponse:
-    """Write a setting: `PUT /v1/settings/{key}`.
+    """Write a setting: `PUT /api/org/settings/{key}`.
 
-    Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
+    Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.
     """
-    return listed_from_json(await client.send(request))
+    return Setting.from_json(await client.send(request))
 
 
-# `GET /v1/settings`.
+# `GET /api/org/settings`.
 SETTINGS_LIST = Operation(
     id="settings_list",
     method="GET",
-    path="/v1/settings",
-    templates=("com.hashinbox.settings:read",),
+    path="/api/org/settings",
+    templates=("com.hashinbox.org.settings:read",),
 )
 
 
@@ -1970,19 +2459,61 @@ async def settings_list(
     client: Client,
     request: SettingsListRequest = SettingsListRequest(),
 ) -> SettingsListResponse:
-    """List the settings: `GET /v1/settings`.
+    """List the settings: `GET /api/org/settings`.
 
-    Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
+    Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.
     """
     return SettingList.from_json(await client.send(request))
 
 
-# `GET /v1/stats`.
+# `GET /api/stats`.
+ALL_STATS_GET = Operation(
+    id="all_stats_get",
+    method="GET",
+    path="/api/stats",
+    templates=("com.hashinbox.stats:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllStatsGetRequest(Request):
+    """The input of `all_stats_get`."""
+
+    # Only this organization's, by its id; `none`: only the server's own,
+    # no organization's. Absent: every one.
+    org: str | None = None
+
+    def operation(self) -> Operation:
+        return ALL_STATS_GET
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.org is not None:
+            pairs.append(("org", self.org))
+        return pairs
+
+
+# The output of `all_stats_get`.
+AllStatsGetResponse: TypeAlias = Stats
+
+
+async def all_stats_get(
+    client: Client,
+    request: AllStatsGetRequest = AllStatsGetRequest(),
+) -> AllStatsGetResponse:
+    """Read what the store holds of every organization: `GET /api/stats`.
+
+    As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).
+    """
+    return Stats.from_json(await client.send(request))
+
+
+# `GET /api/org/stats`.
 STATS_GET = Operation(
     id="stats_get",
     method="GET",
-    path="/v1/stats",
-    templates=("com.hashinbox.stats:read",),
+    path="/api/org/stats",
+    templates=("com.hashinbox.org.stats:read",),
 )
 
 
@@ -2002,19 +2533,19 @@ async def stats_get(
     client: Client,
     request: StatsGetRequest = StatsGetRequest(),
 ) -> StatsGetResponse:
-    """Read what the store holds and its last day: `GET /v1/stats`.
+    """Read what the store holds and its last day: `GET /api/org/stats`.
 
     Counts across every network, and per hour over the last day: blocks and transactions by chain time (up to the newest kept block), jobs and trigger runs by this server's time.
     """
     return Stats.from_json(await client.send(request))
 
 
-# `POST /v1/wallets/{id}/transactions`.
+# `POST /api/org/wallets/{id}/transactions`.
 WALLET_PAYMENT_SEND = Operation(
     id="wallet_payment_send",
     method="POST",
-    path="/v1/wallets/{id}/transactions",
-    templates=("com.hashinbox.wallets[{id}].transactions",),
+    path="/api/org/wallets/{id}/transactions",
+    templates=("com.hashinbox.org.wallets[{id}].transactions",),
 )
 
 
@@ -2044,19 +2575,19 @@ async def wallet_payment_send(
     client: Client,
     request: WalletPaymentSendRequest,
 ) -> WalletPaymentSendResponse:
-    """Enqueue a payment from a wallet: `POST /v1/wallets/{id}/transactions`.
+    """Enqueue a payment from a wallet: `POST /api/org/wallets/{id}/transactions`.
 
-    Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
+    Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
     """
     return SendAccepted.from_json(await client.send(request))
 
 
-# `GET /v1/wallets/tags`.
+# `GET /api/org/wallets/tags`.
 TAGS_LIST = Operation(
     id="tags_list",
     method="GET",
-    path="/v1/wallets/tags",
-    templates=("com.hashinbox.wallets.tags:read",),
+    path="/api/org/wallets/tags",
+    templates=("com.hashinbox.org.wallets.tags:read",),
 )
 
 
@@ -2089,16 +2620,16 @@ async def tags_list(
     client: Client,
     request: TagsListRequest = TagsListRequest(),
 ) -> TagsListResponse:
-    """List the tags in use: `GET /v1/wallets/tags`."""
+    """List the tags in use: `GET /api/org/wallets/tags`."""
     return TagList.from_json(await client.send(request))
 
 
-# `DELETE /v1/triggers/{id}`.
+# `DELETE /api/org/triggers/{id}`.
 TRIGGER_DELETE = Operation(
     id="trigger_delete",
     method="DELETE",
-    path="/v1/triggers/{id}",
-    templates=("com.hashinbox.triggers",),
+    path="/api/org/triggers/{id}",
+    templates=("com.hashinbox.org.triggers",),
 )
 
 
@@ -2124,16 +2655,16 @@ async def trigger_delete(
     client: Client,
     request: TriggerDeleteRequest,
 ) -> TriggerDeleteResponse:
-    """Delete a trigger and its runs: `DELETE /v1/triggers/{id}`."""
+    """Delete a trigger and its runs: `DELETE /api/org/triggers/{id}`."""
     await client.send(request)
 
 
-# `GET /v1/triggers/{id}`.
+# `GET /api/org/triggers/{id}`.
 TRIGGER_GET = Operation(
     id="trigger_get",
     method="GET",
-    path="/v1/triggers/{id}",
-    templates=("com.hashinbox.triggers:read",),
+    path="/api/org/triggers/{id}",
+    templates=("com.hashinbox.org.triggers:read",),
 )
 
 
@@ -2156,16 +2687,16 @@ TriggerGetResponse: TypeAlias = Trigger
 
 
 async def trigger_get(client: Client, request: TriggerGetRequest) -> TriggerGetResponse:
-    """Read a trigger: `GET /v1/triggers/{id}`."""
+    """Read a trigger: `GET /api/org/triggers/{id}`."""
     return Trigger.from_json(await client.send(request))
 
 
-# `PUT /v1/triggers/{id}`.
+# `PUT /api/org/triggers/{id}`.
 TRIGGER_REPLACE = Operation(
     id="trigger_replace",
     method="PUT",
-    path="/v1/triggers/{id}",
-    templates=("com.hashinbox.triggers",),
+    path="/api/org/triggers/{id}",
+    templates=("com.hashinbox.org.triggers",),
 )
 
 
@@ -2195,19 +2726,19 @@ async def trigger_replace(
     client: Client,
     request: TriggerReplaceRequest,
 ) -> TriggerReplaceResponse:
-    """Replace a trigger: `PUT /v1/triggers/{id}`.
+    """Replace a trigger: `PUT /api/org/triggers/{id}`.
 
     Replaces everything but its id and creation time; a body `id` is refused. Setting `enabled` to false pauses it.
     """
     return Trigger.from_json(await client.send(request))
 
 
-# `GET /v1/triggers/{id}/runs`.
+# `GET /api/org/triggers/{id}/runs`.
 TRIGGER_RUNS_LIST = Operation(
     id="trigger_runs_list",
     method="GET",
-    path="/v1/triggers/{id}/runs",
-    templates=("com.hashinbox.triggers.runs:read",),
+    path="/api/org/triggers/{id}/runs",
+    templates=("com.hashinbox.org.triggers.runs:read",),
 )
 
 
@@ -2245,16 +2776,16 @@ async def trigger_runs_list(
     client: Client,
     request: TriggerRunsListRequest,
 ) -> TriggerRunsListResponse:
-    """List a trigger's latest runs: `GET /v1/triggers/{id}/runs`."""
+    """List a trigger's latest runs: `GET /api/org/triggers/{id}/runs`."""
     return TriggerRunList.from_json(await client.send(request))
 
 
-# `POST /v1/triggers`.
+# `POST /api/org/triggers`.
 TRIGGERS_CREATE = Operation(
     id="triggers_create",
     method="POST",
-    path="/v1/triggers",
-    templates=("com.hashinbox.triggers",),
+    path="/api/org/triggers",
+    templates=("com.hashinbox.org.triggers",),
 )
 
 
@@ -2279,19 +2810,19 @@ async def triggers_create(
     client: Client,
     request: TriggersCreateRequest,
 ) -> TriggersCreateResponse:
-    """Create triggers: `POST /v1/triggers`.
+    """Create triggers: `POST /api/org/triggers`.
 
     Stores every trigger or none, all on one configured network, each with an `id` chosen here that never changes: a template of several triggers (gas funding and sweep) never lands half.
     """
     return TriggerBatchCreated.from_json(await client.send(request))
 
 
-# `GET /v1/triggers`.
+# `GET /api/org/triggers`.
 TRIGGERS_LIST = Operation(
     id="triggers_list",
     method="GET",
-    path="/v1/triggers",
-    templates=("com.hashinbox.triggers:read",),
+    path="/api/org/triggers",
+    templates=("com.hashinbox.org.triggers:read",),
 )
 
 
@@ -2324,16 +2855,16 @@ async def triggers_list(
     client: Client,
     request: TriggersListRequest = TriggersListRequest(),
 ) -> TriggersListResponse:
-    """List triggers: `GET /v1/triggers`."""
+    """List triggers: `GET /api/org/triggers`."""
     return TriggerList.from_json(await client.send(request))
 
 
-# `PUT /v1/wallets/{id}/tags/{tag}`.
+# `PUT /api/org/wallets/{id}/tags/{tag}`.
 WALLET_TAG_ADD = Operation(
     id="wallet_tag_add",
     method="PUT",
-    path="/v1/wallets/{id}/tags/{tag}",
-    templates=("com.hashinbox.wallets[{id}].tags",),
+    path="/api/org/wallets/{id}/tags/{tag}",
+    templates=("com.hashinbox.org.wallets[{id}].tags",),
 )
 
 
@@ -2361,19 +2892,19 @@ async def wallet_tag_add(
     client: Client,
     request: WalletTagAddRequest,
 ) -> WalletTagAddResponse:
-    """Tag a wallet: `PUT /v1/wallets/{id}/tags/{tag}`.
+    """Tag a wallet: `PUT /api/org/wallets/{id}/tags/{tag}`.
 
     Tags the wallet, keyed or watch-only; tagging twice keeps one tag.
     """
     await client.send(request)
 
 
-# `DELETE /v1/wallets/{id}/tags/{tag}`.
+# `DELETE /api/org/wallets/{id}/tags/{tag}`.
 WALLET_TAG_REMOVE = Operation(
     id="wallet_tag_remove",
     method="DELETE",
-    path="/v1/wallets/{id}/tags/{tag}",
-    templates=("com.hashinbox.wallets[{id}].tags",),
+    path="/api/org/wallets/{id}/tags/{tag}",
+    templates=("com.hashinbox.org.wallets[{id}].tags",),
 )
 
 
@@ -2401,19 +2932,19 @@ async def wallet_tag_remove(
     client: Client,
     request: WalletTagRemoveRequest,
 ) -> WalletTagRemoveResponse:
-    """Untag a wallet: `DELETE /v1/wallets/{id}/tags/{tag}`.
+    """Untag a wallet: `DELETE /api/org/wallets/{id}/tags/{tag}`.
 
     Removes the tag from the wallet.
     """
     await client.send(request)
 
 
-# `GET /v1/wallets/{id}`.
+# `GET /api/org/wallets/{id}`.
 WALLET_GET = Operation(
     id="wallet_get",
     method="GET",
-    path="/v1/wallets/{id}",
-    templates=("com.hashinbox.wallets[{id}]:read",),
+    path="/api/org/wallets/{id}",
+    templates=("com.hashinbox.org.wallets[{id}]:read",),
 )
 
 
@@ -2436,19 +2967,19 @@ WalletGetResponse: TypeAlias = Wallet
 
 
 async def wallet_get(client: Client, request: WalletGetRequest) -> WalletGetResponse:
-    """Read one wallet's public metadata: `GET /v1/wallets/{id}`.
+    """Read one wallet's public metadata: `GET /api/org/wallets/{id}`.
 
     The wallet's network, canonical address, whether it is keyed, the assets it is indexed in and how far each is; never its key.
     """
     return Wallet.from_json(await client.send(request))
 
 
-# `DELETE /v1/wallets/{id}/indexes/{asset}`.
+# `DELETE /api/org/wallets/{id}/indexes/{asset}`.
 WALLET_INDEX_DELETE = Operation(
     id="wallet_index_delete",
     method="DELETE",
-    path="/v1/wallets/{id}/indexes/{asset}",
-    templates=("com.hashinbox.wallets[{id}].indexes",),
+    path="/api/org/wallets/{id}/indexes/{asset}",
+    templates=("com.hashinbox.org.wallets[{id}].indexes",),
 )
 
 
@@ -2476,19 +3007,19 @@ async def wallet_index_delete(
     client: Client,
     request: WalletIndexDeleteRequest,
 ) -> WalletIndexDeleteResponse:
-    """Stop indexing a wallet in an asset: `DELETE /v1/wallets/{id}/indexes/{asset}`.
+    """Stop indexing a wallet in an asset: `DELETE /api/org/wallets/{id}/indexes/{asset}`.
 
     Forgets the index and its progress: its balance and history are no longer read. Creating it again starts from its new start.
     """
     await client.send(request)
 
 
-# `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+# `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
 WALLET_INDEX_LEGS_LIST = Operation(
     id="wallet_index_legs_list",
     method="GET",
-    path="/v1/wallets/{id}/indexes/{asset}/legs",
-    templates=("com.hashinbox.wallets[{id}].indexes:read",),
+    path="/api/org/wallets/{id}/indexes/{asset}/legs",
+    templates=("com.hashinbox.org.wallets[{id}].indexes:read",),
 )
 
 
@@ -2528,19 +3059,19 @@ async def wallet_index_legs_list(
     client: Client,
     request: WalletIndexLegsListRequest,
 ) -> WalletIndexLegsListResponse:
-    """List an index's mined legs: `GET /v1/wallets/{id}/indexes/{asset}/legs`.
+    """List an index's mined legs: `GET /api/org/wallets/{id}/indexes/{asset}/legs`.
 
     The index's legs in live blocks, latest first, each with the balance right after it. Its pending legs are on the index itself.
     """
     return LegPage.from_json(await client.send(request))
 
 
-# `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+# `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
 WALLET_INDEX_RECONCILE = Operation(
     id="wallet_index_reconcile",
     method="POST",
-    path="/v1/wallets/{id}/indexes/{asset}/reconcile",
-    templates=("com.hashinbox.wallets[{id}].indexes",),
+    path="/api/org/wallets/{id}/indexes/{asset}/reconcile",
+    templates=("com.hashinbox.org.wallets[{id}].indexes",),
 )
 
 
@@ -2568,19 +3099,19 @@ async def wallet_index_reconcile(
     client: Client,
     request: WalletIndexReconcileRequest,
 ) -> WalletIndexReconcileResponse:
-    """Reconcile a wallet's index with the chain's balance: `POST /v1/wallets/{id}/indexes/{asset}/reconcile`.
+    """Reconcile a wallet's index with the chain's balance: `POST /api/org/wallets/{id}/indexes/{asset}/reconcile`.
 
     Deletes the index's mined legs above the chain's final block and unsets its progress: its balances read null until the next indexing step reads the chain's balance at a final block, appends one `adjustment` leg of the difference and reads on from there. Pending legs stay. Corrects what indexing cannot see, such as ether a contract sent. Only on chains that read balances (Solana, Ethereum).
     """
     return WalletIndex.from_json(await client.send(request))
 
 
-# `PATCH /v1/wallets/{id}/indexes/{asset}`.
+# `PATCH /api/org/wallets/{id}/indexes/{asset}`.
 WALLET_INDEX_UPDATE = Operation(
     id="wallet_index_update",
     method="PATCH",
-    path="/v1/wallets/{id}/indexes/{asset}",
-    templates=("com.hashinbox.wallets[{id}].indexes",),
+    path="/api/org/wallets/{id}/indexes/{asset}",
+    templates=("com.hashinbox.org.wallets[{id}].indexes",),
 )
 
 
@@ -2612,19 +3143,19 @@ async def wallet_index_update(
     client: Client,
     request: WalletIndexUpdateRequest,
 ) -> WalletIndexUpdateResponse:
-    """Pause or resume a wallet's index: `PATCH /v1/wallets/{id}/indexes/{asset}`.
+    """Pause or resume a wallet's index: `PATCH /api/org/wallets/{id}/indexes/{asset}`.
 
     `paused`: skipped, no facts kept for blocks while paused; what is kept stays. `indexing`: from `paused` or `no_data` (clearing its reason), it continues from its last indexed block, backfilling what it missed. On a chain that reads balances (Solana, Ethereum) one left behind the chain's final block is not read back: its balance is read there and one `adjustment` leg closes the gap.
     """
     return WalletIndex.from_json(await client.send(request))
 
 
-# `POST /v1/wallets/{id}/indexes`.
+# `POST /api/org/wallets/{id}/indexes`.
 WALLET_INDEXES_CREATE = Operation(
     id="wallet_indexes_create",
     method="POST",
-    path="/v1/wallets/{id}/indexes",
-    templates=("com.hashinbox.wallets[{id}].indexes",),
+    path="/api/org/wallets/{id}/indexes",
+    templates=("com.hashinbox.org.wallets[{id}].indexes",),
 )
 
 
@@ -2654,19 +3185,19 @@ async def wallet_indexes_create(
     client: Client,
     request: WalletIndexesCreateRequest,
 ) -> WalletIndexesCreateResponse:
-    """Index a wallet in an asset: `POST /v1/wallets/{id}/indexes`.
+    """Index a wallet in an asset: `POST /api/org/wallets/{id}/indexes`.
 
     Indexes the wallet in `asset` from `start` (absent: the chain's tip), at once (the network's next indexing step picks it). An asset already indexed keeps its first start (200). A `start` above the chain's tip, or below it less the network's `max_depth`, is refused (400). On a chain that reads balances (Solana, Ethereum) the index starts at the chain's final block whatever `start` says (kept as `requested_from`): its balances are null until the chain's balance read there opens it with an `adjustment` leg. A start the node no longer serves moves forward to the first block it serves before indexing begins.
     """
     return WalletIndex.from_json(await client.send(request))
 
 
-# `POST /v1/wallets`.
+# `POST /api/org/wallets`.
 WALLETS_CREATE = Operation(
     id="wallets_create",
     method="POST",
-    path="/v1/wallets",
-    templates=("com.hashinbox.wallets",),
+    path="/api/org/wallets",
+    templates=("com.hashinbox.org.wallets",),
 )
 
 
@@ -2691,19 +3222,19 @@ async def wallets_create(
     client: Client,
     request: WalletsCreateRequest,
 ) -> WalletsCreateResponse:
-    """Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /v1/wallets`.
+    """Import a wallet's key, watch an address, or generate a wallet, in one configured network: `POST /api/org/wallets`.
 
-    With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
+    With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
     """
     return Wallet.from_json(await client.send(request))
 
 
-# `GET /v1/wallets`.
+# `GET /api/org/wallets`.
 WALLETS_LIST = Operation(
     id="wallets_list",
     method="GET",
-    path="/v1/wallets",
-    templates=("com.hashinbox.wallets:read",),
+    path="/api/org/wallets",
+    templates=("com.hashinbox.org.wallets:read",),
 )
 
 
@@ -2736,7 +3267,7 @@ async def wallets_list(
     client: Client,
     request: WalletsListRequest = WalletsListRequest(),
 ) -> WalletsListResponse:
-    """List the wallets: `GET /v1/wallets`.
+    """List the wallets: `GET /api/org/wallets`.
 
     Keyed wallets and watched addresses, a page in wallet ID order, each with its tags and its indexes: their balances (exact atomic units), progress and legs. A caller granted only some wallets reads each by its ID.
     """

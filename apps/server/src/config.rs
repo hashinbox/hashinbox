@@ -80,6 +80,12 @@ pub(crate) struct Serve {
     /// accepted.
     #[arg(long, env = "HASHINBOX_TLS_TERMINATED_UPSTREAM")]
     tls_terminated_upstream: bool,
+    /// Many organizations, each at its own subdomain of this domain
+    /// (`example.com`): a request names its own with `X-Org`, which the proxy
+    /// in front sets, and one login opens all of a user's. Without it there
+    /// is one, `default`.
+    #[arg(long, env = "HASHINBOX_MULTITENANT", value_name = "DOMAIN")]
+    pub(crate) multitenant: Option<String>,
     /// The least severe event logged: off, error, warn, info, debug or
     /// trace.
     #[arg(long, env = "HASHINBOX_LOG_LEVEL", default_value = "info")]
@@ -92,8 +98,9 @@ pub(crate) struct Serve {
     #[arg(long = "log-db", value_parser = target_level)]
     pub(crate) log_db: Vec<(String, LevelFilter)>,
     /// A preset for an empty database: inline JSON (starting with `{`) or
-    /// a JSON file's path, `{"root": {email, name, password}, "settings":
-    /// {key: value}}`. Not read once a user exists.
+    /// a JSON file's path, `{"root": {email, name, password,
+    /// recovery_passphrase}, "settings": {key: value}}`, the passphrase
+    /// optional. Not read once a user exists.
     #[arg(long = "config", env = "HASHINBOX_CONFIG", hide_env_values = true)]
     pub(crate) bootstrap: Option<String>,
 }
@@ -111,15 +118,30 @@ fn target_level(text: &str) -> error::Result<(String, LevelFilter)> {
 }
 
 impl Serve {
-    /// Refuses a non-loopback `bind` without `--tls-terminated-upstream`.
+    /// Refuses a non-loopback `bind` without `--tls-terminated-upstream`,
+    /// and `--multitenant` that is no domain or on an embedded database.
     ///
     /// # Errors
     ///
-    /// When it is one.
+    /// When it is one, or the database's URL is none.
     pub(crate) fn validate(&self) -> Result<(), AnyError> {
         ensure!(
             self.bind.ip().is_loopback() || self.tls_terminated_upstream,
             "a non-loopback listener requires upstream TLS termination"
+        );
+        let Some(domain) = &self.multitenant else {
+            return Ok(());
+        };
+        let known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c);
+        ensure!(
+            domain.contains('.')
+                && domain.chars().all(known)
+                && domain.split('.').all(|label| !label.is_empty()),
+            "--multitenant (HASHINBOX_MULTITENANT) must be a domain, as example.com"
+        );
+        ensure!(
+            self.storage.url()?.embedded()?.is_none(),
+            "--multitenant needs a Postgres of its own, not ?embedded="
         );
         Ok(())
     }

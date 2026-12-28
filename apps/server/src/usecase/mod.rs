@@ -10,10 +10,12 @@
 //! events (`DbLayer`) and reads them back, `sdk` puts
 //! `base`'s store traits on the models, `tasks` is the job queue, `trigger`
 //! the trigger package's store, `market` the markets' USD quotes, and
-//! `workers` are the background jobs with their executor.
+//! `workers` are the background jobs with their executor. `containers` holds
+//! each organization's running networks.
 
 pub(crate) mod blocks;
 pub(crate) mod bootstrap;
+pub(crate) mod containers;
 mod decorators;
 pub(crate) mod indexes;
 pub(crate) mod logs;
@@ -30,7 +32,8 @@ pub(crate) mod users;
 pub(crate) mod wallets;
 pub(crate) mod workers;
 
-pub(crate) use networks::{Chains, Networks};
+pub(crate) use containers::Containers;
+pub(crate) use networks::Chains;
 pub(crate) use nodes::Open;
 #[cfg(test)]
 pub(crate) use nodes::http;
@@ -42,9 +45,12 @@ pub(crate) fn network_label(network: &base::Network) -> String {
 }
 
 /// The span a network's work runs in: every event inside names it
-/// (`network=chain/name`).
-pub(crate) fn network_span(network: &base::Network) -> tracing::Span {
-    tracing::info_span!("network", network = %network_label(network))
+/// (`network=chain/name`) and whose it is (`org`).
+pub(crate) fn network_span(
+    org: &crate::models::organization::OrgId,
+    network: &base::Network,
+) -> tracing::Span {
+    tracing::info_span!("network", %org, network = %network_label(network))
 }
 
 /// Now, Unix ms.

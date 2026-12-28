@@ -1,4 +1,4 @@
-//! `/v1/wallets/{id}/indexes` and `/v1/wallets/{id}/indexes/{asset}`: the
+//! `/api/org/wallets/{id}/indexes` and `/api/org/wallets/{id}/indexes/{asset}`: the
 //! indexes of a kept wallet, one per asset. Create one from a start (070's
 //! rules: `max_depth`; a start the node no longer serves moves forward; a
 //! chain that reads balances starts at its final block), at once; pause or
@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, ResultExt as _, ensure};
 
@@ -22,22 +22,27 @@ use crate::models::Session;
 use super::wallets::WalletPath;
 use crate::api::create_status;
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     models::{
+        organization::OrgId,
         wallet::WalletId,
         wallet_index::{self, IndexState, WalletIndex},
     },
     usecase::wallets,
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(create))
-        .routes(routes!(update, remove))
-        .routes(routes!(reconcile))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(create));
+        r.routes(routes!(update, remove));
+        r.routes(routes!(reconcile));
+    });
 }
 
-/// `POST /v1/wallets/{id}/indexes` body.
+/// `POST /api/org/wallets/{id}/indexes` body.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = CreateWalletIndexRequest)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +60,7 @@ struct CreateRequest {
 
 #[scope::utoipa(
     post,
-    path = "/v1/wallets/{id}/indexes",
+    path = "/api/org/wallets/{id}/indexes",
     operation_id = "wallet_indexes_create",
     summary = "Index a wallet in an asset",
     description = "Indexes the wallet in `asset` from `start` (absent: the chain's tip), at once (the network's next \
@@ -84,16 +89,28 @@ struct CreateRequest {
     tag = "wallets"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WalletIndex>), Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].indexes",
+        id = path.id
+    );
     let Json(request) = request?;
     let id = WalletId::parse(&path.id)?;
-    let container = &state.container;
-    let index = wallets::create_index(container, &state.db, &id, &request.asset, request.start);
+    let container = &*state.containers.get(&org).await?;
+    let index = wallets::create_index(
+        container,
+        &state.db,
+        &org,
+        &id,
+        &request.asset,
+        request.start,
+    );
     let (created, index) = index.await?;
     Ok((create_status(created), Json(index)))
 }
@@ -115,7 +132,7 @@ impl IndexPath {
     }
 }
 
-/// `PATCH /v1/wallets/{id}/indexes/{asset}` body.
+/// `PATCH /api/org/wallets/{id}/indexes/{asset}` body.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = UpdateWalletIndexRequest)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +157,7 @@ impl UpdateRequest {
 
 #[scope::utoipa(
     patch,
-    path = "/v1/wallets/{id}/indexes/{asset}",
+    path = "/api/org/wallets/{id}/indexes/{asset}",
     operation_id = "wallet_index_update",
     summary = "Pause or resume a wallet's index",
     description = "`paused`: skipped, no facts kept for blocks while paused; what is kept \
@@ -162,26 +179,33 @@ impl UpdateRequest {
     tag = "wallets"
 )]
 async fn update(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
     request: Result<Json<UpdateRequest>, JsonRejection>,
 ) -> Result<Json<WalletIndex>, Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].indexes",
+        id = path.id
+    );
     let Json(request) = request?;
     let index_state = request.index_state()?;
-    let (address, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let container = state.containers.get(&org).await?;
+    let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     // On a chain that reads balances a resumed index left behind the final
     // block settles there (the indexer's).
     let found = dsql::with_conn(&state.db, async |c| {
         dsql::begin(c, async |tx| {
             if index_state == base::IndexState::Indexing {
-                wallet_index::db::resume(tx, &index).await?;
+                wallet_index::db::resume(tx, &org, &index).await?;
             } else {
-                let asset = Some(path.asset.as_str());
-                wallet_index::db::update_state(tx, &address, asset, index_state, None).await?;
+                wallet_index::db::pause(tx, &org, &index).await?;
             }
-            wallet_index::db::get_at_tip(tx, &index).await.optional()
+            wallet_index::db::get_at_tip(tx, &org, &index)
+                .await
+                .optional()
         })
         .await
     });
@@ -194,7 +218,7 @@ async fn update(
 
 #[scope::utoipa(
     delete,
-    path = "/v1/wallets/{id}/indexes/{asset}",
+    path = "/api/org/wallets/{id}/indexes/{asset}",
     operation_id = "wallet_index_delete",
     summary = "Stop indexing a wallet in an asset",
     description = "Forgets the index and its progress: its balance and history are no longer \
@@ -211,15 +235,21 @@ async fn update(
     tag = "wallets"
 )]
 async fn remove(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].indexes",
+        id = path.id
+    );
     // The index and its progress.
-    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let container = state.containers.get(&org).await?;
+    let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     let removed = dsql::with_conn(&state.db, async |c| {
-        wallet_index::db::delete(c, &index).await
+        wallet_index::db::delete(c, &org, &index).await
     });
     ensure!(removed.await? != 0, NotFound, "no such index");
     Ok(StatusCode::NO_CONTENT)
@@ -227,7 +257,7 @@ async fn remove(
 
 #[scope::utoipa(
     post,
-    path = "/v1/wallets/{id}/indexes/{asset}/reconcile",
+    path = "/api/org/wallets/{id}/indexes/{asset}/reconcile",
     operation_id = "wallet_index_reconcile",
     summary = "Reconcile a wallet's index with the chain's balance",
     description = "Deletes the index's mined legs above the chain's final block and \
@@ -251,14 +281,20 @@ async fn remove(
     tag = "wallets"
 )]
 async fn reconcile(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
 ) -> Result<(StatusCode, Json<WalletIndex>), Error> {
-    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(
+        session,
+        "com.hashinbox.org.wallets[{id}].indexes",
+        id = path.id
+    );
     let id = path.wallet()?;
+    let container = state.containers.get(&org).await?;
     let index = dsql::with_conn(&state.db, async |c| {
-        wallets::reconcile(&state.container, c, &id, &path.asset).await
+        wallets::reconcile(&container, c, &org, &id, &path.asset).await
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(index)))

@@ -96,6 +96,7 @@ Each flag of `serve` has an env fallback:
 - `--bind` (`HASHINBOX_BIND`): default `127.0.0.1:8080`; image: `0.0.0.0:8080`, port 8080.
 - `--tls-terminated-upstream` (`HASHINBOX_TLS_TERMINATED_UPSTREAM`): allows a non-loopback bind;
   the image runs with it.
+- `--multitenant <domain>` (`HASHINBOX_MULTITENANT`): many organizations, each request's named by `X-Org`; see `docs/Caddyfile.example`.
 - `--config` (`HASHINBOX_CONFIG`): the first-account preset; `--log-level` (`HASHINBOX_LOG_LEVEL`).
 - Image: volume `/data`, uid 10001; health check `GET /health`.
 

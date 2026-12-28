@@ -189,7 +189,7 @@ fn a_session_can_an_operation_with_its_holes_filled() {
     let secret = vectors("session.json");
     let secret = Secret::parse(text(&secret["id"]), text(&secret["secret"])).unwrap();
     let issue = Issue::new()
-        .scope("com.hashinbox.wallets[a b]:read")
+        .scope("com.hashinbox.org.wallets[a b]:read")
         .unwrap();
     let session = secret.issue(issue).unwrap();
     assert!(session.can(&WALLET_GET, &[("id", "a b")]));

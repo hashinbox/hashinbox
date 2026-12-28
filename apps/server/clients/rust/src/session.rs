@@ -27,7 +27,8 @@ pub struct Session {
     /// `sub`: a user's id, or whom a key's session is for.
     pub subject: Option<String>,
     /// `scopes`, unpacked and expanded with [`DEPENDS`]: what the server
-    /// checks.
+    /// checks. Empty for a session that claims none: a login's, which may do
+    /// what its user may (`GET /api/user`).
     pub scopes: Scopes,
     /// `iat`, Unix seconds.
     pub issued_at: i64,
@@ -73,6 +74,7 @@ pub(crate) struct Claims {
     pub(crate) exp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) jti: Option<String>,
+    #[serde(default)]
     pub(crate) scopes: Packed,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) amr: Vec<Amr>,

@@ -33,6 +33,7 @@ async fn main() -> Result<(), AnyError> {
                 db: flags.storage.url()?,
                 bind: flags.bind,
                 api_base: config::api_base()?,
+                multitenant: flags.multitenant,
                 preset: flags.bootstrap,
                 log_level: flags.log_level,
                 log: flags.log,

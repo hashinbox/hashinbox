@@ -9,7 +9,7 @@ import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { jobsList, type Job } from '@hashinbox/client';
+import { allJobsList, allJobsListOperation, jobsList, type Job } from '@hashinbox/client';
 import { api } from '@/api/client';
 import { Empty } from '@/_components/empty';
 import { EmptyRow } from '@/_components/table';
@@ -22,6 +22,8 @@ import { valueOf, type Tag } from '@/_components/tag';
 import { Tags } from '@/_components/tags';
 import { segments } from '@/route';
 import { fail, useApp } from '@/store/app';
+import { settings } from '@/settings';
+import { useCan } from '@/store/session';
 
 const BEAT_MS = 4000;
 /** Every job kind there is, as the filter names them. */
@@ -81,8 +83,9 @@ function next(job: Job): ReactNode {
   return job.run_at === 0 ? 'now' : <When at={job.run_at} due />;
 }
 
-/** The queue, latest written first, filtered by network, kind and state. */
+/** The queue (every organization's and the server's own, when the user may), latest written first, filtered by network, kind and state. */
 export function Jobs() {
+  const readsAll = useCan(allJobsListOperation) && !settings.multitenant;
   const listings = useApp((s) => s.listings);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [tags, setTags] = useState<Filter[]>([]);
@@ -99,12 +102,12 @@ export function Jobs() {
       ...(kind ? { kind } : {}),
       ...(state ? { state: state as Job['state'] } : {}),
     };
-    jobsList(api, query)
+    (readsAll ? allJobsList : jobsList)(api, query)
       .then((list) => {
         setJobs(list.jobs);
       })
       .catch(fail);
-  }, [network, kind, state]);
+  }, [readsAll, network, kind, state]);
 
   useEffect(() => {
     refresh();

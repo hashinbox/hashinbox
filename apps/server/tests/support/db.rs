@@ -7,7 +7,7 @@
 
 use dsql::prelude::SimpleAsyncConnection as _;
 
-use crate::{db::Db, usecase::sdk::Stores};
+use crate::{db::Db, models::organization::OrgId, usecase::sdk::Stores};
 
 /// `sql` with its blob literals (`x'0a'`) as Postgres writes them:
 /// `'\x0a'`.
@@ -75,6 +75,43 @@ pub(crate) fn url(directory: &tempfile::TempDir) -> dsql::Url {
     dsql::Url::parse(&url).expect("a URL")
 }
 
+/// The tables [`rows`] fills in the organization of.
+const OWNED: [&str; 10] = [
+    "block",
+    "\"transaction\"",
+    "leg",
+    "wallet",
+    "wallet_index",
+    "transaction_index",
+    "network",
+    "network_asset",
+    "network_index",
+    "network_endpoint",
+];
+
+/// `sql` (as [`blobs`] writes it) with every row it inserts into a table of
+/// [`OWNED`] without an organization being `org`'s: the column has a default
+/// while it runs, and none after, so the server's own writes must name one.
+pub(crate) fn rows(org: &str, sql: &str) -> String {
+    let each = |change: &str| {
+        OWNED
+            .map(|table| format!("ALTER TABLE {table} ALTER org_id {change};"))
+            .concat()
+    };
+    let (set, unset) = (each(&format!("SET DEFAULT '{org}'")), each("DROP DEFAULT"));
+    format!("{set}{};{unset}", blobs(sql))
+}
+
+/// The scripted network and its native asset, as rows of `org`.
+pub(crate) fn scripted(org: &str) -> String {
+    let network = "
+        INSERT INTO network (chain, network, testnet, enabled, block_time_ms, confirmations)
+        VALUES ('bitcoin', 'regtest', TRUE, TRUE, 600000, 0);
+        INSERT INTO network_asset (chain, network, asset, kind, ticker, decimals)
+        VALUES ('bitcoin', 'regtest', 'native', 'native', 'BTC', 8)";
+    rows(org, network)
+}
+
 /// A new database with the schema applied, and its directory.
 pub(crate) async fn fresh() -> (Db, tempfile::TempDir) {
     let directory = directory().await;
@@ -91,17 +128,11 @@ pub(crate) async fn seeded() -> (Stores, Db, tempfile::TempDir) {
     let (db, directory) = fresh().await;
     let mut conn = db.conn().await.expect("a connection");
     dsql::begin(&mut conn, async |tx| {
-        tx.batch_execute(
-            "
-            INSERT INTO network (chain, network, testnet, enabled, block_time_ms, confirmations)
-            VALUES ('bitcoin', 'regtest', TRUE, TRUE, 600000, 0);
-            INSERT INTO network_asset (chain, network, asset, kind, ticker, decimals)
-            VALUES ('bitcoin', 'regtest', 'native', 'native', 'BTC', 8);",
-        )
-        .await
+        tx.batch_execute(&scripted("default")).await
     })
     .await
     .expect("the scripted network is seeded");
     drop(conn);
-    (Stores::new(db.clone(), Default::default()), db, directory)
+    let stores = Stores::new(db.clone(), OrgId::default_org(), Default::default());
+    (stores, db, directory)
 }

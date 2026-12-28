@@ -28,7 +28,7 @@ type Asset struct {
 	Ticker *string `json:"ticker"`
 }
 
-// AssetList is `GET /v1/assets`: every configured asset.
+// AssetList is `GET /api/org/assets`: every configured asset.
 type AssetList struct {
 	// Assets in network, then id, order.
 	Assets []Listing `json:"assets"`
@@ -56,7 +56,7 @@ type Block struct {
 	Timestamp *int64 `json:"timestamp,omitempty"`
 }
 
-// BlockList is `GET /v1/networks/{chain}/{network}/blocks`: a page of blocks.
+// BlockList is `GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks.
 type BlockList struct {
 	// Live kept blocks, latest first.
 	Blocks []Block `json:"blocks"`
@@ -65,7 +65,7 @@ type BlockList struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
-// BlockTransactions is `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+// BlockTransactions is `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
 // page of a block's transactions.
 type BlockTransactions struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
@@ -126,36 +126,36 @@ type ConfiguredNetwork struct {
 	Tip     LiveTip `json:"tip"`
 }
 
-// CreateKeyRequest is `POST /v1/user/keys` body.
+// CreateKeyRequest is `POST /api/org/keys` body.
 type CreateKeyRequest struct {
 	// Unix ms it stops working; never when absent.
 	ExpiresAt *int64 `json:"expires_at,omitempty"`
 	// What it is for, 1 to 128 characters: `shop backend`.
 	Name string `json:"name"`
-	// Its scopes, packed, covered by the caller's; the caller's when
-	// absent.
+	// Its scopes, packed, `com.hashinbox.org` or below, covered by the
+	// caller's; the caller's in the organization when absent.
 	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
 }
 
-// CreateSessionRequest is `POST /v1/session` body: `email` and `password` or `passphrase` (and
+// CreateSessionRequest is `POST /api/session` body: `email` and `password` or `passphrase` (and
 // the `X-Totp` header) log in.
 type CreateSessionRequest struct {
 	// A login: the user's email.
 	Email *string `json:"email,omitempty"`
-	// A login: the recovery passphrase (12 words, any spacing or case),
-	// for any user; or `password`, not both.
+	// A login: the user's recovery passphrase (12 words, any spacing or
+	// case); or `password`, not both.
 	Passphrase *string `json:"passphrase,omitempty"`
 	// A login: the user's password; or `passphrase`, not both.
 	Password *string `json:"password,omitempty"`
-	// Fewer scopes than the user's, packed
-	// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-	// absent.
+	// Fewer scopes than the user's, everywhere or in any organization,
+	// packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+	// they change, when absent.
 	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
 	// Seconds it lasts, 1 or more; 43200 when absent.
 	TTL *int64 `json:"ttl,omitempty"`
 }
 
-// CreateUserRequest is `POST /v1/users` body.
+// CreateUserRequest is `POST /api/org/users` body.
 type CreateUserRequest struct {
 	// Its login, unique.
 	Email string `json:"email"`
@@ -164,12 +164,13 @@ type CreateUserRequest struct {
 	// Its password, 8 characters at least; absent: no dashboard login
 	// (the root user needs one).
 	Password *string `json:"password,omitempty"`
-	// Its scopes, packed, covered by the creator's; none when absent.
-	// The root user holds every scope.
+	// Its scopes in the organization, packed, `com.hashinbox.org` or below,
+	// covered by the creator's; none when absent. The root user holds every
+	// scope.
 	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
 }
 
-// CreateWalletIndexRequest is `POST /v1/wallets/{id}/indexes` body.
+// CreateWalletIndexRequest is `POST /api/org/wallets/{id}/indexes` body.
 type CreateWalletIndexRequest struct {
 	// The asset id to index the wallet in.
 	Asset string `json:"asset"`
@@ -180,7 +181,7 @@ type CreateWalletIndexRequest struct {
 	Start *int64 `json:"start,omitempty"`
 }
 
-// CreateWalletRequest is `POST /v1/wallets` body: a wallet in one network, created without
+// CreateWalletRequest is `POST /api/org/wallets` body: a wallet in one network, created without
 // indexes. With `secret`, its key is imported and kept; else with
 // `address`, the address is watched without a key; with neither, a new key
 // is generated and kept.
@@ -188,12 +189,12 @@ type CreateWalletRequest struct {
 	// Address text in any form the chain accepts; with `secret`, the
 	// address the key must derive.
 	Address *string `json:"address,omitempty"`
-	// Chain name, as `GET /v1/assets` lists it.
+	// Chain name, as `GET /api/org/assets` lists it.
 	Chain string `json:"chain"`
 	// Your own reference for the wallet (e.g. your customer id), 1 to 128
 	// characters once trimmed; not unique.
 	ExternalID *string `json:"external_id,omitempty"`
-	// Network name, as `GET /v1/assets` lists it.
+	// Network name, as `GET /api/org/assets` lists it.
 	Network string `json:"network"`
 	// A raw private key in the chain's import format: Ethereum hex, Solana
 	// Base58 secret or keypair, Bitcoin WIF.
@@ -217,8 +218,8 @@ type CreatedUser struct {
 	// The root user's session (a fresh install only): send it as
 	// `Authorization: Bearer …`.
 	Token *string `json:"token,omitempty"`
-	// The user.
-	User User `json:"user"`
+	// The user, in the organization.
+	User OrgUser `json:"user"`
 }
 
 // Details is what a client needs past the reason: the fields that failed their check
@@ -276,21 +277,14 @@ const (
 type IssuedSession struct {
 	// Unix seconds it expires.
 	ExpiresAt int64 `json:"expires_at"`
-	// What it may do, packed.
-	Scopes map[string]ScopeGroup `json:"scopes"`
+	// The fewer scopes it asked for, packed; absent: all the user's, as they
+	// change.
+	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
 	// The JWT: send it as `Authorization: Bearer …`.
 	Token string `json:"token"`
-	// The logged-in user (a login only).
-	User *User `json:"user,omitempty"`
+	// The logged-in user.
+	User User `json:"user"`
 }
-
-// Issuer is who issued a session.
-type Issuer string
-
-const (
-	IssuerUser Issuer = "user"
-	IssuerKey  Issuer = "key"
-)
 
 // Job is one job of the queue.
 type Job struct {
@@ -334,7 +328,7 @@ type JobCounts struct {
 	Succeeded int64 `json:"succeeded"`
 }
 
-// JobList is `GET /v1/jobs`: a page of jobs.
+// JobList is `GET /api/org/jobs`: a page of jobs.
 type JobList struct {
 	// The jobs last written, latest first.
 	Jobs []Job `json:"jobs"`
@@ -355,7 +349,7 @@ const (
 	JobStateIdle      JobState = "idle"
 )
 
-// KeyList is `GET /v1/user/keys`: a page of keys.
+// KeyList is `GET /api/org/keys`: a page of keys.
 type KeyList struct {
 	// The caller's user's keys, in id order.
 	Keys []UserKey `json:"keys"`
@@ -458,7 +452,7 @@ type Leg struct {
 	WalletIndexID string `json:"wallet_index_id"`
 }
 
-// LegPage is `GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
+// LegPage is `GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs.
 type LegPage struct {
 	// Live mined legs, latest first, each with the balance after it
 	// (`total`) and its transaction's txid and state (null for a reward).
@@ -466,38 +460,6 @@ type LegPage struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
 	NextCursor *string `json:"next_cursor"`
-}
-
-// Listed is A setting as listed: its value, or for a secret one only whether it is
-// set.
-type Listed struct {
-	Setting       *Setting
-	SecretSetting *SecretSetting
-}
-
-// MarshalJSON writes the variant that is set.
-func (u Listed) MarshalJSON() ([]byte, error) {
-	if u.Setting != nil {
-		return encodeJSON(u.Setting)
-	}
-	if u.SecretSetting != nil {
-		return encodeJSON(u.SecretSetting)
-	}
-	return []byte("null"), nil
-}
-
-// UnmarshalJSON reads the first variant data decodes as, no field left over.
-func (u *Listed) UnmarshalJSON(data []byte) error {
-	*u = Listed{}
-	if v := new(Setting); decodeStrict(data, v) {
-		u.Setting = v
-		return nil
-	}
-	if v := new(SecretSetting); decodeStrict(data, v) {
-		u.SecretSetting = v
-		return nil
-	}
-	return noVariant("Listed")
 }
 
 // Listing is one configured asset: its id, where its wallets live, and what they hold.
@@ -528,7 +490,7 @@ type LogEntry struct {
 	// Its fields and its spans' (`network`, `node`, …), as text.
 	Fields map[string]string `json:"fields"`
 	// Its id, newest highest: given as it is kept, so the same on the live
-	// stream (`/v1/logs/stream`) as stored.
+	// stream (`/api/org/logs/stream`) as stored.
 	ID int64 `json:"id"`
 	// The job it ran in; always present, null: none.
 	JobID *int64 `json:"job_id"`
@@ -542,7 +504,7 @@ type LogEntry struct {
 	// Its network's name; always present, null: no network's.
 	Network *string `json:"network"`
 	// The event's code: `rpc.http.failed`, `index.step`, … Its message is
-	// its template (`GET /v1/logs/messages`) filled from `fields`.
+	// its template (`GET /api/logs/messages`) filled from `fields`.
 	Target string `json:"target"`
 	// The transaction it concerns (`{chain}.{network}.{txid}`); always
 	// present, null: none.
@@ -596,13 +558,13 @@ type MarketCandle1h struct {
 	UpdatedAt int64 `json:"updated_at"`
 }
 
-// MarketCandles is `GET /v1/markets/{name}/candles`.
+// MarketCandles is `GET /api/markets/{name}/candles`.
 type MarketCandles struct {
 	// The market's hourly candles of the asset, oldest first.
 	Candles []MarketCandle1h `json:"candles"`
 }
 
-// MarketList is `GET /v1/markets`.
+// MarketList is `GET /api/markets`.
 type MarketList struct {
 	// Every market, by name.
 	Markets []MarketListing `json:"markets"`
@@ -775,7 +737,7 @@ type NetworkIndexing struct {
 
 // NetworkList is every stored network.
 type NetworkList struct {
-	// Every chain this server runs, which `POST /v1/networks` takes.
+	// Every chain this server runs, which `POST /api/org/networks` takes.
 	Chains []string `json:"chains"`
 	// Networks in chain, then name, order.
 	Networks []ConfiguredNetwork `json:"networks"`
@@ -796,7 +758,7 @@ type NetworkRoutes struct {
 	Routes []RpcRoute `json:"routes"`
 }
 
-// NetworkTransactions is `GET /v1/networks/{chain}/{network}/transactions`: a page of transactions.
+// NetworkTransactions is `GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions.
 type NetworkTransactions struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
@@ -805,11 +767,11 @@ type NetworkTransactions struct {
 	Transactions []Transaction `json:"transactions"`
 }
 
-// NewNetwork is `POST /v1/networks` body.
+// NewNetwork is `POST /api/org/networks` body.
 type NewNetwork struct {
 	// The chain's block (slot) time, in milliseconds.
 	BlockTimeMs int64 `json:"block_time_ms"`
-	// A chain of `GET /v1/networks`' `chains`.
+	// A chain of `GET /api/org/networks`' `chains`.
 	Chain string `json:"chain"`
 	// The chain's own id of the network, as its nodes report it: the EVM
 	// chain id, the Solana or Tron genesis hash; null or empty for
@@ -826,6 +788,56 @@ type NewNetwork struct {
 	Testnet bool `json:"testnet"`
 }
 
+// OrgUser is A user as their organization lists them: the person, and what they may do there.
+type OrgUser struct {
+	// Unix ms they were added.
+	CreatedAt int64 `json:"created_at"`
+	// Unix ms they were disabled in this organization: they and their keys
+	// refused there.
+	DisabledAt *int64 `json:"disabled_at,omitempty"`
+	// Their login, unique.
+	Email string `json:"email"`
+	// The user's id, a uuid v7.
+	ID string `json:"id"`
+	// Whether they have a password.
+	Login bool `json:"login"`
+	// Their name, as shown.
+	Name string `json:"name"`
+	// What they may do in this organization, packed in JSON
+	// (`{"com.hashinbox": "org.wallets:read"}`); `com.hashinbox.org` or
+	// below.
+	Scopes map[string]ScopeGroup `json:"scopes"`
+}
+
+// OrgUserList is `GET /api/org/users`: a page of the organization's users.
+type OrgUserList struct {
+	// Pass as `cursor` for the next page; null on the last page. Always
+	// present.
+	NextCursor *string `json:"next_cursor"`
+	// Users in id order, each with the scopes it holds there.
+	Users []OrgUser `json:"users"`
+}
+
+// OrganizationRead is the request's organization.
+type OrganizationRead struct {
+	// Its id, also its subdomain.
+	ID string `json:"id"`
+	// Its name.
+	Name string `json:"name"`
+	// Every public setting's value (its default when never written), by
+	// key: `{"instance": "hashinbox"}`.
+	Settings map[string]jsonValue `json:"settings"`
+}
+
+// RecoveryProof is who asks to change the recovery passphrase, proved again: the current
+// password or the current words, exactly one.
+type RecoveryProof struct {
+	// The current 12 words; or `current_password`, not both.
+	CurrentPassphrase *string `json:"current_passphrase,omitempty"`
+	// The current password; or `current_passphrase`, not both.
+	CurrentPassword *string `json:"current_password,omitempty"`
+}
+
 // Report is the health of every indexed network.
 type Report struct {
 	// Every indexed network.
@@ -834,7 +846,7 @@ type Report struct {
 	Ready bool `json:"ready"`
 }
 
-// RpcAdditions is `POST /v1/networks/endpoints` body.
+// RpcAdditions is `POST /api/org/networks/endpoints` body.
 type RpcAdditions struct {
 	// Nodes to append, each after its network's current ones, in order.
 	Nodes []NetworkNode `json:"nodes"`
@@ -870,7 +882,7 @@ type RpcNodeFailure struct {
 	Message string `json:"message"`
 }
 
-// RpcNodeFailureList is `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+// RpcNodeFailureList is `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
 // what disabled or enabled a node.
 type RpcNodeFailureList struct {
 	// The node's records, newest first.
@@ -910,13 +922,13 @@ type RpcNodeStats struct {
 	UpdatedAt int64 `json:"updated_at"`
 }
 
-// RpcNodeTest is `POST /v1/networks/{chain}/{network}/endpoints/test` body.
+// RpcNodeTest is `POST /api/org/networks/{chain}/{network}/endpoints/test` body.
 type RpcNodeTest struct {
 	// The node's URL, written as `endpoints` writes one.
 	URL string `json:"url"`
 }
 
-// RpcNodes is `POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body.
+// RpcNodes is `POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body.
 type RpcNodes struct {
 	// One to 16 distinct node URLs, in failover order. A URL carries everything:
 	// userinfo (HTTP Basic), query keys, a key in the path,
@@ -934,7 +946,7 @@ type RpcRoute struct {
 	Method string `json:"method"`
 }
 
-// RpcRoutes is `PUT /v1/networks/{chain}/{network}/routes` body.
+// RpcRoutes is `PUT /api/org/networks/{chain}/{network}/routes` body.
 type RpcRoutes struct {
 	// Every route of the network; empty: none. A method appears once, over
 	// one or more of the network's node ids, each once.
@@ -943,7 +955,7 @@ type RpcRoutes struct {
 
 // RunJob is one send job of a run.
 type RunJob struct {
-	// The job id: `GET /v1/jobs/{id}` reads it.
+	// The job id: `GET /api/org/jobs/{id}` reads it.
 	ID string `json:"id"`
 	// Why it failed, or why its last attempt is being retried; always
 	// present.
@@ -993,19 +1005,7 @@ func (u *ScopeGroup) UnmarshalJSON(data []byte) error {
 	return noVariant("ScopeGroup")
 }
 
-// SecretSetting is A secret setting as listed: never its value or default.
-type SecretSetting struct {
-	// What it is for: its declaration's doc comment.
-	Description string `json:"description"`
-	// Its name: `recovery_passphrase`.
-	Key string `json:"key"`
-	// Whether it has been set.
-	Set bool `json:"set"`
-	// When it was last set (Unix ms); absent when not set.
-	UpdatedAt *int64 `json:"updated_at,omitempty"`
-}
-
-// Send is `POST /v1/wallets/{id}/transactions` body: one payment from the path's
+// Send is `POST /api/org/wallets/{id}/transactions` body: one payment from the path's
 // wallet in one asset.
 type Send struct {
 	// Exact positive decimal in display units.
@@ -1021,7 +1021,7 @@ type Send struct {
 
 // SendAccepted is an enqueued send.
 type SendAccepted struct {
-	// The send job; `GET /v1/jobs/{id}` reports it.
+	// The send job; `GET /api/org/jobs/{id}` reports it.
 	Job string `json:"job"`
 }
 
@@ -1039,32 +1039,25 @@ type ServerHour struct {
 
 // SessionRead is the caller's session, decoded and checked.
 type SessionRead struct {
-	// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-	// empty for a key's.
+	// How its login proved who it is (`pwd` or `passphrase`, then `otp`).
 	Amr []Amr `json:"amr"`
 	// Unix seconds.
 	ExpiresAt int64 `json:"expires_at"`
 	// Unix seconds.
 	IssuedAt int64 `json:"issued_at"`
-	// Its key, when a key issued it.
-	Key *UserKey `json:"key,omitempty"`
-	// Who issued it.
-	Kind Issuer `json:"kind"`
-	// What it may do, packed.
+	// What it may do above organizations, packed.
 	Scopes map[string]ScopeGroup `json:"scopes"`
-	// Who it is for; always present, null: not said.
-	Sub *string `json:"sub"`
 	// Its user.
 	User User `json:"user"`
 }
 
-// SetMarketRequest is `PATCH /v1/markets/{name}` body.
+// SetMarketRequest is `PATCH /api/markets/{name}` body.
 type SetMarketRequest struct {
 	// Whether it is asked for quotes.
 	Feed bool `json:"feed"`
 }
 
-// SetRpcNodeState is `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body.
+// SetRpcNodeState is `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body.
 type SetRpcNodeState struct {
 	// Why, kept in its records (`failures`); none: `by hand`.
 	Reason *string `json:"reason,omitempty"`
@@ -1090,14 +1083,13 @@ type Setting struct {
 	Value jsonValue `json:"value"`
 }
 
-// SettingList is `GET /v1/settings`.
+// SettingList is `GET /api/org/settings`.
 type SettingList struct {
-	// Every setting, in declaration order: a secret one as `{key, set,
-	// description}` only.
-	Settings []Listed `json:"settings"`
+	// Every setting, in declaration order.
+	Settings []Setting `json:"settings"`
 }
 
-// Stats is `GET /v1/stats`.
+// Stats is `GET /api/org/stats`.
 type Stats struct {
 	// Distinct addresses indexed, keyed or watch-only.
 	Addresses int64 `json:"addresses"`
@@ -1170,13 +1162,13 @@ type StoredNetwork struct {
 	Testnet bool `json:"testnet"`
 }
 
-// TagList is `GET /v1/wallets/tags`: a page of tags.
+// TagList is `GET /api/org/wallets/tags`: a page of tags.
 type TagList struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
 	NextCursor *string `json:"next_cursor"`
 	// Tags in use on any wallet, sorted, each once. A wallet's own tags are
-	// on it (`GET /v1/wallets`).
+	// on it (`GET /api/org/wallets`).
 	Tags []string `json:"tags"`
 }
 
@@ -1214,7 +1206,7 @@ type Trigger struct {
 	// What it does: `{"name": "send", "input": {"source": target, "asset":
 	// id, "destination": target, "amount": amount}}`.
 	Action jsonValue `json:"action"`
-	// Chain name, as `GET /v1/assets` lists it.
+	// Chain name, as `GET /api/org/assets` lists it.
 	Chain string `json:"chain"`
 	// When it acts: `{"since": {"seconds": …}}` and compares under
 	// `all`/`any`/`not`.
@@ -1231,7 +1223,7 @@ type Trigger struct {
 	// Its slug: 1 to 64 of `[a-z0-9-]`.
 	ID        string     `json:"id"`
 	LastRound *LastRound `json:"last_round"`
-	// Network name, as `GET /v1/assets` lists it.
+	// Network name, as `GET /api/org/assets` lists it.
 	Network string `json:"network"`
 	// Which wallet indexes it acts on: `{"ids": […]}`, `{"asset": "…"}`,
 	// `{"tag": "…"}`, `{"untagged": {}}`, `{"all": […]}`, `{"any": […]}`, `{"not": …}`.
@@ -1240,13 +1232,13 @@ type Trigger struct {
 	UpdatedAt int64 `json:"updated_at"`
 }
 
-// TriggerBatch is `POST /v1/triggers` body: triggers of one network stored together, all or none.
+// TriggerBatch is `POST /api/org/triggers` body: triggers of one network stored together, all or none.
 type TriggerBatch struct {
 	// One to 16 triggers, each with its `id`.
 	Triggers []TriggerDefinition `json:"triggers"`
 }
 
-// TriggerBatchCreated is `POST /v1/triggers`: the triggers created.
+// TriggerBatchCreated is `POST /api/org/triggers`: the triggers created.
 type TriggerBatchCreated struct {
 	// The batch's triggers, in its order.
 	Triggers []Trigger `json:"triggers"`
@@ -1266,7 +1258,7 @@ type TriggerDefinition struct {
 	Selector jsonValue `json:"selector"`
 }
 
-// TriggerList is `GET /v1/triggers`: a page of triggers.
+// TriggerList is `GET /api/org/triggers`: a page of triggers.
 type TriggerList struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
@@ -1288,7 +1280,7 @@ type TriggerRun struct {
 	Stats TriggerStats `json:"stats"`
 }
 
-// TriggerRunList is `GET /v1/triggers/{id}/runs`: a page of runs.
+// TriggerRunList is `GET /api/org/triggers/{id}/runs`: a page of runs.
 type TriggerRunList struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
@@ -1320,28 +1312,30 @@ type TwoFactor struct {
 	CreatedAt int64 `json:"created_at"`
 }
 
-// TwoFactorStarted is `POST /v1/user/2fa`.
+// TwoFactorStarted is `POST /api/user/2fa`.
 type TwoFactorStarted struct {
 	// The `otpauth://` URI for an authenticator app (its QR code).
 	URI string `json:"uri"`
 }
 
-// UpdateOwnUserRequest is `PUT /v1/user` body: what changes.
+// UpdateOwnUserRequest is `PUT /api/user` body: what changes.
 type UpdateOwnUserRequest struct {
 	// The new password, 8 characters at least; the current one is not
 	// asked.
 	Password string `json:"password"`
 }
 
-// UpdateUserRequest is `PATCH /v1/users/{id}` body: what changes.
+// UpdateUserRequest is `PATCH /api/org/users/{id}` body: what changes.
 type UpdateUserRequest struct {
-	// Disabled (it, its keys and every session refused), or enabled again.
+	// Disabled in the organization (as if not in it, its keys refused), or
+	// enabled again.
 	Disabled *bool `json:"disabled,omitempty"`
-	// Its new scopes, packed, covered by the caller's.
+	// Its new scopes in the organization, packed, `com.hashinbox.org` or
+	// below, covered by the caller's.
 	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
 }
 
-// UpdateWalletIndexRequest is `PATCH /v1/wallets/{id}/indexes/{asset}` body.
+// UpdateWalletIndexRequest is `PATCH /api/org/wallets/{id}/indexes/{asset}` body.
 type UpdateWalletIndexRequest struct {
 	// `paused`: skipped, no facts kept for blocks while paused; `indexing`:
 	// resumed from `paused` or `no_data` (clearing its reason), backfilling
@@ -1349,8 +1343,8 @@ type UpdateWalletIndexRequest struct {
 	IndexState IndexState `json:"index_state"`
 }
 
-// User is one `user` row. Its JSON shows neither the password hash (only whether
-// it has one, `login`) nor the session secret.
+// User is one `user` row. Its JSON shows no hash (only whether it has one: `login`,
+// `recovery`) nor the session secret.
 type User struct {
 	// Unix ms.
 	CreatedAt int64 `json:"created_at"`
@@ -1362,13 +1356,17 @@ type User struct {
 	ID string `json:"id"`
 	// Unix ms; every session issued in its second or before is refused.
 	InvalidatedAt *int64 `json:"invalidated_at,omitempty"`
-	// The argon2id hash of its password; `None`: no dashboard login. In
+	// The argon2id hash of its password; `None`: no password login. In
 	// JSON, `login`: whether it has one.
 	Login bool `json:"login"`
 	// Its name, as shown.
 	Name string `json:"name"`
-	// The widest scopes it may issue, packed in JSON
-	// (`{"com.hashinbox": ["wallets:read"]}`).
+	// The argon2id hash of its recovery passphrase's words. In JSON,
+	// `recovery`: whether it has one.
+	Recovery bool `json:"recovery"`
+	// What it may do everywhere, packed in JSON
+	// (`{"com.hashinbox": "logs:read"}`); in one organization, that one's
+	// scopes besides.
 	Scopes map[string]ScopeGroup `json:"scopes"`
 }
 
@@ -1389,37 +1387,46 @@ type UserKey struct {
 	Name string `json:"name"`
 	// Unix ms it was revoked: it and its sessions refused for good.
 	RevokedAt *int64 `json:"revoked_at,omitempty"`
-	// What it may do, covered by its user's; packed in JSON.
+	// What it may do in its organization, packed in JSON; never more than
+	// its user may there.
 	Scopes map[string]ScopeGroup `json:"scopes"`
 	// The user that issued it.
 	UserID string `json:"user_id"`
 }
 
-// UserList is `GET /v1/users`: a page of users.
+// UserList is `GET /api/users`: a page of users.
 type UserList struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
 	NextCursor *string `json:"next_cursor"`
-	// Users in id (creation) order.
+	// Users in id order, each with the scopes it holds everywhere.
 	Users []User `json:"users"`
 }
 
-// UserRead is `GET /v1/user`.
+// UserOrganization is an organization a user is in.
+type UserOrganization struct {
+	// The organization's id.
+	ID string `json:"id"`
+	// Its name.
+	Name string `json:"name"`
+	// What the user may do there besides their own scopes, packed.
+	Scopes map[string]ScopeGroup `json:"scopes"`
+}
+
+// UserRead is `GET /api/user`.
 type UserRead struct {
-	// The calling key, when a key calls.
-	Key       *UserKey   `json:"key,omitempty"`
-	TwoFactor *TwoFactor `json:"two_factor"`
+	// The organizations it is in, by id, and what it may do in each besides
+	// its own scopes.
+	Organizations []UserOrganization `json:"organizations"`
+	TwoFactor     *TwoFactor         `json:"two_factor"`
 	// The caller's user.
 	User User `json:"user"`
 }
 
-// Version is the server's version, and its public settings.
+// Version is the server's version.
 type Version struct {
 	// True on a fresh install (no user yet); absent otherwise.
 	MissingRoot *bool `json:"missing_root,omitempty"`
-	// Every public setting's value (its default when never written), by
-	// key: `{"instance": "hashinbox"}`.
-	Settings map[string]jsonValue `json:"settings"`
 	// The build's version: its git tag description, or the crate version.
 	Version string `json:"version"`
 }
@@ -1502,7 +1509,7 @@ type WalletIndex struct {
 	WalletID string `json:"wallet_id"`
 }
 
-// WalletList is `GET /v1/wallets`: a page of wallets.
+// WalletList is `GET /api/org/wallets`: a page of wallets.
 type WalletList struct {
 	// Pass as `cursor` for the next page; null on the last page. Always
 	// present.
@@ -1511,7 +1518,17 @@ type WalletList struct {
 	Wallets []Wallet `json:"wallets"`
 }
 
-// WriteSettingRequest is `PUT /v1/settings/{key}` body.
+// WriteRecoveryRequest is `PUT /api/user/recovery` body.
+type WriteRecoveryRequest struct {
+	// The current 12 words; or `current_password`, not both.
+	CurrentPassphrase *string `json:"current_passphrase,omitempty"`
+	// The current password; or `current_passphrase`, not both.
+	CurrentPassword *string `json:"current_password,omitempty"`
+	// The new words: 12 BIP39 words, any case and spacing.
+	Passphrase string `json:"passphrase"`
+}
+
+// WriteSettingRequest is `PUT /api/org/settings/{key}` body.
 type WriteSettingRequest struct {
 	// Its new value: JSON of the setting's type; `null`, where the type
 	// takes it, back to its default.

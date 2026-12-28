@@ -3,12 +3,10 @@ import { useEffect, useState } from 'react';
 import { sessionGet, type SessionRead } from '@hashinbox/client';
 import { api } from '@/api/client';
 import { When } from '@/_components/when';
-import { ScopeList } from './picker';
-import { unpack } from './scopes';
 import { Row, Section } from './section';
 import { fail } from '@/store/app';
 
-/** This tab's session: when it was issued, when it ends, what it may do; log out. */
+/** This browser's session: when it was issued, when it ends; log out. */
 export function Sessions({ onLogout }: { onLogout: (everywhere: boolean) => void }) {
   const [session, setSession] = useState<SessionRead | null>(null);
 
@@ -35,9 +33,6 @@ export function Sessions({ onLogout }: { onLogout: (everywhere: boolean) => void
           </Row>
           <Row label="Expires">
             <When at={session.expires_at * 1000} />
-          </Row>
-          <Row label="Scopes">
-            <ScopeList scopes={unpack(session.scopes)} />
           </Row>
         </>
       )}

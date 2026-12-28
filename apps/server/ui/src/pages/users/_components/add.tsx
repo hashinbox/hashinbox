@@ -7,7 +7,7 @@ import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useState, type SubmitEvent } from 'react';
-import { usersCreate, type User } from '@hashinbox/client';
+import { usersCreate, type OrgUser } from '@hashinbox/client';
 import { ApiError, Reason, api } from '@/api/client';
 import { go } from '@/route';
 import { mono } from '@/theme';
@@ -34,7 +34,7 @@ function problemOf(error: unknown): string {
 }
 
 /**
- * A new user (`POST /v1/users`) page: email, name, a typed or generated
+ * A new user (`POST /api/org/users`) page: email, name, a typed or generated
  * password, scopes from the caller's; a generated password is shown once after.
  */
 export function AddUser({
@@ -54,7 +54,7 @@ export function AddUser({
   const [scopes, setScopes] = useState<string[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [shown, setShown] = useState<{ user: User; password: string } | null>(null);
+  const [shown, setShown] = useState<{ user: OrgUser; password: string } | null>(null);
   const mismatch = !generate && repeat !== '' && repeat !== password;
 
   const submit = (event: SubmitEvent<HTMLFormElement>) => {

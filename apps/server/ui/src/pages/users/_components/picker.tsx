@@ -24,17 +24,16 @@ type Level = '' | 'read' | 'full';
 
 const RANK: Record<Level, number> = { '': 0, read: 1, full: 2 };
 
-/** The scope of tree node `path` (`''`: the root) at `level`. */
+/** The scope of tree node `path` at `level`. */
 function scopeOf(path: string, level: Level): string {
-  const base = path === '' ? ROOT : `${ROOT}.${path}`;
+  const base = `${ROOT}.${path}`;
   return level === 'read' ? `${base}:read` : base;
 }
 
-/** The ancestors of `path`, the root first; never `path` itself, so the root has none. */
+/** The ancestors of `path`, the root (`org`) first; never `path` itself, so the root has none. */
 function ancestors(path: string): string[] {
-  if (path === '') return [];
   const steps = path.split('.');
-  return ['', ...steps.slice(0, -1).map((_, at) => steps.slice(0, at + 1).join('.'))];
+  return steps.slice(0, -1).map((_, at) => steps.slice(0, at + 1).join('.'));
 }
 
 /** The strongest level an ancestor of `path` (the root included) holds in `levels`, and the nearest one holding it. */
@@ -65,17 +64,16 @@ export function Picker({
   initial: string[];
   onChange: (scopes: string[]) => void;
 }) {
-  const nodes = ['', ...resources];
   const [levels, setLevels] = useState<Record<string, Level>>(() =>
     Object.fromEntries(
-      nodes.flatMap((path): [string, Level][] => {
+      resources.flatMap((path): [string, Level][] => {
         if (initial.includes(scopeOf(path, 'full'))) return [[path, 'full']];
         if (initial.includes(scopeOf(path, 'read'))) return [[path, 'read']];
         return [];
       }),
     ),
   );
-  const tree = new Set(nodes.flatMap((path) => [scopeOf(path, 'full'), scopeOf(path, 'read')]));
+  const tree = new Set(resources.flatMap((path) => [scopeOf(path, 'full'), scopeOf(path, 'read')]));
   const [extra, setExtra] = useState(() =>
     initial
       .filter((scope) => !tree.has(scope))
@@ -84,7 +82,7 @@ export function Picker({
   );
 
   const scopesOf = (next: Record<string, Level>, nextExtra: string) => [
-    ...nodes.flatMap((path) => {
+    ...resources.flatMap((path) => {
       const own = next[path] ?? '';
       return RANK[own] > RANK[inherited(path, next).level] ? [scopeOf(path, own)] : [];
     }),
@@ -99,12 +97,12 @@ export function Picker({
   return (
     <Box>
       <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1, px: 1.5, py: 0.5 }}>
-        {nodes.map((path) => {
+        {resources.map((path) => {
           const above = inherited(path, levels);
           const own = levels[path] ?? '';
           const shown = Math.max(RANK[own], RANK[above.level]);
-          const depth = path === '' ? 0 : path.split('.').length;
-          const also = path === '' ? [] : implied(path).map((scope) => readable(full(scope)));
+          const depth = path.split('.').length - 1;
+          const also = implied(path).map((scope) => readable(full(scope)));
           // Read off: none; Full off: read; either on: that level.
           const toggle = (level: 'read' | 'full', on: boolean) =>
             change({ ...levels, [path]: on ? level : level === 'full' ? 'read' : '' }, extra);
@@ -155,7 +153,7 @@ export function Picker({
         label="By id"
         value={extra}
         onChange={(e) => change(levels, e.target.value)}
-        helperText="Space-separated, e.g. wallets[ethereum.mainnet.0xabc]:read"
+        helperText="Space-separated, e.g. org.wallets[ethereum.mainnet.0xabc]:read"
         slotProps={{ htmlInput: { spellCheck: false, style: { fontFamily: mono } } }}
         sx={{ mt: 2 }}
       />

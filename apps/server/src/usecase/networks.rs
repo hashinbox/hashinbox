@@ -1,6 +1,6 @@
-//! Networks and their nodes. [`Networks`]: every stored network with its
-//! nodes and routes, read in one go; registered into the container once at
-//! start by its chain ([`Chains`]), a created one at once. After every edit
+//! Networks and their nodes, each an organization's. A stored network is
+//! registered into its organization's container ([`Containers`]) by its chain
+//! ([`Chains`]), a created one at once. After every edit
 //! a network as stored is loaded into its transport ([`load`]). Then what
 //! is asked of them: every network with its live tip; a network's nodes,
 //! and changing them or its routes (each new node asked first, the change
@@ -8,14 +8,15 @@
 
 use std::collections::BTreeMap;
 
-use base::{Container, InfoClient, NetworkConfig, NodeInfo, ServiceFactory};
-use tasks::Worker;
+use base::{InfoClient, NetworkConfig, NodeInfo, ServiceFactory};
+use tasks::Worker as _;
 
 use error::{Context as _, Error, Kind, ResultExt as _, bail, ensure};
 
 use super::{
-    Open, Served as _, Transport, now,
-    tasks::Queue,
+    Open, Served as _, Transport,
+    containers::{Container, Containers},
+    now,
     workers::index::{Index, Target},
 };
 use dsql::Conn;
@@ -24,41 +25,9 @@ use crate::{
     db::Db,
     models::{
         EndpointFailure, Endpoints, Network, Route, Routes, RpcEndpoints, endpoint,
-        endpoint_failure, endpoint_route, network,
+        endpoint_failure, endpoint_route, network, organization::OrgId,
     },
 };
-
-/// Every stored network: its config, nodes and routes, as the database holds
-/// them.
-pub(crate) struct Networks {
-    networks: Vec<Network>,
-    /// Where they were read, and where the transports [`Self::register`]
-    /// builds turn off and count their stored nodes.
-    db: Db,
-}
-
-impl Networks {
-    /// The networks read on `conn` with their assets, nodes, routes and
-    /// index: one read; the transports built count their nodes in `db`.
-    ///
-    /// # Errors
-    ///
-    /// The read.
-    pub(crate) async fn new(conn: &mut Conn, db: Db) -> error::Result<Self> {
-        let networks = network::db::find_all(conn).await?;
-        Ok(Self { networks, db })
-    }
-
-    /// Every indexed network of a chain in `chains`, registered by it
-    /// ([`Chains`]); one of another chain is left out. Main only, once.
-    pub(crate) fn register(&self, chains: &Chains, container: &Container<Transport>) {
-        for network in self.networks.iter().filter(|network| network.enabled) {
-            if let Some(mount) = chains.mount(&network.chain) {
-                (mount.register)(container, network, self.db.clone(), mount.open);
-            }
-        }
-    }
-}
 
 /// `stored`, `network` as stored, its nodes and routes into its transport
 /// (`Transport::load`); none: no node. No chain types: the transport kept
@@ -68,7 +37,7 @@ impl Networks {
 ///
 /// A network that is not registered, or what the transport refuses.
 pub(crate) fn load(
-    container: &Container<Transport>,
+    container: &Container,
     network: &base::Network,
     stored: Option<&Network>,
 ) -> error::Result<()> {
@@ -92,7 +61,7 @@ struct Mount {
     /// A transport read by its `I` (`Transport::new::<I>`), its stored
     /// nodes turned off and counted in the database, loaded with its nodes
     /// and routes, registered with its `F`.
-    register: fn(&Container<Transport>, &Network, Db, Open),
+    register: fn(&Container, &Network, Db, Open),
     /// Each node's transport.
     open: Open,
 }
@@ -122,6 +91,14 @@ impl Chains {
         self.0.iter().map(|mount| mount.chain.to_string()).collect()
     }
 
+    /// `network` registered into `container` by its chain, its transport
+    /// counting its nodes in `db`; one of a chain not run here is left out.
+    pub(crate) fn register(&self, container: &Container, network: &Network, db: &Db) {
+        if let Some(mount) = self.mount(&network.chain) {
+            (mount.register)(container, network, db.clone(), mount.open);
+        }
+    }
+
     /// The chain named `chain`; none: not run here.
     fn mount(&self, chain: &str) -> Option<&Mount> {
         self.0.iter().find(|mount| mount.chain.as_str() == chain)
@@ -136,7 +113,7 @@ fn check<F: ServiceFactory>(config: &NetworkConfig) -> error::Result<()> {
 
 /// `network` registered into `container`, as [`Mount::register`] says.
 fn register<I: InfoClient + 'static, F: ServiceFactory>(
-    container: &Container<Transport>,
+    container: &Container,
     network: &Network,
     db: Db,
     open: Open,
@@ -149,10 +126,10 @@ fn register<I: InfoClient + 'static, F: ServiceFactory>(
     container.register::<F>(config, transport);
 }
 
-/// Stores `network` (its row and assets, no node yet; validated by the
-/// caller, [`Network::validate`]) and registers it as a start does, in use
-/// at once, its transport counting its nodes in `db`: its nodes are added by
-/// the endpoint routes. Answers it as stored.
+/// Stores `network` in `org` (its row and assets, no node yet; validated by
+/// the caller, [`Network::validate`]) and registers it as a start does, in
+/// use at once: its nodes are added by the endpoint routes. Answers it as
+/// stored.
 ///
 /// # Errors
 ///
@@ -160,12 +137,11 @@ fn register<I: InfoClient + 'static, F: ServiceFactory>(
 /// chain id, wrong decimals, ...); already exists for a stored chain and
 /// name; the store.
 pub(crate) async fn create(
-    container: &Container<Transport>,
-    conn: &mut Conn,
-    db: &Db,
-    chains: &Chains,
+    containers: &Containers,
+    org: &OrgId,
     network: Network,
 ) -> Result<Network, Error> {
+    let chains = &containers.chains;
     let Some(mount) = chains.mount(&network.chain) else {
         let known = chains.names().join(", ");
         bail!(
@@ -176,12 +152,14 @@ pub(crate) async fn create(
         );
     };
     (mount.check)(&NetworkConfig::from(&network))?;
-
-    let added = dsql::begin(conn, async |tx| network::db::insert(tx, &network).await).await?;
-    ensure!(added, AlreadyExists, "the network exists already");
-    let key = network.key();
-    let stored = stored_network(conn, &key).await?.unwrap_or(network);
-    (mount.register)(container, &stored, db.clone(), mount.open);
+    let container = containers.get(org).await?;
+    let stored = dsql::with_conn(&containers.db, async |c| {
+        let insert = dsql::begin(c, async |tx| network::db::insert(tx, org, &network).await);
+        ensure!(insert.await?, AlreadyExists, "the network exists already");
+        stored_network(c, org, &network.key()).await
+    });
+    let stored = stored.await?.unwrap_or(network);
+    chains.register(&container, &stored, &containers.db);
     Ok(stored)
 }
 
@@ -193,7 +171,7 @@ pub(crate) async fn create(
 /// Not found for an unconfigured network; invalid for a malformed URL, a
 /// node that fails or one serving another chain (its chain id said).
 pub(crate) async fn test_endpoint(
-    container: &Container<Transport>,
+    container: &Container,
     network: &base::Network,
     endpoint: &rpc::Endpoint,
 ) -> Result<NodeInfo, Error> {
@@ -210,7 +188,7 @@ pub(crate) struct Nodes {
     pub(crate) endpoints: Endpoints,
 }
 
-/// Every stored network, each with the highest tip its nodes last told
+/// Every stored network of `org`, each with the highest tip its nodes last told
 /// (kept in memory, `Transport::known_tip`; `None` before the first, or for
 /// a network not running). Asks no node.
 ///
@@ -218,10 +196,11 @@ pub(crate) struct Nodes {
 ///
 /// The read.
 pub(crate) async fn overview(
-    container: &Container<Transport>,
+    container: &Container,
     conn: &mut Conn,
+    org: &OrgId,
 ) -> Result<Vec<(Network, Option<u64>)>, Error> {
-    let networks = network::db::find_all(conn).await?;
+    let networks = network::db::find_all(conn, org).await?;
     let known = networks.into_iter().map(|network| async move {
         let tip = match container.transport(&network.key()) {
             Ok(transport) => transport.known_tip().await,
@@ -237,19 +216,24 @@ pub(crate) async fn overview(
 /// # Errors
 ///
 /// Not found for a network not stored; the read.
-pub(crate) async fn endpoints(conn: &mut Conn, network: &base::Network) -> Result<Nodes, Error> {
+pub(crate) async fn endpoints(
+    conn: &mut Conn,
+    org: &OrgId,
+    network: &base::Network,
+) -> Result<Nodes, Error> {
     Ok(Nodes {
         network: network.clone(),
-        endpoints: network::db::get(conn, network).await?.endpoints,
+        endpoints: network::db::get(conn, org, network).await?.endpoints,
     })
 }
 
 /// `network` as stored; none: not stored.
 async fn stored_network(
     conn: &mut Conn,
+    org: &OrgId,
     network: &base::Network,
 ) -> Result<Option<Network>, Error> {
-    network::db::get(conn, network).await.optional()
+    network::db::get(conn, org, network).await.optional()
 }
 
 /// `network`'s stored nodes, in failover order; none for a network not
@@ -258,8 +242,12 @@ async fn stored_network(
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn stored(conn: &mut Conn, network: &base::Network) -> Result<Endpoints, Error> {
-    let network = stored_network(conn, network).await?;
+pub(crate) async fn stored(
+    conn: &mut Conn,
+    org: &OrgId,
+    network: &base::Network,
+) -> Result<Endpoints, Error> {
+    let network = stored_network(conn, org, network).await?;
     Ok(network.map(|network| network.endpoints).unwrap_or_default())
 }
 
@@ -272,26 +260,25 @@ pub(crate) async fn stored(conn: &mut Conn, network: &base::Network) -> Result<E
 /// Invalid for a list above 16 nodes, or a node that fails or serves
 /// another chain; the store.
 pub(crate) async fn add_endpoints(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
     added: Vec<rpc::Endpoint>,
 ) -> Result<Nodes, Error> {
-    verify(container, network, &added).await?;
+    verify(&*containers.get(org).await?, network, &added).await?;
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
+    dsql::with_conn(&containers.db, async |c| {
         dsql::begin(c, async |tx| {
-            let mut nodes = stored(tx, network).await?.urls();
+            let mut nodes = stored(tx, org, network).await?.urls();
             nodes.extend(added);
             let nodes = RpcEndpoints::new(nodes);
             nodes.validate()?;
-            endpoint::db::upsert(tx, network, &nodes).await
+            endpoint::db::upsert(tx, org, network, &nodes).await
         })
         .await
     })
     .await?;
-    connected(container, db, queue, network).await
+    connected(containers, org, network).await
 }
 
 /// Makes `nodes` `network`'s list: each asked first, then stored and in use.
@@ -302,22 +289,21 @@ pub(crate) async fn add_endpoints(
 ///
 /// Invalid for a node that fails or serves another chain; the store.
 pub(crate) async fn replace_endpoints(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
     nodes: RpcEndpoints,
 ) -> Result<Nodes, Error> {
-    verify(container, network, nodes.nodes()).await?;
+    verify(&*containers.get(org).await?, network, nodes.nodes()).await?;
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
+    dsql::with_conn(&containers.db, async |c| {
         dsql::begin(c, async |tx| {
-            endpoint::db::upsert(tx, network, &nodes).await
+            endpoint::db::upsert(tx, org, network, &nodes).await
         })
         .await
     })
     .await?;
-    connected(container, db, queue, network).await
+    connected(containers, org, network).await
 }
 
 /// Appends each of `added` after its network's nodes: each asked first,
@@ -328,25 +314,25 @@ pub(crate) async fn replace_endpoints(
 ///
 /// As [`add_endpoints`], for any of the networks.
 pub(crate) async fn add_endpoints_each(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     added: Vec<(base::Network, rpc::Endpoint)>,
 ) -> Result<Vec<Nodes>, Error> {
+    let container = containers.get(org).await?;
     let mut lists: BTreeMap<base::Network, Vec<rpc::Endpoint>> = BTreeMap::new();
     for (network, endpoint) in added {
-        verify(container, &network, std::slice::from_ref(&endpoint)).await?;
+        verify(&container, &network, std::slice::from_ref(&endpoint)).await?;
         lists.entry(network).or_default().push(endpoint);
     }
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
+    dsql::with_conn(&containers.db, async |c| {
         dsql::begin(c, async |tx| {
             for (network, added) in &lists {
-                let mut nodes = stored(tx, network).await?.urls();
+                let mut nodes = stored(tx, org, network).await?.urls();
                 nodes.extend(added.iter().cloned());
                 let nodes = RpcEndpoints::new(nodes);
                 nodes.validate()?;
-                endpoint::db::upsert(tx, network, &nodes).await?;
+                endpoint::db::upsert(tx, org, network, &nodes).await?;
             }
             Ok::<_, error::Error>(())
         })
@@ -355,7 +341,7 @@ pub(crate) async fn add_endpoints_each(
     .await?;
     let mut networks = Vec::new();
     for network in lists.keys() {
-        networks.push(connected(container, db, queue, network).await?);
+        networks.push(connected(containers, org, network).await?);
     }
     Ok(networks)
 }
@@ -368,18 +354,18 @@ pub(crate) async fn add_endpoints_each(
 /// Not found for an unconfigured network or no such node; failed
 /// precondition for the network's last node; the store.
 pub(crate) async fn remove_endpoint(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
     id: i64,
 ) -> Result<Nodes, Error> {
     // Before the write: loading it after needs the network running here.
+    let container = containers.get(org).await?;
     container.service(network)?;
     // Stored before connected: a restart never forgets a change in use.
-    dsql::with_conn(db, async |c| {
+    dsql::with_conn(&containers.db, async |c| {
         dsql::begin(c, async |tx| {
-            let nodes = stored(tx, network).await?;
+            let nodes = stored(tx, org, network).await?;
             ensure!(
                 nodes.iter().any(|node| node.id == id),
                 NotFound,
@@ -393,12 +379,12 @@ pub(crate) async fn remove_endpoint(
             let kept = nodes.iter().filter(|node| node.id != id);
             let nodes = RpcEndpoints::new(kept.map(|node| node.url.clone()).collect());
             nodes.validate()?;
-            endpoint::db::upsert(tx, network, &nodes).await
+            endpoint::db::upsert(tx, org, network, &nodes).await
         })
         .await
     })
     .await?;
-    connected(container, db, queue, network).await
+    connected(containers, org, network).await
 }
 
 /// Enables (`enabled`) or disables node `id` of `network` by hand
@@ -410,15 +396,15 @@ pub(crate) async fn remove_endpoint(
 ///
 /// Not found for an unconfigured network or no such node; the store.
 pub(crate) async fn set_endpoint_state(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
     id: i64,
     enabled: bool,
     reason: Option<String>,
 ) -> Result<Nodes, Error> {
     // Before the write: loading it after needs the network running here.
+    let container = containers.get(org).await?;
     container.service(network)?;
     // Stored before connected: a restart never forgets a change in use.
     let reason = reason.unwrap_or_else(|| "by hand".to_owned());
@@ -427,8 +413,8 @@ pub(crate) async fn set_endpoint_state(
     } else {
         EndpointFailure::manual(id, now(), reason.clone())
     };
-    dsql::with_conn(db, async |c| {
-        let nodes = stored(c, network).await?;
+    dsql::with_conn(&containers.db, async |c| {
+        let nodes = stored(c, org, network).await?;
         ensure!(
             nodes.iter().any(|node| node.id == id),
             NotFound,
@@ -443,14 +429,14 @@ pub(crate) async fn set_endpoint_state(
     } else {
         tracing::info!(target: crate::events::ENDPOINT_DISABLED, node = id, kind = "manual", reason);
     }
-    connected(container, db, queue, network).await
+    connected(containers, org, network).await
 }
 
 /// Asks each of `endpoints` which chain it serves and its tip, once, before
 /// anything is stored (`Transport::verify`): a node that fails or serves
 /// another chain is refused with why. Holds no connection.
 async fn verify(
-    container: &Container<Transport>,
+    container: &Container,
     network: &base::Network,
     endpoints: &[rpc::Endpoint],
 ) -> Result<(), Error> {
@@ -472,17 +458,20 @@ async fn verify(
 ///
 /// Not found for a network not stored; the read.
 async fn connected(
-    container: &Container<Transport>,
-    db: &Db,
-    queue: &Queue,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
 ) -> Result<Nodes, Error> {
-    let stored = dsql::with_conn(db, async |c| stored_network(c, network).await).await?;
-    load(container, network, stored.as_ref())?;
+    let container = containers.get(org).await?;
+    let stored = dsql::with_conn(&containers.db, async |c| {
+        stored_network(c, org, network).await
+    })
+    .await?;
+    load(&container, network, stored.as_ref())?;
     // A network with a node again indexes again: its index job stopped
     // (`Ack::Idle`) when its last node went. Unique: a running one stays.
     if container.has_node(network) {
-        <Index as Worker>::enqueue(queue, &Target::from(network)).await?;
+        Index::enqueue(&containers.queue, &Target::new(org.clone(), network)).await?;
     }
     let stored = stored.ok_or_else(|| Error::not_found("no such network"))?;
     Ok(Nodes {
@@ -499,24 +488,25 @@ async fn connected(
 /// Not found for an unconfigured network; invalid for a node of another
 /// network; the store.
 pub(crate) async fn replace_routes(
-    container: &Container<Transport>,
-    db: &Db,
+    containers: &Containers,
+    org: &OrgId,
     network: &base::Network,
     routes: Routes,
 ) -> Result<Vec<Route>, Error> {
     // Before the write: loading it after needs the network running here.
+    let container = containers.get(org).await?;
     container.service(network)?;
     // Stored before connected: a restart never forgets a change in use.
-    let stored = dsql::with_conn(db, async |c| {
+    let stored = dsql::with_conn(&containers.db, async |c| {
         dsql::begin(c, async |tx| {
-            let endpoints = stored(tx, network).await?;
+            let endpoints = stored(tx, org, network).await?;
             routes.within(&endpoints)?;
             endpoint_route::db::update(tx, &endpoints.ids(), &routes).await
         })
         .await?;
-        stored_network(c, network).await
+        stored_network(c, org, network).await
     })
     .await?;
-    load(container, network, stored.as_ref())?;
+    load(&container, network, stored.as_ref())?;
     Ok(stored.map(|stored| stored.routes).unwrap_or_default())
 }

@@ -19,7 +19,7 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     reaches(app, &watched, "native", "balance_confirmed", &unit(chain)).await;
     let payee = app.api.wallet(&chain.network()).await;
     let body = json!({"asset": "native", "destination": payee.address, "amount": "0.25"});
-    let uri = format!("/v1/wallets/{}/transactions", watched.id);
+    let uri = format!("/api/org/wallets/{}/transactions", watched.id);
     let (status, error) = app.api.call(Method::POST, &uri, Some(body)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
     assert!(jobs(app, "kind=broadcast").await.is_empty());
@@ -42,7 +42,10 @@ pub(super) async fn watch<T: TestChain>(app: &App, chain: &T, address: &str) -> 
         "network": network.name,
         "address": address,
     });
-    let (status, created) = app.api.call(Method::POST, "/v1/wallets", Some(body)).await;
+    let (status, created) = app
+        .api
+        .call(Method::POST, "/api/org/wallets", Some(body))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["keyed"], false, "{created}");
     Wallet {

@@ -60,7 +60,7 @@ final class SessionTest extends TestCase
 
     public function testASessionChecksItsScopes(): void
     {
-        $session = self::secret()->issue(Scopes::parse('com.hashinbox.wallets[x]:read'));
+        $session = self::secret()->issue(Scopes::parse('com.hashinbox.org.wallets[x]:read'));
         self::assertTrue($session->can(WALLET_GET, ['id' => 'x']));
         self::assertFalse($session->can(WALLET_GET, ['id' => 'y']));
         self::assertSame(600, $session->expiresAt - $session->issuedAt);

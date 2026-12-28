@@ -10,18 +10,18 @@ import (
 
 // Depends is what holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
 var Depends = map[string][]string{
-	"com.hashinbox.networks.endpoints":    {"com.hashinbox.networks:read"},
-	"com.hashinbox.networks.routes":       {"com.hashinbox.networks.endpoints:read"},
-	"com.hashinbox.networks.transactions": {"com.hashinbox.networks:read"},
-	"com.hashinbox.triggers":              {"com.hashinbox.wallets"},
-	"com.hashinbox.wallets":               {"com.hashinbox.jobs"},
+	"com.hashinbox.org.networks.endpoints":    {"com.hashinbox.org.networks:read"},
+	"com.hashinbox.org.networks.routes":       {"com.hashinbox.org.networks.endpoints:read"},
+	"com.hashinbox.org.networks.transactions": {"com.hashinbox.org.networks:read"},
+	"com.hashinbox.org.triggers":              {"com.hashinbox.org.wallets"},
+	"com.hashinbox.org.wallets":               {"com.hashinbox.org.jobs"},
 }
 
-// assetsList is GET /v1/assets.
+// assetsList is GET /api/org/assets.
 var assetsList = Operation{
 	ID:     "assets_list",
 	Method: "GET",
-	Path:   "/v1/assets",
+	Path:   "/api/org/assets",
 }
 
 // AssetsListRequest is AssetsList's input: its path and query parameters, and its body.
@@ -61,12 +61,69 @@ func AssetsList(ctx context.Context, client Client, request AssetsListRequest) (
 	return response, err
 }
 
-// keyRevoke is DELETE /v1/user/keys/{id}.
+// allUsersList is GET /api/users.
+var allUsersList = Operation{
+	ID:        "all_users_list",
+	Method:    "GET",
+	Path:      "/api/users",
+	Templates: []string{"com.hashinbox.users:read"},
+}
+
+// AllUsersListRequest is AllUsersList's input: its path and query parameters, and its body.
+type AllUsersListRequest struct {
+	// `next_cursor` of the previous page; absent for the first page.
+	Cursor *string `json:"-"`
+	// Page size, 1 to 500.
+	Limit *int64 `json:"-"`
+}
+
+// Operation is allUsersList.
+func (r AllUsersListRequest) Operation() Operation {
+	return allUsersList
+}
+
+// Params are the path parameters by name.
+func (r AllUsersListRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllUsersListRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Cursor != nil {
+		query.Set("cursor", *r.Cursor)
+	}
+	if r.Limit != nil {
+		query.Set("limit", text(*r.Limit))
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllUsersListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllUsersListResponse is AllUsersList's output.
+type AllUsersListResponse struct {
+	UserList
+}
+
+// AllUsersList lists every user.
+//
+// Every user of every organization, or of none, a page in id order; never a password or a secret.
+func AllUsersList(ctx context.Context, client Client, request AllUsersListRequest) (AllUsersListResponse, error) {
+	var response AllUsersListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// keyRevoke is DELETE /api/org/keys/{id}.
 var keyRevoke = Operation{
 	ID:        "key_revoke",
 	Method:    "DELETE",
-	Path:      "/v1/user/keys/{id}",
-	Templates: []string{"com.hashinbox.users.keys"},
+	Path:      "/api/org/keys/{id}",
+	Templates: []string{"com.hashinbox.org.keys"},
 }
 
 // KeyRevokeRequest is KeyRevoke's input: its path and query parameters, and its body.
@@ -107,12 +164,12 @@ func KeyRevoke(ctx context.Context, client Client, request KeyRevokeRequest) (Ke
 	return response, err
 }
 
-// keyRotate is POST /v1/user/keys/{id}/rotate.
+// keyRotate is POST /api/org/keys/{id}/rotate.
 var keyRotate = Operation{
 	ID:        "key_rotate",
 	Method:    "POST",
-	Path:      "/v1/user/keys/{id}/rotate",
-	Templates: []string{"com.hashinbox.users.keys"},
+	Path:      "/api/org/keys/{id}/rotate",
+	Templates: []string{"com.hashinbox.org.keys"},
 }
 
 // KeyRotateRequest is KeyRotate's input: its path and query parameters, and its body.
@@ -155,12 +212,12 @@ func KeyRotate(ctx context.Context, client Client, request KeyRotateRequest) (Ke
 	return response, err
 }
 
-// keysCreate is POST /v1/user/keys.
+// keysCreate is POST /api/org/keys.
 var keysCreate = Operation{
 	ID:        "keys_create",
 	Method:    "POST",
-	Path:      "/v1/user/keys",
-	Templates: []string{"com.hashinbox.users.keys"},
+	Path:      "/api/org/keys",
+	Templates: []string{"com.hashinbox.org.keys"},
 }
 
 // KeysCreateRequest is KeysCreate's input: its path and query parameters, and its body.
@@ -202,12 +259,12 @@ func KeysCreate(ctx context.Context, client Client, request KeysCreateRequest) (
 	return response, err
 }
 
-// keysList is GET /v1/user/keys.
+// keysList is GET /api/org/keys.
 var keysList = Operation{
 	ID:        "keys_list",
 	Method:    "GET",
-	Path:      "/v1/user/keys",
-	Templates: []string{"com.hashinbox.users.keys:read"},
+	Path:      "/api/org/keys",
+	Templates: []string{"com.hashinbox.org.keys:read"},
 }
 
 // KeysListRequest is KeysList's input: its path and query parameters, and its body.
@@ -259,11 +316,55 @@ func KeysList(ctx context.Context, client Client, request KeysListRequest) (Keys
 	return response, err
 }
 
-// ownUserGet is GET /v1/user.
+// organizationGet is GET /api/org.
+var organizationGet = Operation{
+	ID:     "organization_get",
+	Method: "GET",
+	Path:   "/api/org",
+}
+
+// OrganizationGetRequest is OrganizationGet's input: its path and query parameters, and its body.
+type OrganizationGetRequest struct{}
+
+// Operation is organizationGet.
+func (r OrganizationGetRequest) Operation() Operation {
+	return organizationGet
+}
+
+// Params are the path parameters by name.
+func (r OrganizationGetRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r OrganizationGetRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r OrganizationGetRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// OrganizationGetResponse is OrganizationGet's output.
+type OrganizationGetResponse struct {
+	OrganizationRead
+}
+
+// OrganizationGet reads the organization.
+//
+// Public: the organization the request is in, its name and every public setting's value. A user not in it reads none (404).
+func OrganizationGet(ctx context.Context, client Client, request OrganizationGetRequest) (OrganizationGetResponse, error) {
+	var response OrganizationGetResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// ownUserGet is GET /api/user.
 var ownUserGet = Operation{
 	ID:     "own_user_get",
 	Method: "GET",
-	Path:   "/v1/user",
+	Path:   "/api/user",
 }
 
 // OwnUserGetRequest is OwnUserGet's input: its path and query parameters, and its body.
@@ -296,18 +397,18 @@ type OwnUserGetResponse struct {
 
 // OwnUserGet reads the logged-in user.
 //
-// The caller's user, its scopes and its two-factor; the calling key too, when a key calls.
+// The caller's user, the scopes it holds everywhere, the organizations it is in and its two-factor.
 func OwnUserGet(ctx context.Context, client Client, request OwnUserGetRequest) (OwnUserGetResponse, error) {
 	var response OwnUserGetResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// ownUserUpdate is PUT /v1/user.
+// ownUserUpdate is PUT /api/user.
 var ownUserUpdate = Operation{
 	ID:     "own_user_update",
 	Method: "PUT",
-	Path:   "/v1/user",
+	Path:   "/api/user",
 }
 
 // OwnUserUpdateRequest is OwnUserUpdate's input: its path and query parameters, and its body.
@@ -342,18 +443,108 @@ type OwnUserUpdateResponse struct {
 
 // OwnUserUpdate changes the logged-in user's password.
 //
-// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`.
+// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
 func OwnUserUpdate(ctx context.Context, client Client, request OwnUserUpdateRequest) (OwnUserUpdateResponse, error) {
 	var response OwnUserUpdateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// sessionCreate is POST /v1/session.
+// recoveryDelete is DELETE /api/user/recovery.
+var recoveryDelete = Operation{
+	ID:     "recovery_delete",
+	Method: "DELETE",
+	Path:   "/api/user/recovery",
+}
+
+// RecoveryDeleteRequest is RecoveryDelete's input: its path and query parameters, and its body.
+type RecoveryDeleteRequest struct {
+	RecoveryProof
+}
+
+// Operation is recoveryDelete.
+func (r RecoveryDeleteRequest) Operation() Operation {
+	return recoveryDelete
+}
+
+// Params are the path parameters by name.
+func (r RecoveryDeleteRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r RecoveryDeleteRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r RecoveryDeleteRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RecoveryProof)
+}
+
+// RecoveryDeleteResponse is RecoveryDelete's output.
+type RecoveryDeleteResponse struct{}
+
+// RecoveryDelete removes the logged-in user's recovery passphrase.
+//
+// The words log in no more; sessions stay. Asks for the current password or the current words.
+func RecoveryDelete(ctx context.Context, client Client, request RecoveryDeleteRequest) (RecoveryDeleteResponse, error) {
+	var response RecoveryDeleteResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// recoveryUpdate is PUT /api/user/recovery.
+var recoveryUpdate = Operation{
+	ID:     "recovery_update",
+	Method: "PUT",
+	Path:   "/api/user/recovery",
+}
+
+// RecoveryUpdateRequest is RecoveryUpdate's input: its path and query parameters, and its body.
+type RecoveryUpdateRequest struct {
+	WriteRecoveryRequest
+}
+
+// Operation is recoveryUpdate.
+func (r RecoveryUpdateRequest) Operation() Operation {
+	return recoveryUpdate
+}
+
+// Params are the path parameters by name.
+func (r RecoveryUpdateRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r RecoveryUpdateRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r RecoveryUpdateRequest) Body() ([]byte, error) {
+	return json.Marshal(r.WriteRecoveryRequest)
+}
+
+// RecoveryUpdateResponse is RecoveryUpdate's output.
+type RecoveryUpdateResponse struct {
+	IssuedSession
+}
+
+// RecoveryUpdate sets or replace the logged-in user's recovery passphrase.
+//
+// 12 BIP39 words that log the user in, with their email, in place of the password (two-factor still asked); only their hash is kept. Asks for the current password or the current words: a stolen session cannot leave itself a way back. Every other session the user and their keys issued ends (401); the answer is a fresh one, the cookie too.
+func RecoveryUpdate(ctx context.Context, client Client, request RecoveryUpdateRequest) (RecoveryUpdateResponse, error) {
+	var response RecoveryUpdateResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// sessionCreate is POST /api/session.
 var sessionCreate = Operation{
 	ID:     "session_create",
 	Method: "POST",
-	Path:   "/v1/session",
+	Path:   "/api/session",
 }
 
 // SessionCreateRequest is SessionCreate's input: its path and query parameters, and its body.
@@ -388,24 +579,23 @@ type SessionCreateResponse struct {
 
 // SessionCreate logs in.
 //
-// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
+// With `email` and `password` or `passphrase` (the user's 12 recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, in every organization they are in, its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
 func SessionCreate(ctx context.Context, client Client, request SessionCreateRequest) (SessionCreateResponse, error) {
 	var response SessionCreateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// sessionDelete is DELETE /v1/session.
+// sessionDelete is DELETE /api/session.
 var sessionDelete = Operation{
 	ID:     "session_delete",
 	Method: "DELETE",
-	Path:   "/v1/session",
+	Path:   "/api/session",
 }
 
 // SessionDeleteRequest is SessionDelete's input: its path and query parameters, and its body.
 type SessionDeleteRequest struct {
-	// Every session the issuer (the user, or the key) issued until now:
-	// refused.
+	// Every session the user and their keys issued until now: refused.
 	All *bool `json:"-"`
 }
 
@@ -438,18 +628,18 @@ type SessionDeleteResponse struct{}
 
 // SessionDelete logs out.
 //
-// Alone, nothing: the client forgets its token. With `all=true`, every session the caller's issuer (its user, or its key) issued until now answers 401, this one too.
+// Alone, drops the cookie: another client forgets its token. With `all=true`, every session the user and their keys issued until now answers 401, this one too.
 func SessionDelete(ctx context.Context, client Client, request SessionDeleteRequest) (SessionDeleteResponse, error) {
 	var response SessionDeleteResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// sessionGet is GET /v1/session.
+// sessionGet is GET /api/session.
 var sessionGet = Operation{
 	ID:     "session_get",
 	Method: "GET",
-	Path:   "/v1/session",
+	Path:   "/api/session",
 }
 
 // SessionGetRequest is SessionGet's input: its path and query parameters, and its body.
@@ -482,18 +672,18 @@ type SessionGetResponse struct {
 
 // SessionGet reads the caller's session.
 //
-// The session the bearer token is, decoded and checked: its issuer, user, key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.
+// The user's session the bearer token or cookie is, decoded and checked: its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and `amr`.
 func SessionGet(ctx context.Context, client Client, request SessionGetRequest) (SessionGetResponse, error) {
 	var response SessionGetResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// twoFactorConfirm is POST /v1/user/2fa/confirm.
+// twoFactorConfirm is POST /api/user/2fa/confirm.
 var twoFactorConfirm = Operation{
 	ID:     "two_factor_confirm",
 	Method: "POST",
-	Path:   "/v1/user/2fa/confirm",
+	Path:   "/api/user/2fa/confirm",
 }
 
 // TwoFactorConfirmRequest is TwoFactorConfirm's input: its path and query parameters, and its body.
@@ -531,11 +721,11 @@ func TwoFactorConfirm(ctx context.Context, client Client, request TwoFactorConfi
 	return response, err
 }
 
-// twoFactorStart is POST /v1/user/2fa.
+// twoFactorStart is POST /api/user/2fa.
 var twoFactorStart = Operation{
 	ID:     "two_factor_start",
 	Method: "POST",
-	Path:   "/v1/user/2fa",
+	Path:   "/api/user/2fa",
 }
 
 // TwoFactorStartRequest is TwoFactorStart's input: its path and query parameters, and its body.
@@ -568,18 +758,18 @@ type TwoFactorStartResponse struct {
 
 // TwoFactorStart starts two-factor.
 //
-// A new TOTP secret, pending until its first code is confirmed (`POST /v1/user/2fa/confirm`); starting again replaces a pending one.
+// A new TOTP secret, pending until its first code is confirmed (`POST /api/user/2fa/confirm`); starting again replaces a pending one.
 func TwoFactorStart(ctx context.Context, client Client, request TwoFactorStartRequest) (TwoFactorStartResponse, error) {
 	var response TwoFactorStartResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// twoFactorStop is DELETE /v1/user/2fa.
+// twoFactorStop is DELETE /api/user/2fa.
 var twoFactorStop = Operation{
 	ID:     "two_factor_stop",
 	Method: "DELETE",
-	Path:   "/v1/user/2fa",
+	Path:   "/api/user/2fa",
 }
 
 // TwoFactorStopRequest is TwoFactorStop's input: its path and query parameters, and its body.
@@ -617,12 +807,12 @@ func TwoFactorStop(ctx context.Context, client Client, request TwoFactorStopRequ
 	return response, err
 }
 
-// userUpdate is PATCH /v1/users/{id}.
+// userUpdate is PATCH /api/org/users/{id}.
 var userUpdate = Operation{
 	ID:        "user_update",
 	Method:    "PATCH",
-	Path:      "/v1/users/{id}",
-	Templates: []string{"com.hashinbox.users"},
+	Path:      "/api/org/users/{id}",
+	Templates: []string{"com.hashinbox.org.users"},
 }
 
 // UserUpdateRequest is UserUpdate's input: its path and query parameters, and its body.
@@ -654,24 +844,24 @@ func (r UserUpdateRequest) Body() ([]byte, error) {
 
 // UserUpdateResponse is UserUpdate's output.
 type UserUpdateResponse struct {
-	User
+	OrgUser
 }
 
-// UserUpdate changes a user's scopes, or disable it.
+// UserUpdate changes a user's scopes in the organization, or disable it there.
 //
-// Narrowing a user narrows its keys and sessions at once: one wider than its user answers 401 from the next request on.
+// Its keys and sessions follow from the next request on. What it holds everywhere, and in other organizations, stays.
 func UserUpdate(ctx context.Context, client Client, request UserUpdateRequest) (UserUpdateResponse, error) {
 	var response UserUpdateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// usersCreate is POST /v1/users.
+// usersCreate is POST /api/org/users.
 var usersCreate = Operation{
 	ID:        "users_create",
 	Method:    "POST",
-	Path:      "/v1/users",
-	Templates: []string{"com.hashinbox.users"},
+	Path:      "/api/org/users",
+	Templates: []string{"com.hashinbox.org.users"},
 }
 
 // UsersCreateRequest is UsersCreate's input: its path and query parameters, and its body.
@@ -706,19 +896,19 @@ type UsersCreateResponse struct {
 
 // UsersCreate creates a user, or the root user on a fresh install.
 //
-// With no user yet (`GET /v1/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's.
+// With no user yet (`GET /api/version` says `missing_root`), needs no `Authorization`: creates the root user, holding every scope, logged in at once (its session in the answer, and as the cookie); of two racing, one is root and the other answers 409. Else needs `users`, and the new user's scopes must be covered by the caller's. An email that has a user already, in any organization, answers 409.
 func UsersCreate(ctx context.Context, client Client, request UsersCreateRequest) (UsersCreateResponse, error) {
 	var response UsersCreateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// usersList is GET /v1/users.
+// usersList is GET /api/org/users.
 var usersList = Operation{
 	ID:        "users_list",
 	Method:    "GET",
-	Path:      "/v1/users",
-	Templates: []string{"com.hashinbox.users:read"},
+	Path:      "/api/org/users",
+	Templates: []string{"com.hashinbox.org.users:read"},
 }
 
 // UsersListRequest is UsersList's input: its path and query parameters, and its body.
@@ -758,12 +948,12 @@ func (r UsersListRequest) Body() ([]byte, error) {
 
 // UsersListResponse is UsersList's output.
 type UsersListResponse struct {
-	UserList
+	OrgUserList
 }
 
-// UsersList lists the users.
+// UsersList lists the organization's users.
 //
-// Every user, a page in id order; never a password or a secret.
+// Every user in the organization, a page in id order; never a password or a secret.
 func UsersList(ctx context.Context, client Client, request UsersListRequest) (UsersListResponse, error) {
 	var response UsersListResponse
 	err := client.Do(ctx, request, &response)
@@ -807,18 +997,18 @@ type HealthGetResponse struct {
 
 // HealthGet reads readiness and every indexed network's indexing.
 //
-// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks; no RPC.
+// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
 func HealthGet(ctx context.Context, client Client, request HealthGetRequest) (HealthGetResponse, error) {
 	var response HealthGetResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// versionGet is GET /v1/version.
+// versionGet is GET /api/version.
 var versionGet = Operation{
 	ID:     "version_get",
 	Method: "GET",
-	Path:   "/v1/version",
+	Path:   "/api/version",
 }
 
 // VersionGetRequest is VersionGet's input: its path and query parameters, and its body.
@@ -851,19 +1041,150 @@ type VersionGetResponse struct {
 
 // VersionGet reads the server's version.
 //
-// Public: the version this server was built as, `missing_root` while no user exists (`POST /v1/users` creates the root) and every public setting's value. A 200 means the server is up and serving.
+// Public: the version this server was built as, and `missing_root` while no user exists (`POST /api/org/users` creates the root). A 200 means the server is up and serving.
 func VersionGet(ctx context.Context, client Client, request VersionGetRequest) (VersionGetResponse, error) {
 	var response VersionGetResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// jobGet is GET /v1/jobs/{id}.
+// allJobsList is GET /api/jobs.
+var allJobsList = Operation{
+	ID:        "all_jobs_list",
+	Method:    "GET",
+	Path:      "/api/jobs",
+	Templates: []string{"com.hashinbox.jobs:read"},
+}
+
+// AllJobsListRequest is AllJobsList's input: its path and query parameters, and its body.
+type AllJobsListRequest struct {
+	// Only this organization's, by its id; `none`: only the server's own,
+	// no organization's. Absent: every one.
+	Org *string `json:"-"`
+	// Only jobs of this chain; with `network`.
+	Chain *string `json:"-"`
+	// Only jobs of this network of `chain`.
+	Network *string `json:"-"`
+	// Only this kind (`index`, `triggers`, `broadcast`, `prune`).
+	Kind *string `json:"-"`
+	// Only jobs in this state; absent, every state but `idle`.
+	State *JobState `json:"-"`
+	// `next_cursor` of the previous page; absent for the first page.
+	Cursor *string `json:"-"`
+	// Page size, 1 to 500.
+	Limit *int64 `json:"-"`
+}
+
+// Operation is allJobsList.
+func (r AllJobsListRequest) Operation() Operation {
+	return allJobsList
+}
+
+// Params are the path parameters by name.
+func (r AllJobsListRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllJobsListRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Org != nil {
+		query.Set("org", *r.Org)
+	}
+	if r.Chain != nil {
+		query.Set("chain", *r.Chain)
+	}
+	if r.Network != nil {
+		query.Set("network", *r.Network)
+	}
+	if r.Kind != nil {
+		query.Set("kind", *r.Kind)
+	}
+	if r.State != nil {
+		query.Set("state", text(*r.State))
+	}
+	if r.Cursor != nil {
+		query.Set("cursor", *r.Cursor)
+	}
+	if r.Limit != nil {
+		query.Set("limit", text(*r.Limit))
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllJobsListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllJobsListResponse is AllJobsList's output.
+type AllJobsListResponse struct {
+	JobList
+}
+
+// AllJobsList lists every organization's queued jobs.
+//
+// As `GET /api/org/jobs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`).
+func AllJobsList(ctx context.Context, client Client, request AllJobsListRequest) (AllJobsListResponse, error) {
+	var response AllJobsListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// anyJobGet is GET /api/jobs/{id}.
+var anyJobGet = Operation{
+	ID:        "any_job_get",
+	Method:    "GET",
+	Path:      "/api/jobs/{id}",
+	Templates: []string{"com.hashinbox.jobs:read"},
+}
+
+// AnyJobGetRequest is AnyJobGet's input: its path and query parameters, and its body.
+type AnyJobGetRequest struct {
+	// The id a send returned.
+	ID string `json:"-"`
+}
+
+// Operation is anyJobGet.
+func (r AnyJobGetRequest) Operation() Operation {
+	return anyJobGet
+}
+
+// Params are the path parameters by name.
+func (r AnyJobGetRequest) Params() map[string]string {
+	return map[string]string{"id": r.ID}
+}
+
+// Query is the query string.
+func (r AnyJobGetRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AnyJobGetRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AnyJobGetResponse is AnyJobGet's output.
+type AnyJobGetResponse struct {
+	Job
+}
+
+// AnyJobGet reads a queued job of any organization.
+//
+// As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.
+func AnyJobGet(ctx context.Context, client Client, request AnyJobGetRequest) (AnyJobGetResponse, error) {
+	var response AnyJobGetResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// jobGet is GET /api/org/jobs/{id}.
 var jobGet = Operation{
 	ID:        "job_get",
 	Method:    "GET",
-	Path:      "/v1/jobs/{id}",
-	Templates: []string{"com.hashinbox.jobs:read"},
+	Path:      "/api/org/jobs/{id}",
+	Templates: []string{"com.hashinbox.org.jobs:read"},
 }
 
 // JobGetRequest is JobGet's input: its path and query parameters, and its body.
@@ -906,12 +1227,12 @@ func JobGet(ctx context.Context, client Client, request JobGetRequest) (JobGetRe
 	return response, err
 }
 
-// jobsList is GET /v1/jobs.
+// jobsList is GET /api/org/jobs.
 var jobsList = Operation{
 	ID:        "jobs_list",
 	Method:    "GET",
-	Path:      "/v1/jobs",
-	Templates: []string{"com.hashinbox.jobs:read"},
+	Path:      "/api/org/jobs",
+	Templates: []string{"com.hashinbox.org.jobs:read"},
 }
 
 // JobsListRequest is JobsList's input: its path and query parameters, and its body.
@@ -981,12 +1302,291 @@ func JobsList(ctx context.Context, client Client, request JobsListRequest) (Jobs
 	return response, err
 }
 
-// logMessagesList is GET /v1/logs/messages.
-var logMessagesList = Operation{
-	ID:        "log_messages_list",
+// allLogTargetsList is GET /api/logs/targets.
+var allLogTargetsList = Operation{
+	ID:        "all_log_targets_list",
 	Method:    "GET",
-	Path:      "/v1/logs/messages",
+	Path:      "/api/logs/targets",
 	Templates: []string{"com.hashinbox.logs:read"},
+}
+
+// AllLogTargetsListRequest is AllLogTargetsList's input: its path and query parameters, and its body.
+type AllLogTargetsListRequest struct {
+	// Only this organization's, by its id; `none`: only the server's own,
+	// no organization's. Absent: every one.
+	Org *string `json:"-"`
+}
+
+// Operation is allLogTargetsList.
+func (r AllLogTargetsListRequest) Operation() Operation {
+	return allLogTargetsList
+}
+
+// Params are the path parameters by name.
+func (r AllLogTargetsListRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllLogTargetsListRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Org != nil {
+		query.Set("org", *r.Org)
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllLogTargetsListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllLogTargetsListResponse is AllLogTargetsList's output.
+type AllLogTargetsListResponse struct {
+	LogTargets
+}
+
+// AllLogTargetsList lists the events logged for anyone.
+//
+// As `GET /api/org/logs/targets`, of the entries `GET /api/logs` reads.
+func AllLogTargetsList(ctx context.Context, client Client, request AllLogTargetsListRequest) (AllLogTargetsListResponse, error) {
+	var response AllLogTargetsListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allLogsList is GET /api/logs.
+var allLogsList = Operation{
+	ID:        "all_logs_list",
+	Method:    "GET",
+	Path:      "/api/logs",
+	Templates: []string{"com.hashinbox.logs:read"},
+}
+
+// AllLogsListRequest is AllLogsList's input: its path and query parameters, and its body.
+type AllLogsListRequest struct {
+	// Only this organization's, by its id; `none`: only the server's own,
+	// no organization's. Absent: every one.
+	Org *string `json:"-"`
+	// Only entries of this network, `chain/name` (`bitcoin/regtest`).
+	Network *string `json:"-"`
+	// Only entries of this job.
+	JobID *int64 `json:"-"`
+	// Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+	WalletID *string `json:"-"`
+	// Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+	TransactionID *string `json:"-"`
+	// Only entries of this trigger, its id.
+	TriggerID *string `json:"-"`
+	// Only entries of this market, its name (`binance`).
+	Market *string `json:"-"`
+	// Only entries at this level or more severe: `error`, `warn`, `info`,
+	// `debug` or `trace`.
+	Level *string `json:"-"`
+	// With `level`: only entries at exactly that level.
+	Only *bool `json:"-"`
+	// Only entries of these events, comma-separated (`rpc.http,index.leg`).
+	Target *string `json:"-"`
+	// Only entries from before this Unix ms.
+	Before *int64 `json:"-"`
+	// Only entries from this Unix ms on; a page then lists oldest first.
+	After *int64 `json:"-"`
+	// `next_cursor` of the previous page; absent for the first page.
+	Cursor *string `json:"-"`
+	// Page size, 1 to 500.
+	Limit *int64 `json:"-"`
+}
+
+// Operation is allLogsList.
+func (r AllLogsListRequest) Operation() Operation {
+	return allLogsList
+}
+
+// Params are the path parameters by name.
+func (r AllLogsListRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllLogsListRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Org != nil {
+		query.Set("org", *r.Org)
+	}
+	if r.Network != nil {
+		query.Set("network", *r.Network)
+	}
+	if r.JobID != nil {
+		query.Set("job_id", text(*r.JobID))
+	}
+	if r.WalletID != nil {
+		query.Set("wallet_id", *r.WalletID)
+	}
+	if r.TransactionID != nil {
+		query.Set("transaction_id", *r.TransactionID)
+	}
+	if r.TriggerID != nil {
+		query.Set("trigger_id", *r.TriggerID)
+	}
+	if r.Market != nil {
+		query.Set("market", *r.Market)
+	}
+	if r.Level != nil {
+		query.Set("level", *r.Level)
+	}
+	if r.Only != nil {
+		query.Set("only", text(*r.Only))
+	}
+	if r.Target != nil {
+		query.Set("target", *r.Target)
+	}
+	if r.Before != nil {
+		query.Set("before", text(*r.Before))
+	}
+	if r.After != nil {
+		query.Set("after", text(*r.After))
+	}
+	if r.Cursor != nil {
+		query.Set("cursor", *r.Cursor)
+	}
+	if r.Limit != nil {
+		query.Set("limit", text(*r.Limit))
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllLogsListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllLogsListResponse is AllLogsList's output.
+type AllLogsListResponse struct {
+	LogList
+}
+
+// AllLogsList lists every organization's kept log entries.
+//
+// As `GET /api/org/logs`, of every organization and the server's own, of one organization (`org`), or the server's own alone (`org=none`). An entry's `org` field names its organization.
+func AllLogsList(ctx context.Context, client Client, request AllLogsListRequest) (AllLogsListResponse, error) {
+	var response AllLogsListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allLogsStream is GET /api/logs/stream.
+var allLogsStream = Operation{
+	ID:        "all_logs_stream",
+	Method:    "GET",
+	Path:      "/api/logs/stream",
+	Templates: []string{"com.hashinbox.logs:read"},
+}
+
+// AllLogsStreamRequest is AllLogsStream's input: its path and query parameters, and its body.
+type AllLogsStreamRequest struct {
+	// Only this organization's, by its id; `none`: only the server's own,
+	// no organization's. Absent: every one.
+	Org *string `json:"-"`
+	// Only entries of this network, `chain/name` (`bitcoin/regtest`).
+	Network *string `json:"-"`
+	// Only entries of this job.
+	JobID *int64 `json:"-"`
+	// Only entries of this wallet, its id (`{chain}.{network}.{address}`).
+	WalletID *string `json:"-"`
+	// Only entries of this transaction, its id (`{chain}.{network}.{txid}`).
+	TransactionID *string `json:"-"`
+	// Only entries of this trigger, its id.
+	TriggerID *string `json:"-"`
+	// Only entries of this market, its name (`binance`).
+	Market *string `json:"-"`
+	// Only entries at this level or more severe: `error`, `warn`, `info`,
+	// `debug` or `trace`.
+	Level *string `json:"-"`
+	// With `level`: only entries at exactly that level.
+	Only *bool `json:"-"`
+	// Only entries of these events, comma-separated (`rpc.http,index.leg`).
+	Target *string `json:"-"`
+	// Only entries from before this Unix ms.
+	Before *int64 `json:"-"`
+	// Only entries from this Unix ms on; a page then lists oldest first.
+	After *int64 `json:"-"`
+	// The last event `id` read: every entry after it first, then the new
+	// ones; absent, the new ones alone.
+	Cursor *string `json:"-"`
+}
+
+// Operation is allLogsStream.
+func (r AllLogsStreamRequest) Operation() Operation {
+	return allLogsStream
+}
+
+// Params are the path parameters by name.
+func (r AllLogsStreamRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllLogsStreamRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Org != nil {
+		query.Set("org", *r.Org)
+	}
+	if r.Network != nil {
+		query.Set("network", *r.Network)
+	}
+	if r.JobID != nil {
+		query.Set("job_id", text(*r.JobID))
+	}
+	if r.WalletID != nil {
+		query.Set("wallet_id", *r.WalletID)
+	}
+	if r.TransactionID != nil {
+		query.Set("transaction_id", *r.TransactionID)
+	}
+	if r.TriggerID != nil {
+		query.Set("trigger_id", *r.TriggerID)
+	}
+	if r.Market != nil {
+		query.Set("market", *r.Market)
+	}
+	if r.Level != nil {
+		query.Set("level", *r.Level)
+	}
+	if r.Only != nil {
+		query.Set("only", text(*r.Only))
+	}
+	if r.Target != nil {
+		query.Set("target", *r.Target)
+	}
+	if r.Before != nil {
+		query.Set("before", text(*r.Before))
+	}
+	if r.After != nil {
+		query.Set("after", text(*r.After))
+	}
+	if r.Cursor != nil {
+		query.Set("cursor", *r.Cursor)
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllLogsStreamRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllLogsStream streams every organization's new log entries.
+//
+// As `GET /api/org/logs/stream`, of the entries `GET /api/logs` reads.
+func AllLogsStream(ctx context.Context, streamer Streamer, request AllLogsStreamRequest) (*Stream[RawEvent], error) {
+	return Open[RawEvent](ctx, streamer, request)
+}
+
+// logMessagesList is GET /api/logs/messages.
+var logMessagesList = Operation{
+	ID:     "log_messages_list",
+	Method: "GET",
+	Path:   "/api/logs/messages",
 }
 
 // LogMessagesListRequest is LogMessagesList's input: its path and query parameters, and its body.
@@ -1019,19 +1619,19 @@ type LogMessagesListResponse struct {
 
 // LogMessagesList lists the log message templates.
 //
-// Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached.
+// Every event's (`target`) message template, by which a log entry with no `message` of its own reads: each `{key}` filled from its field `key`. An event without a template reads as its code and its fields. They change only with the server, so the answer may be cached. Public.
 func LogMessagesList(ctx context.Context, client Client, request LogMessagesListRequest) (LogMessagesListResponse, error) {
 	var response LogMessagesListResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// logTargetsList is GET /v1/logs/targets.
+// logTargetsList is GET /api/org/logs/targets.
 var logTargetsList = Operation{
 	ID:        "log_targets_list",
 	Method:    "GET",
-	Path:      "/v1/logs/targets",
-	Templates: []string{"com.hashinbox.logs:read"},
+	Path:      "/api/org/logs/targets",
+	Templates: []string{"com.hashinbox.org.logs:read"},
 }
 
 // LogTargetsListRequest is LogTargetsList's input: its path and query parameters, and its body.
@@ -1071,12 +1671,12 @@ func LogTargetsList(ctx context.Context, client Client, request LogTargetsListRe
 	return response, err
 }
 
-// logsList is GET /v1/logs.
+// logsList is GET /api/org/logs.
 var logsList = Operation{
 	ID:        "logs_list",
 	Method:    "GET",
-	Path:      "/v1/logs",
-	Templates: []string{"com.hashinbox.logs:read"},
+	Path:      "/api/org/logs",
+	Templates: []string{"com.hashinbox.org.logs:read"},
 }
 
 // LogsListRequest is LogsList's input: its path and query parameters, and its body.
@@ -1177,19 +1777,19 @@ type LogsListResponse struct {
 
 // LogsList lists the kept log entries.
 //
-// The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/v1/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
+// The kept entries the filters read, newest first, a page at a time: its level, event (`target`), own message (null: its template's, `/api/logs/messages`) and fields, and its network, job, wallet, transaction, trigger and market when it has them. With `after`, oldest first from that moment, so a reader can page forward from a time. Debug and trace entries are kept 24 hours, the rest 30 days; at most the newest 10 000 of a job, and of a network's (or no network's) entries outside a job.
 func LogsList(ctx context.Context, client Client, request LogsListRequest) (LogsListResponse, error) {
 	var response LogsListResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// logsStream is GET /v1/logs/stream.
+// logsStream is GET /api/org/logs/stream.
 var logsStream = Operation{
 	ID:        "logs_stream",
 	Method:    "GET",
-	Path:      "/v1/logs/stream",
-	Templates: []string{"com.hashinbox.logs:read"},
+	Path:      "/api/org/logs/stream",
+	Templates: []string{"com.hashinbox.org.logs:read"},
 }
 
 // LogsStreamRequest is LogsStream's input: its path and query parameters, and its body.
@@ -1286,16 +1886,16 @@ func LogsStream(ctx context.Context, streamer Streamer, request LogsStreamReques
 	return Open[RawEvent](ctx, streamer, request)
 }
 
-// marketCandlesList is GET /v1/markets/{name}/candles.
+// marketCandlesList is GET /api/markets/{name}/candles.
 var marketCandlesList = Operation{
 	ID:     "market_candles_list",
 	Method: "GET",
-	Path:   "/v1/markets/{name}/candles",
+	Path:   "/api/markets/{name}/candles",
 }
 
 // MarketCandlesListRequest is MarketCandlesList's input: its path and query parameters, and its body.
 type MarketCandlesListRequest struct {
-	// Its name, as `GET /v1/markets` lists it.
+	// Its name, as `GET /api/markets` lists it.
 	Name string `json:"-"`
 	// The asset's ticker (`BTC`).
 	Asset string `json:"-"`
@@ -1343,17 +1943,17 @@ func MarketCandlesList(ctx context.Context, client Client, request MarketCandles
 	return response, err
 }
 
-// marketUpdate is PATCH /v1/markets/{name}.
+// marketUpdate is PATCH /api/markets/{name}.
 var marketUpdate = Operation{
 	ID:        "market_update",
 	Method:    "PATCH",
-	Path:      "/v1/markets/{name}",
+	Path:      "/api/markets/{name}",
 	Templates: []string{"com.hashinbox.markets"},
 }
 
 // MarketUpdateRequest is MarketUpdate's input: its path and query parameters, and its body.
 type MarketUpdateRequest struct {
-	// Its name, as `GET /v1/markets` lists it.
+	// Its name, as `GET /api/markets` lists it.
 	Name string `json:"-"`
 	SetMarketRequest
 }
@@ -1392,11 +1992,11 @@ func MarketUpdate(ctx context.Context, client Client, request MarketUpdateReques
 	return response, err
 }
 
-// marketsList is GET /v1/markets.
+// marketsList is GET /api/markets.
 var marketsList = Operation{
 	ID:     "markets_list",
 	Method: "GET",
-	Path:   "/v1/markets",
+	Path:   "/api/markets",
 }
 
 // MarketsListRequest is MarketsList's input: its path and query parameters, and its body.
@@ -1436,12 +2036,12 @@ func MarketsList(ctx context.Context, client Client, request MarketsListRequest)
 	return response, err
 }
 
-// endpointsCreate is POST /v1/networks/endpoints.
+// endpointsCreate is POST /api/org/networks/endpoints.
 var endpointsCreate = Operation{
 	ID:        "endpoints_create",
 	Method:    "POST",
-	Path:      "/v1/networks/endpoints",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/endpoints",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // EndpointsCreateRequest is EndpointsCreate's input: its path and query parameters, and its body.
@@ -1483,19 +2083,19 @@ func EndpointsCreate(ctx context.Context, client Client, request EndpointsCreate
 	return response, err
 }
 
-// networkBlockGet is GET /v1/networks/{chain}/{network}/blocks/{position}.
+// networkBlockGet is GET /api/org/networks/{chain}/{network}/blocks/{position}.
 var networkBlockGet = Operation{
 	ID:        "network_block_get",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/blocks/{position}",
-	Templates: []string{"com.hashinbox.networks:read"},
+	Path:      "/api/org/networks/{chain}/{network}/blocks/{position}",
+	Templates: []string{"com.hashinbox.org.networks:read"},
 }
 
 // NetworkBlockGetRequest is NetworkBlockGet's input: its path and query parameters, and its body.
 type NetworkBlockGetRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	// Native position (height or slot).
 	Position int64 `json:"-"`
@@ -1533,19 +2133,19 @@ func NetworkBlockGet(ctx context.Context, client Client, request NetworkBlockGet
 	return response, err
 }
 
-// networkBlockTransactionsList is GET /v1/networks/{chain}/{network}/blocks/{position}/transactions.
+// networkBlockTransactionsList is GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions.
 var networkBlockTransactionsList = Operation{
 	ID:        "network_block_transactions_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/blocks/{position}/transactions",
-	Templates: []string{"com.hashinbox.networks.transactions:read"},
+	Path:      "/api/org/networks/{chain}/{network}/blocks/{position}/transactions",
+	Templates: []string{"com.hashinbox.org.networks.transactions:read"},
 }
 
 // NetworkBlockTransactionsListRequest is NetworkBlockTransactionsList's input: its path and query parameters, and its body.
 type NetworkBlockTransactionsListRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	// Native position (height or slot).
 	Position int64 `json:"-"`
@@ -1594,19 +2194,19 @@ func NetworkBlockTransactionsList(ctx context.Context, client Client, request Ne
 	return response, err
 }
 
-// networkBlocksList is GET /v1/networks/{chain}/{network}/blocks.
+// networkBlocksList is GET /api/org/networks/{chain}/{network}/blocks.
 var networkBlocksList = Operation{
 	ID:        "network_blocks_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/blocks",
-	Templates: []string{"com.hashinbox.networks:read"},
+	Path:      "/api/org/networks/{chain}/{network}/blocks",
+	Templates: []string{"com.hashinbox.org.networks:read"},
 }
 
 // NetworkBlocksListRequest is NetworkBlocksList's input: its path and query parameters, and its body.
 type NetworkBlocksListRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	// `next_cursor` of the previous page; absent for the first page.
 	Cursor *string `json:"-"`
@@ -1655,12 +2255,12 @@ func NetworkBlocksList(ctx context.Context, client Client, request NetworkBlocks
 	return response, err
 }
 
-// networkEndpointDelete is DELETE /v1/networks/{chain}/{network}/endpoints/{id}.
+// networkEndpointDelete is DELETE /api/org/networks/{chain}/{network}/endpoints/{id}.
 var networkEndpointDelete = Operation{
 	ID:        "network_endpoint_delete",
 	Method:    "DELETE",
-	Path:      "/v1/networks/{chain}/{network}/endpoints/{id}",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints/{id}",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // NetworkEndpointDeleteRequest is NetworkEndpointDelete's input: its path and query parameters, and its body.
@@ -1705,12 +2305,12 @@ func NetworkEndpointDelete(ctx context.Context, client Client, request NetworkEn
 	return response, err
 }
 
-// networkEndpointFailuresList is GET /v1/networks/{chain}/{network}/endpoints/{id}/failures.
+// networkEndpointFailuresList is GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures.
 var networkEndpointFailuresList = Operation{
 	ID:        "network_endpoint_failures_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/endpoints/{id}/failures",
-	Templates: []string{"com.hashinbox.networks.endpoints:read"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints/{id}/failures",
+	Templates: []string{"com.hashinbox.org.networks.endpoints:read"},
 }
 
 // NetworkEndpointFailuresListRequest is NetworkEndpointFailuresList's input: its path and query parameters, and its body.
@@ -1766,12 +2366,12 @@ func NetworkEndpointFailuresList(ctx context.Context, client Client, request Net
 	return response, err
 }
 
-// networkEndpointStateUpdate is PUT /v1/networks/{chain}/{network}/endpoints/{id}/state.
+// networkEndpointStateUpdate is PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state.
 var networkEndpointStateUpdate = Operation{
 	ID:        "network_endpoint_state_update",
 	Method:    "PUT",
-	Path:      "/v1/networks/{chain}/{network}/endpoints/{id}/state",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints/{id}/state",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // NetworkEndpointStateUpdateRequest is NetworkEndpointStateUpdate's input: its path and query parameters, and its body.
@@ -1817,19 +2417,19 @@ func NetworkEndpointStateUpdate(ctx context.Context, client Client, request Netw
 	return response, err
 }
 
-// networkEndpointTest is POST /v1/networks/{chain}/{network}/endpoints/test.
+// networkEndpointTest is POST /api/org/networks/{chain}/{network}/endpoints/test.
 var networkEndpointTest = Operation{
 	ID:        "network_endpoint_test",
 	Method:    "POST",
-	Path:      "/v1/networks/{chain}/{network}/endpoints/test",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints/test",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // NetworkEndpointTestRequest is NetworkEndpointTest's input: its path and query parameters, and its body.
 type NetworkEndpointTestRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	RpcNodeTest
 }
@@ -1868,19 +2468,19 @@ func NetworkEndpointTest(ctx context.Context, client Client, request NetworkEndp
 	return response, err
 }
 
-// networkEndpointsCreate is POST /v1/networks/{chain}/{network}/endpoints.
+// networkEndpointsCreate is POST /api/org/networks/{chain}/{network}/endpoints.
 var networkEndpointsCreate = Operation{
 	ID:        "network_endpoints_create",
 	Method:    "POST",
-	Path:      "/v1/networks/{chain}/{network}/endpoints",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // NetworkEndpointsCreateRequest is NetworkEndpointsCreate's input: its path and query parameters, and its body.
 type NetworkEndpointsCreateRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	RpcNodes
 }
@@ -1919,19 +2519,19 @@ func NetworkEndpointsCreate(ctx context.Context, client Client, request NetworkE
 	return response, err
 }
 
-// networkEndpointsList is GET /v1/networks/{chain}/{network}/endpoints.
+// networkEndpointsList is GET /api/org/networks/{chain}/{network}/endpoints.
 var networkEndpointsList = Operation{
 	ID:        "network_endpoints_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/endpoints",
-	Templates: []string{"com.hashinbox.networks.endpoints:read"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.org.networks.endpoints:read"},
 }
 
 // NetworkEndpointsListRequest is NetworkEndpointsList's input: its path and query parameters, and its body.
 type NetworkEndpointsListRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 }
 
@@ -1969,19 +2569,19 @@ func NetworkEndpointsList(ctx context.Context, client Client, request NetworkEnd
 	return response, err
 }
 
-// networkEndpointsReplace is PUT /v1/networks/{chain}/{network}/endpoints.
+// networkEndpointsReplace is PUT /api/org/networks/{chain}/{network}/endpoints.
 var networkEndpointsReplace = Operation{
 	ID:        "network_endpoints_replace",
 	Method:    "PUT",
-	Path:      "/v1/networks/{chain}/{network}/endpoints",
-	Templates: []string{"com.hashinbox.networks.endpoints"},
+	Path:      "/api/org/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.org.networks.endpoints"},
 }
 
 // NetworkEndpointsReplaceRequest is NetworkEndpointsReplace's input: its path and query parameters, and its body.
 type NetworkEndpointsReplaceRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	RpcNodes
 }
@@ -2020,19 +2620,19 @@ func NetworkEndpointsReplace(ctx context.Context, client Client, request Network
 	return response, err
 }
 
-// networkRoutesList is GET /v1/networks/{chain}/{network}/routes.
+// networkRoutesList is GET /api/org/networks/{chain}/{network}/routes.
 var networkRoutesList = Operation{
 	ID:        "network_routes_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/routes",
-	Templates: []string{"com.hashinbox.networks.routes:read"},
+	Path:      "/api/org/networks/{chain}/{network}/routes",
+	Templates: []string{"com.hashinbox.org.networks.routes:read"},
 }
 
 // NetworkRoutesListRequest is NetworkRoutesList's input: its path and query parameters, and its body.
 type NetworkRoutesListRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 }
 
@@ -2070,19 +2670,19 @@ func NetworkRoutesList(ctx context.Context, client Client, request NetworkRoutes
 	return response, err
 }
 
-// networkRoutesReplace is PUT /v1/networks/{chain}/{network}/routes.
+// networkRoutesReplace is PUT /api/org/networks/{chain}/{network}/routes.
 var networkRoutesReplace = Operation{
 	ID:        "network_routes_replace",
 	Method:    "PUT",
-	Path:      "/v1/networks/{chain}/{network}/routes",
-	Templates: []string{"com.hashinbox.networks.routes"},
+	Path:      "/api/org/networks/{chain}/{network}/routes",
+	Templates: []string{"com.hashinbox.org.networks.routes"},
 }
 
 // NetworkRoutesReplaceRequest is NetworkRoutesReplace's input: its path and query parameters, and its body.
 type NetworkRoutesReplaceRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	RpcRoutes
 }
@@ -2121,19 +2721,19 @@ func NetworkRoutesReplace(ctx context.Context, client Client, request NetworkRou
 	return response, err
 }
 
-// networkTransactionsList is GET /v1/networks/{chain}/{network}/transactions.
+// networkTransactionsList is GET /api/org/networks/{chain}/{network}/transactions.
 var networkTransactionsList = Operation{
 	ID:        "network_transactions_list",
 	Method:    "GET",
-	Path:      "/v1/networks/{chain}/{network}/transactions",
-	Templates: []string{"com.hashinbox.networks.transactions:read"},
+	Path:      "/api/org/networks/{chain}/{network}/transactions",
+	Templates: []string{"com.hashinbox.org.networks.transactions:read"},
 }
 
 // NetworkTransactionsListRequest is NetworkTransactionsList's input: its path and query parameters, and its body.
 type NetworkTransactionsListRequest struct {
-	// Chain name, as `GET /v1/networks` lists it.
+	// Chain name, as `GET /api/org/networks` lists it.
 	Chain string `json:"-"`
-	// Network name, as `GET /v1/networks` lists it.
+	// Network name, as `GET /api/org/networks` lists it.
 	Network string `json:"-"`
 	// Only pending ones (true), oldest sent first; otherwise (the default)
 	// pending and mined in live blocks, newest first.
@@ -2186,12 +2786,12 @@ func NetworkTransactionsList(ctx context.Context, client Client, request Network
 	return response, err
 }
 
-// networksCreate is POST /v1/networks.
+// networksCreate is POST /api/org/networks.
 var networksCreate = Operation{
 	ID:        "networks_create",
 	Method:    "POST",
-	Path:      "/v1/networks",
-	Templates: []string{"com.hashinbox.networks"},
+	Path:      "/api/org/networks",
+	Templates: []string{"com.hashinbox.org.networks"},
 }
 
 // NetworksCreateRequest is NetworksCreate's input: its path and query parameters, and its body.
@@ -2226,19 +2826,19 @@ type NetworksCreateResponse struct {
 
 // NetworksCreate adds a network.
 //
-// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /v1/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
 func NetworksCreate(ctx context.Context, client Client, request NetworksCreateRequest) (NetworksCreateResponse, error) {
 	var response NetworksCreateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// networksList is GET /v1/networks.
+// networksList is GET /api/org/networks.
 var networksList = Operation{
 	ID:        "networks_list",
 	Method:    "GET",
-	Path:      "/v1/networks",
-	Templates: []string{"com.hashinbox.networks:read"},
+	Path:      "/api/org/networks",
+	Templates: []string{"com.hashinbox.org.networks:read"},
 }
 
 // NetworksListRequest is NetworksList's input: its path and query parameters, and its body.
@@ -2322,17 +2922,17 @@ func OpenapiGet(ctx context.Context, client Client, request OpenapiGetRequest) (
 	return response, err
 }
 
-// settingUpdate is PUT /v1/settings/{key}.
+// settingUpdate is PUT /api/org/settings/{key}.
 var settingUpdate = Operation{
 	ID:        "setting_update",
 	Method:    "PUT",
-	Path:      "/v1/settings/{key}",
-	Templates: []string{"com.hashinbox.settings", "com.hashinbox.recovery"},
+	Path:      "/api/org/settings/{key}",
+	Templates: []string{"com.hashinbox.org.settings"},
 }
 
 // SettingUpdateRequest is SettingUpdate's input: its path and query parameters, and its body.
 type SettingUpdateRequest struct {
-	// Its key, as `GET /v1/settings` lists it.
+	// Its key, as `GET /api/org/settings` lists it.
 	Key string `json:"-"`
 	WriteSettingRequest
 }
@@ -2359,24 +2959,24 @@ func (r SettingUpdateRequest) Body() ([]byte, error) {
 
 // SettingUpdateResponse is SettingUpdate's output.
 type SettingUpdateResponse struct {
-	Listed
+	Setting
 }
 
 // SettingUpdate writes a setting.
 //
-// Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
+// Stores the setting's value once it parses as the setting's type and passes its check. `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's.
 func SettingUpdate(ctx context.Context, client Client, request SettingUpdateRequest) (SettingUpdateResponse, error) {
 	var response SettingUpdateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// settingsList is GET /v1/settings.
+// settingsList is GET /api/org/settings.
 var settingsList = Operation{
 	ID:        "settings_list",
 	Method:    "GET",
-	Path:      "/v1/settings",
-	Templates: []string{"com.hashinbox.settings:read"},
+	Path:      "/api/org/settings",
+	Templates: []string{"com.hashinbox.org.settings:read"},
 }
 
 // SettingsListRequest is SettingsList's input: its path and query parameters, and its body.
@@ -2409,19 +3009,72 @@ type SettingsListResponse struct {
 
 // SettingsList lists the settings.
 //
-// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
+// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type.
 func SettingsList(ctx context.Context, client Client, request SettingsListRequest) (SettingsListResponse, error) {
 	var response SettingsListResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// statsGet is GET /v1/stats.
+// allStatsGet is GET /api/stats.
+var allStatsGet = Operation{
+	ID:        "all_stats_get",
+	Method:    "GET",
+	Path:      "/api/stats",
+	Templates: []string{"com.hashinbox.stats:read"},
+}
+
+// AllStatsGetRequest is AllStatsGet's input: its path and query parameters, and its body.
+type AllStatsGetRequest struct {
+	// Only this organization's, by its id; `none`: only the server's own,
+	// no organization's. Absent: every one.
+	Org *string `json:"-"`
+}
+
+// Operation is allStatsGet.
+func (r AllStatsGetRequest) Operation() Operation {
+	return allStatsGet
+}
+
+// Params are the path parameters by name.
+func (r AllStatsGetRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllStatsGetRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Org != nil {
+		query.Set("org", *r.Org)
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllStatsGetRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllStatsGetResponse is AllStatsGet's output.
+type AllStatsGetResponse struct {
+	Stats
+}
+
+// AllStatsGet reads what the store holds of every organization.
+//
+// As `GET /api/org/stats`, of every organization together, of one (`org`), or the server's own jobs (`org=none`).
+func AllStatsGet(ctx context.Context, client Client, request AllStatsGetRequest) (AllStatsGetResponse, error) {
+	var response AllStatsGetResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// statsGet is GET /api/org/stats.
 var statsGet = Operation{
 	ID:        "stats_get",
 	Method:    "GET",
-	Path:      "/v1/stats",
-	Templates: []string{"com.hashinbox.stats:read"},
+	Path:      "/api/org/stats",
+	Templates: []string{"com.hashinbox.org.stats:read"},
 }
 
 // StatsGetRequest is StatsGet's input: its path and query parameters, and its body.
@@ -2461,12 +3114,12 @@ func StatsGet(ctx context.Context, client Client, request StatsGetRequest) (Stat
 	return response, err
 }
 
-// walletPaymentSend is POST /v1/wallets/{id}/transactions.
+// walletPaymentSend is POST /api/org/wallets/{id}/transactions.
 var walletPaymentSend = Operation{
 	ID:        "wallet_payment_send",
 	Method:    "POST",
-	Path:      "/v1/wallets/{id}/transactions",
-	Templates: []string{"com.hashinbox.wallets[{id}].transactions"},
+	Path:      "/api/org/wallets/{id}/transactions",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].transactions"},
 }
 
 // WalletPaymentSendRequest is WalletPaymentSend's input: its path and query parameters, and its body.
@@ -2503,19 +3156,19 @@ type WalletPaymentSendResponse struct {
 
 // WalletPaymentSend enqueues a payment from a wallet.
 //
-// Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /v1/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
+// Enqueues one send job of `asset` from the keyed wallet: one payment, signed as one transaction and broadcast. Several payments are several requests; a wallet's sends run one at a time, in order, and each fails on its own. A 202 response means queued, not submitted: `GET /api/org/jobs/{id}` reports the outcome. Indexing records the transaction once it is mined, for the assets the wallet is watched in. A watch-only wallet answers 422, as does a wallet whose index of `asset` (and, for a token, of `native`, which pays the fee) is missing: there is no balance to check. A paused index still sends, and its transaction is recorded once mined.
 func WalletPaymentSend(ctx context.Context, client Client, request WalletPaymentSendRequest) (WalletPaymentSendResponse, error) {
 	var response WalletPaymentSendResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// tagsList is GET /v1/wallets/tags.
+// tagsList is GET /api/org/wallets/tags.
 var tagsList = Operation{
 	ID:        "tags_list",
 	Method:    "GET",
-	Path:      "/v1/wallets/tags",
-	Templates: []string{"com.hashinbox.wallets.tags:read"},
+	Path:      "/api/org/wallets/tags",
+	Templates: []string{"com.hashinbox.org.wallets.tags:read"},
 }
 
 // TagsListRequest is TagsList's input: its path and query parameters, and its body.
@@ -2565,12 +3218,12 @@ func TagsList(ctx context.Context, client Client, request TagsListRequest) (Tags
 	return response, err
 }
 
-// triggerDelete is DELETE /v1/triggers/{id}.
+// triggerDelete is DELETE /api/org/triggers/{id}.
 var triggerDelete = Operation{
 	ID:        "trigger_delete",
 	Method:    "DELETE",
-	Path:      "/v1/triggers/{id}",
-	Templates: []string{"com.hashinbox.triggers"},
+	Path:      "/api/org/triggers/{id}",
+	Templates: []string{"com.hashinbox.org.triggers"},
 }
 
 // TriggerDeleteRequest is TriggerDelete's input: its path and query parameters, and its body.
@@ -2609,12 +3262,12 @@ func TriggerDelete(ctx context.Context, client Client, request TriggerDeleteRequ
 	return response, err
 }
 
-// triggerGet is GET /v1/triggers/{id}.
+// triggerGet is GET /api/org/triggers/{id}.
 var triggerGet = Operation{
 	ID:        "trigger_get",
 	Method:    "GET",
-	Path:      "/v1/triggers/{id}",
-	Templates: []string{"com.hashinbox.triggers:read"},
+	Path:      "/api/org/triggers/{id}",
+	Templates: []string{"com.hashinbox.org.triggers:read"},
 }
 
 // TriggerGetRequest is TriggerGet's input: its path and query parameters, and its body.
@@ -2655,12 +3308,12 @@ func TriggerGet(ctx context.Context, client Client, request TriggerGetRequest) (
 	return response, err
 }
 
-// triggerReplace is PUT /v1/triggers/{id}.
+// triggerReplace is PUT /api/org/triggers/{id}.
 var triggerReplace = Operation{
 	ID:        "trigger_replace",
 	Method:    "PUT",
-	Path:      "/v1/triggers/{id}",
-	Templates: []string{"com.hashinbox.triggers"},
+	Path:      "/api/org/triggers/{id}",
+	Templates: []string{"com.hashinbox.org.triggers"},
 }
 
 // TriggerReplaceRequest is TriggerReplace's input: its path and query parameters, and its body.
@@ -2704,12 +3357,12 @@ func TriggerReplace(ctx context.Context, client Client, request TriggerReplaceRe
 	return response, err
 }
 
-// triggerRunsList is GET /v1/triggers/{id}/runs.
+// triggerRunsList is GET /api/org/triggers/{id}/runs.
 var triggerRunsList = Operation{
 	ID:        "trigger_runs_list",
 	Method:    "GET",
-	Path:      "/v1/triggers/{id}/runs",
-	Templates: []string{"com.hashinbox.triggers.runs:read"},
+	Path:      "/api/org/triggers/{id}/runs",
+	Templates: []string{"com.hashinbox.org.triggers.runs:read"},
 }
 
 // TriggerRunsListRequest is TriggerRunsList's input: its path and query parameters, and its body.
@@ -2761,12 +3414,12 @@ func TriggerRunsList(ctx context.Context, client Client, request TriggerRunsList
 	return response, err
 }
 
-// triggersCreate is POST /v1/triggers.
+// triggersCreate is POST /api/org/triggers.
 var triggersCreate = Operation{
 	ID:        "triggers_create",
 	Method:    "POST",
-	Path:      "/v1/triggers",
-	Templates: []string{"com.hashinbox.triggers"},
+	Path:      "/api/org/triggers",
+	Templates: []string{"com.hashinbox.org.triggers"},
 }
 
 // TriggersCreateRequest is TriggersCreate's input: its path and query parameters, and its body.
@@ -2808,12 +3461,12 @@ func TriggersCreate(ctx context.Context, client Client, request TriggersCreateRe
 	return response, err
 }
 
-// triggersList is GET /v1/triggers.
+// triggersList is GET /api/org/triggers.
 var triggersList = Operation{
 	ID:        "triggers_list",
 	Method:    "GET",
-	Path:      "/v1/triggers",
-	Templates: []string{"com.hashinbox.triggers:read"},
+	Path:      "/api/org/triggers",
+	Templates: []string{"com.hashinbox.org.triggers:read"},
 }
 
 // TriggersListRequest is TriggersList's input: its path and query parameters, and its body.
@@ -2863,12 +3516,12 @@ func TriggersList(ctx context.Context, client Client, request TriggersListReques
 	return response, err
 }
 
-// walletTagAdd is PUT /v1/wallets/{id}/tags/{tag}.
+// walletTagAdd is PUT /api/org/wallets/{id}/tags/{tag}.
 var walletTagAdd = Operation{
 	ID:        "wallet_tag_add",
 	Method:    "PUT",
-	Path:      "/v1/wallets/{id}/tags/{tag}",
-	Templates: []string{"com.hashinbox.wallets[{id}].tags"},
+	Path:      "/api/org/wallets/{id}/tags/{tag}",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].tags"},
 }
 
 // WalletTagAddRequest is WalletTagAdd's input: its path and query parameters, and its body.
@@ -2911,12 +3564,12 @@ func WalletTagAdd(ctx context.Context, client Client, request WalletTagAddReques
 	return response, err
 }
 
-// walletTagRemove is DELETE /v1/wallets/{id}/tags/{tag}.
+// walletTagRemove is DELETE /api/org/wallets/{id}/tags/{tag}.
 var walletTagRemove = Operation{
 	ID:        "wallet_tag_remove",
 	Method:    "DELETE",
-	Path:      "/v1/wallets/{id}/tags/{tag}",
-	Templates: []string{"com.hashinbox.wallets[{id}].tags"},
+	Path:      "/api/org/wallets/{id}/tags/{tag}",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].tags"},
 }
 
 // WalletTagRemoveRequest is WalletTagRemove's input: its path and query parameters, and its body.
@@ -2959,12 +3612,12 @@ func WalletTagRemove(ctx context.Context, client Client, request WalletTagRemove
 	return response, err
 }
 
-// walletGet is GET /v1/wallets/{id}.
+// walletGet is GET /api/org/wallets/{id}.
 var walletGet = Operation{
 	ID:        "wallet_get",
 	Method:    "GET",
-	Path:      "/v1/wallets/{id}",
-	Templates: []string{"com.hashinbox.wallets[{id}]:read"},
+	Path:      "/api/org/wallets/{id}",
+	Templates: []string{"com.hashinbox.org.wallets[{id}]:read"},
 }
 
 // WalletGetRequest is WalletGet's input: its path and query parameters, and its body.
@@ -3007,12 +3660,12 @@ func WalletGet(ctx context.Context, client Client, request WalletGetRequest) (Wa
 	return response, err
 }
 
-// walletIndexDelete is DELETE /v1/wallets/{id}/indexes/{asset}.
+// walletIndexDelete is DELETE /api/org/wallets/{id}/indexes/{asset}.
 var walletIndexDelete = Operation{
 	ID:        "wallet_index_delete",
 	Method:    "DELETE",
-	Path:      "/v1/wallets/{id}/indexes/{asset}",
-	Templates: []string{"com.hashinbox.wallets[{id}].indexes"},
+	Path:      "/api/org/wallets/{id}/indexes/{asset}",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].indexes"},
 }
 
 // WalletIndexDeleteRequest is WalletIndexDelete's input: its path and query parameters, and its body.
@@ -3055,12 +3708,12 @@ func WalletIndexDelete(ctx context.Context, client Client, request WalletIndexDe
 	return response, err
 }
 
-// walletIndexLegsList is GET /v1/wallets/{id}/indexes/{asset}/legs.
+// walletIndexLegsList is GET /api/org/wallets/{id}/indexes/{asset}/legs.
 var walletIndexLegsList = Operation{
 	ID:        "wallet_index_legs_list",
 	Method:    "GET",
-	Path:      "/v1/wallets/{id}/indexes/{asset}/legs",
-	Templates: []string{"com.hashinbox.wallets[{id}].indexes:read"},
+	Path:      "/api/org/wallets/{id}/indexes/{asset}/legs",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].indexes:read"},
 }
 
 // WalletIndexLegsListRequest is WalletIndexLegsList's input: its path and query parameters, and its body.
@@ -3116,12 +3769,12 @@ func WalletIndexLegsList(ctx context.Context, client Client, request WalletIndex
 	return response, err
 }
 
-// walletIndexReconcile is POST /v1/wallets/{id}/indexes/{asset}/reconcile.
+// walletIndexReconcile is POST /api/org/wallets/{id}/indexes/{asset}/reconcile.
 var walletIndexReconcile = Operation{
 	ID:        "wallet_index_reconcile",
 	Method:    "POST",
-	Path:      "/v1/wallets/{id}/indexes/{asset}/reconcile",
-	Templates: []string{"com.hashinbox.wallets[{id}].indexes"},
+	Path:      "/api/org/wallets/{id}/indexes/{asset}/reconcile",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].indexes"},
 }
 
 // WalletIndexReconcileRequest is WalletIndexReconcile's input: its path and query parameters, and its body.
@@ -3166,12 +3819,12 @@ func WalletIndexReconcile(ctx context.Context, client Client, request WalletInde
 	return response, err
 }
 
-// walletIndexUpdate is PATCH /v1/wallets/{id}/indexes/{asset}.
+// walletIndexUpdate is PATCH /api/org/wallets/{id}/indexes/{asset}.
 var walletIndexUpdate = Operation{
 	ID:        "wallet_index_update",
 	Method:    "PATCH",
-	Path:      "/v1/wallets/{id}/indexes/{asset}",
-	Templates: []string{"com.hashinbox.wallets[{id}].indexes"},
+	Path:      "/api/org/wallets/{id}/indexes/{asset}",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].indexes"},
 }
 
 // WalletIndexUpdateRequest is WalletIndexUpdate's input: its path and query parameters, and its body.
@@ -3217,12 +3870,12 @@ func WalletIndexUpdate(ctx context.Context, client Client, request WalletIndexUp
 	return response, err
 }
 
-// walletIndexesCreate is POST /v1/wallets/{id}/indexes.
+// walletIndexesCreate is POST /api/org/wallets/{id}/indexes.
 var walletIndexesCreate = Operation{
 	ID:        "wallet_indexes_create",
 	Method:    "POST",
-	Path:      "/v1/wallets/{id}/indexes",
-	Templates: []string{"com.hashinbox.wallets[{id}].indexes"},
+	Path:      "/api/org/wallets/{id}/indexes",
+	Templates: []string{"com.hashinbox.org.wallets[{id}].indexes"},
 }
 
 // WalletIndexesCreateRequest is WalletIndexesCreate's input: its path and query parameters, and its body.
@@ -3266,12 +3919,12 @@ func WalletIndexesCreate(ctx context.Context, client Client, request WalletIndex
 	return response, err
 }
 
-// walletsCreate is POST /v1/wallets.
+// walletsCreate is POST /api/org/wallets.
 var walletsCreate = Operation{
 	ID:        "wallets_create",
 	Method:    "POST",
-	Path:      "/v1/wallets",
-	Templates: []string{"com.hashinbox.wallets"},
+	Path:      "/api/org/wallets",
+	Templates: []string{"com.hashinbox.org.wallets"},
 }
 
 // WalletsCreateRequest is WalletsCreate's input: its path and query parameters, and its body.
@@ -3306,19 +3959,19 @@ type WalletsCreateResponse struct {
 
 // WalletsCreate imports a wallet's key, watch an address, or generate a wallet, in one configured network.
 //
-// With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /v1/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
+// With `secret`, imports a raw private key and keeps it; with `address` too, the key must derive that address. With `address` alone, watches it without its key. With neither, generates a key and keeps it; retrying makes another wallet. The wallet is created without indexes (`POST /api/org/wallets/{id}/index`). An address already kept answers its wallet as is (200), except that importing the key of a watch-only wallet keeps the key, and an `external_id` is kept on a wallet that has none; another `external_id` than the kept one is refused (409); its tags and indexes stay.
 func WalletsCreate(ctx context.Context, client Client, request WalletsCreateRequest) (WalletsCreateResponse, error) {
 	var response WalletsCreateResponse
 	err := client.Do(ctx, request, &response)
 	return response, err
 }
 
-// walletsList is GET /v1/wallets.
+// walletsList is GET /api/org/wallets.
 var walletsList = Operation{
 	ID:        "wallets_list",
 	Method:    "GET",
-	Path:      "/v1/wallets",
-	Templates: []string{"com.hashinbox.wallets:read"},
+	Path:      "/api/org/wallets",
+	Templates: []string{"com.hashinbox.org.wallets:read"},
 }
 
 // WalletsListRequest is WalletsList's input: its path and query parameters, and its body.

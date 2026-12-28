@@ -1,20 +1,35 @@
-//! `GET /v1/stats`: what the store holds across every network (wallets,
-//! blocks, transactions, triggers, jobs) and the last day hour by hour,
-//! whatever the configuration names.
+//! `GET /api/org/stats`: what the store holds of the request's organization
+//! across every network (wallets, blocks, transactions, triggers, jobs) and
+//! the last day hour by hour, whatever the configuration names; and
+//! `GET /api/stats`, of every organization.
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    extract::{Query, State, rejection::QueryRejection},
+};
 use serde::Serialize;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
-use crate::models::Session;
+use crate::models::{Rows, Session, organization::OrgId};
 
-use crate::{api::AppState, usecase::stats};
+use crate::{
+    api::{
+        AppState, OrgParams,
+        group::{Router, org, session},
+    },
+    usecase::stats,
+};
 use error::Error;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(read));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(read_all));
+    });
 }
 
 /// Jobs by where they are.
@@ -50,7 +65,7 @@ struct ServerHour {
     runs: u64,
 }
 
-/// `GET /v1/stats`.
+/// `GET /api/org/stats`.
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = Stats)]
 struct StatsResponse {
@@ -85,7 +100,7 @@ struct StatsResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/stats",
+    path = "/api/org/stats",
     operation_id = "stats_get",
     summary = "Read what the store holds and its last day",
     description = "Counts across every network, and per hour over the last day: blocks and \
@@ -100,11 +115,43 @@ struct StatsResponse {
     tag = "stats"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.org.stats:read");
+    let rows = Rows::Of(org);
+    let stats = dsql::with_conn(&state.db, async |c| stats::read(c, &rows).await);
+    Ok(Json(stats.await?.into()))
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/stats",
+    operation_id = "all_stats_get",
+    summary = "Read what the store holds of every organization",
+    description = "As `GET /api/org/stats`, of every organization together, of one \
+        (`org`), or the server's own jobs (`org=none`).",
+    params(OrgParams),
+    responses(
+        (status = 200, description = "The stats", body = StatsResponse),
+        (status = 400, description = "Malformed query", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "stats"
+)]
+async fn read_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    org: Result<Query<OrgParams>, QueryRejection>,
+) -> Result<Json<StatsResponse>, Error> {
     scope::require!(session, "com.hashinbox.stats:read");
-    Ok(Json(dsql::with_conn(&state.db, stats::read).await?.into()))
+    let Query(org) = org?;
+    let rows = org.rows()?;
+    let stats = dsql::with_conn(&state.db, async |c| stats::read(c, &rows).await);
+    Ok(Json(stats.await?.into()))
 }
 
 impl From<stats::Stats> for StatsResponse {

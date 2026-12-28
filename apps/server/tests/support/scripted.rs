@@ -11,6 +11,11 @@ use base::{
 };
 use error::Context as _;
 
+use crate::{
+    models::organization::OrgId,
+    usecase::{Containers, containers::Container},
+};
+
 /// The scripted network.
 pub(crate) fn network() -> Network {
     Network::new(Chain::new("bitcoin"), "regtest")
@@ -257,21 +262,43 @@ fn config(max_depth: Option<u64>) -> NetworkConfig {
 }
 
 /// The container of the scripted network over `db`.
-pub(crate) fn container(
-    db: &crate::db::Db,
-    script: Arc<Script>,
-) -> Arc<base::Container<crate::usecase::Transport>> {
-    limited(db, script, None)
+pub(crate) fn container(db: &crate::db::Db, script: Arc<Script>) -> Arc<Container> {
+    limited(db, &OrgId::default_org(), script, None)
 }
 
-/// [`container`], with a depth limit of `max_depth` positions.
+/// `container` as organization `default`'s, the only one that runs here.
+pub(crate) fn running(db: &crate::db::Db, container: &Arc<Container>) -> Arc<Containers> {
+    let queue = crate::usecase::tasks::queue(db.clone());
+    let none = Containers::new(db.clone(), queue, Default::default(), Default::default());
+    Arc::new(none.with(OrgId::default_org(), container.clone()))
+}
+
+/// [`running`], and `script`'s network for each of `orgs` too.
+pub(crate) fn running_each(
+    db: &crate::db::Db,
+    script: &Arc<Script>,
+    orgs: &[&str],
+) -> Arc<Containers> {
+    let queue = crate::usecase::tasks::queue(db.clone());
+    let none = Containers::new(db.clone(), queue, Default::default(), Default::default());
+    let every = orgs.iter().fold(none, |containers, org| {
+        let org = OrgId::parse(org).expect("an id");
+        let container = limited(db, &org, script.clone(), None);
+        containers.with(org, container)
+    });
+    Arc::new(every)
+}
+
+/// [`container`] of `org`, with a depth limit of `max_depth` positions.
 pub(crate) fn limited(
     db: &crate::db::Db,
+    org: &OrgId,
     script: Arc<Script>,
     max_depth: Option<u64>,
-) -> Arc<base::Container<crate::usecase::Transport>> {
-    let container = base::Container::new(crate::usecase::sdk::Stores::storage(
+) -> Arc<Container> {
+    let container = Container::new(crate::usecase::sdk::Stores::storage(
         db.clone(),
+        org.clone(),
         Default::default(),
     ));
     let config = config(max_depth);

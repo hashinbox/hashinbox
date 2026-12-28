@@ -1,7 +1,8 @@
-//! `/v1/session`: the session is the JWT (design 096). A login with a
-//! password or the recovery passphrase (with its two-factor code) issues
-//! one (a key signs its own); the caller's is read back decoded; logging out everywhere refuses every
-//! session its issuer issued until now.
+//! `/api/session`: the session is the JWT (design 096). A login with a
+//! password or the user's recovery passphrase (with its two-factor code) issues
+//! one, in the answer and as the browser's cookie; the caller's is read back
+//! decoded; logging out drops the cookie, everywhere refuses every session
+//! the user issued until now. A key signs its own, for `/api/org` alone.
 
 use std::sync::Arc;
 
@@ -12,20 +13,25 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, bail, ensure};
 
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     auth,
     models::{
-        Client, Session, User, UserKey,
+        Session, User,
+        organization::{OrgId, Organization},
         session::{Amr, Claimed},
-        user, user_key,
+        user,
     },
     usecase::{
         now,
@@ -33,11 +39,16 @@ use crate::{
     },
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(create, read, delete))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org], |r| {
+        r.routes(routes!(create));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(read, delete));
+    });
 }
 
-/// `POST /v1/session` body: `email` and `password` or `passphrase` (and
+/// `POST /api/session` body: `email` and `password` or `passphrase` (and
 /// the `X-Totp` header) log in.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = CreateSessionRequest)]
@@ -51,14 +62,14 @@ struct CreateRequest {
     #[serde(default)]
     #[schema(nullable = false)]
     password: Option<String>,
-    /// A login: the recovery passphrase (12 words, any spacing or case),
-    /// for any user; or `password`, not both.
+    /// A login: the user's recovery passphrase (12 words, any spacing or
+    /// case); or `password`, not both.
     #[serde(default)]
     #[schema(nullable = false)]
     passphrase: Option<String>,
-    /// Fewer scopes than the user's, packed
-    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-    /// absent.
+    /// Fewer scopes than the user's, everywhere or in any organization,
+    /// packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+    /// they change, when absent.
     #[serde(default)]
     #[schema(nullable = false, value_type = Option<std::collections::BTreeMap<String, scope::Group>>)]
     scopes: Option<Packed>,
@@ -85,8 +96,8 @@ impl CreateRequest {
     }
 
     /// The login it asks for: an email, and a password or a passphrase,
-    /// exactly one; `totp` the two-factor code sent.
-    fn login(self, totp: Option<String>) -> Result<Login, Error> {
+    /// exactly one; in `org` if it names one; `totp` the two-factor code sent.
+    fn login(self, org: Option<OrgId>, totp: Option<String>) -> Result<Login, Error> {
         let credential = match (self.password, self.passphrase) {
             (Some(password), None) => Credential::Password(password),
             (None, Some(passphrase)) => Credential::Passphrase(passphrase),
@@ -99,6 +110,7 @@ impl CreateRequest {
             bail!(InvalidArgument, field = "email", "a login needs an email");
         };
         Ok(Login {
+            org,
             email,
             credential,
             totp,
@@ -116,24 +128,33 @@ pub(super) struct CreateResponse {
     token: String,
     /// Unix seconds it expires.
     expires_at: i64,
-    /// What it may do, packed.
-    #[schema(value_type = std::collections::BTreeMap<String, scope::Group>)]
-    scopes: Packed,
-    /// The logged-in user (a login only).
+    /// The fewer scopes it asked for, packed; absent: all the user's, as they
+    /// change.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    user: Option<User>,
+    #[schema(nullable = false, value_type = Option<std::collections::BTreeMap<String, scope::Group>>)]
+    scopes: Option<Packed>,
+    /// The logged-in user.
+    user: User,
 }
 
 impl CreateResponse {
-    /// The answer for `session` issued as `token`, logged in as `user`.
-    pub(super) fn new(token: String, session: Claimed, user: Option<User>) -> Self {
-        Self {
+    /// The answer for `session` issued as `token`, logged in as `user`,
+    /// and the cookie keeping it, in `state`'s mode.
+    pub(super) fn new(
+        state: &AppState,
+        token: String,
+        session: Claimed,
+        user: User,
+    ) -> Result<(httpio::SetCookie, Json<Self>), Error> {
+        let ttl = session.expires_at - now().div_euclid(1000);
+        let cookie = state.cookie().set(&token, ttl)?;
+        let answer = Self {
             token,
             expires_at: session.expires_at,
-            scopes: session.scopes.pack(),
+            scopes: session.scopes.map(|scopes| scopes.pack()),
             user,
-        }
+        };
+        Ok((cookie, Json(answer)))
     }
 }
 
@@ -148,20 +169,22 @@ pub(super) fn totp_of(headers: &HeaderMap) -> Option<String> {
 
 #[utoipa::path(
     post,
-    path = "/v1/session",
+    path = "/api/session",
     operation_id = "session_create",
     summary = "Log in",
-    description = "With `email` and `password` or `passphrase` (the recovery passphrase, any \
-        user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no \
-        `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or \
+    description = "With `email` and `password` or `passphrase` (the user's 12 \
+        recovery words; and the 6-digit code as header `X-Totp` once two-factor is on) and no \
+        `Authorization`: a session of the user, in every organization they are in, \
+        its scopes or fewer, also set as the cookie `hashinbox_session`; its `amr` `pwd` or \
         `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used \
-        already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` \
+        already), or a user not in the organization `X-Org` names, answers the same 401 `wrong_credentials`; the rest right without `X-Totp` \
         answers 401 `totp_required`. Never a key's session: a key signs its own.",
     request_body = CreateRequest,
     responses(
         (status = 201, description = "Issued", body = CreateResponse),
         (status = 400, description = "Malformed body, scopes or ttl; neither or both of \
             password and passphrase", body = Error),
+        (status = 404, description = "No such organization", body = Error),
         (status = 401, description = "Wrong email, password, passphrase or code \
             (`wrong_credentials`), or `totp_required`", body = Error),
         (status = 403, description = "Scopes wider than the user's", body = Error),
@@ -170,66 +193,44 @@ pub(super) fn totp_of(headers: &HeaderMap) -> Option<String> {
     tag = "auth"
 )]
 async fn create(
+    org: Option<Organization>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: Result<Json<CreateRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<CreateResponse>), Error> {
+) -> Result<impl IntoResponse, Error> {
     let Json(request) = request?;
     request.validate()?;
-    let login = request.login(totp_of(&headers))?;
+    let login = request.login(org.map(|org| org.id), totp_of(&headers))?;
     let (token, session, user) = sessions::login(&state.db, login).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(CreateResponse::new(token, session, Some(user))),
-    ))
-}
-
-// Named apart from the error `Kind`: two schemas of one name collapse into one in the
-// OpenAPI document.
-/// Who issued a session.
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
-enum Issuer {
-    /// The user, at login.
-    User,
-    /// A key: a session it signed.
-    Key,
+    let (cookie, answer) = CreateResponse::new(&state, token, session, user)?;
+    Ok((StatusCode::CREATED, cookie, answer))
 }
 
 /// The caller's session, decoded and checked.
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = SessionRead)]
 struct ReadResponse {
-    /// Who issued it.
-    kind: Issuer,
     /// Its user.
     user: User,
-    /// Its key, when a key issued it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    key: Option<UserKey>,
-    /// Who it is for; always present, null: not said.
-    #[schema(required)]
-    sub: Option<String>,
-    /// What it may do, packed.
+    /// What it may do above organizations, packed.
     #[schema(value_type = std::collections::BTreeMap<String, scope::Group>)]
     scopes: Packed,
     /// Unix seconds.
     issued_at: i64,
     /// Unix seconds.
     expires_at: i64,
-    /// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-    /// empty for a key's.
+    /// How its login proved who it is (`pwd` or `passphrase`, then `otp`).
     amr: Vec<Amr>,
 }
 
 #[utoipa::path(
     get,
-    path = "/v1/session",
+    path = "/api/session",
     operation_id = "session_get",
     summary = "Read the caller's session",
-    description = "The session the bearer token is, decoded and checked: its issuer, user, \
-        key, scopes (expanded with `x-hashinbox-depends`: what it may do), times and `amr`.",
+    description = "The user's session the bearer token or cookie is, decoded and checked: \
+        its user, scopes above organizations (expanded with `x-hashinbox-depends`), times and \
+        `amr`.",
     security(("bearer" = [])),
     responses(
         (status = 200, description = "The session", body = ReadResponse),
@@ -238,39 +239,31 @@ struct ReadResponse {
     tag = "auth"
 )]
 async fn read(session: Session) -> Json<ReadResponse> {
-    let kind = match session.claims.client {
-        Client::User(_) => Issuer::User,
-        Client::Key(_) => Issuer::Key,
-    };
     Json(ReadResponse {
-        kind,
         user: session.user,
-        key: session.key,
-        sub: session.claims.sub,
-        scopes: session.claims.scopes.pack(),
+        scopes: session.scopes.pack(),
         issued_at: session.claims.issued_at,
         expires_at: session.claims.expires_at,
         amr: session.claims.amr,
     })
 }
 
-/// `DELETE /v1/session` query.
+/// `DELETE /api/session` query.
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct DeleteQuery {
-    /// Every session the issuer (the user, or the key) issued until now:
-    /// refused.
+    /// Every session the user and their keys issued until now: refused.
     #[serde(default)]
     all: bool,
 }
 
 #[utoipa::path(
     delete,
-    path = "/v1/session",
+    path = "/api/session",
     operation_id = "session_delete",
     summary = "Log out",
-    description = "Alone, nothing: the client forgets its token. With `all=true`, every \
-        session the caller's issuer (its user, or its key) issued until now answers 401, \
+    description = "Alone, drops the cookie: another client forgets its token. With \
+        `all=true`, every session the user and their keys issued until now answers 401, \
         this one too.",
     params(DeleteQuery),
     security(("bearer" = [])),
@@ -286,17 +279,14 @@ async fn delete(
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<DeleteQuery>, QueryRejection>,
-) -> Result<StatusCode, Error> {
+) -> Result<impl IntoResponse, Error> {
     let Query(query) = query?;
     if query.all {
-        // Every session the caller's issuer (its user, or its key) issued
-        // until now refused.
-        let (user, at) = (&session.user.id, now());
-        dsql::with_conn(&state.db, async |c| match &session.claims.client {
-            Client::User(_) => user::db::invalidate(c, user, at).await,
-            Client::Key(id) => user_key::db::invalidate(c, user, id, at).await,
+        dsql::with_conn(&state.db, async |c| {
+            user::db::invalidate(c, &session.user.id, now()).await
         })
         .await?;
     }
-    Ok(StatusCode::NO_CONTENT)
+    let dropped = state.cookie().clear()?;
+    Ok((StatusCode::NO_CONTENT, dropped))
 }

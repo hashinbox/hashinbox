@@ -1,4 +1,4 @@
-//! `/v1/networks/{chain}/{network}/routes`: which methods of a network take
+//! `/api/org/networks/{chain}/{network}/routes`: which methods of a network take
 //! turns over which of its RPC nodes, and replacing them while the server
 //! runs. Every other method goes to all the network's nodes, highest tip
 //! first (`usecase::Transport`).
@@ -10,20 +10,25 @@ use axum::{
     extract::{Path, State, rejection::JsonRejection},
 };
 use serde::{Deserialize, Serialize};
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::models::Session;
 
 use super::networks::NetworkPath;
 use crate::{
-    api::AppState,
-    models::{NetworkName, Route, Routes, network},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{NetworkName, Route, Routes, network, organization::OrgId},
     usecase::networks,
 };
 use error::Error;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(list, replace))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, replace));
+    });
 }
 
 /// A network's routed methods.
@@ -37,7 +42,7 @@ struct RoutesResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/networks/{chain}/{network}/routes",
+    path = "/api/org/networks/{chain}/{network}/routes",
     operation_id = "network_routes_list",
     summary = "List a network's routed methods",
     description = "Each routed method and the nodes taking turns serving it, round robin. \
@@ -53,14 +58,17 @@ struct RoutesResponse {
     tag = "networks"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
 ) -> Result<Json<RoutesResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.routes:read");
+    scope::require!(session, "com.hashinbox.org.networks.routes:read");
     let network = path.network();
     // Each over its nodes in failover order.
-    let stored = dsql::with_conn(&state.db, async |c| network::db::get(c, &network).await);
+    let stored = dsql::with_conn(&state.db, async |c| {
+        network::db::get(c, &org, &network).await
+    });
     let routes = stored.await?.routes;
     Ok(Json(RoutesResponse {
         routes,
@@ -68,7 +76,7 @@ async fn list(
     }))
 }
 
-/// `PUT /v1/networks/{chain}/{network}/routes` body.
+/// `PUT /api/org/networks/{chain}/{network}/routes` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = RpcRoutes)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +88,7 @@ struct RoutesRequest {
 
 #[scope::utoipa(
     put,
-    path = "/v1/networks/{chain}/{network}/routes",
+    path = "/api/org/networks/{chain}/{network}/routes",
     operation_id = "network_routes_replace",
     summary = "Replace a network's routed methods",
     description = "Stores the routes, then sends each routed method round robin over its \
@@ -101,17 +109,18 @@ struct RoutesRequest {
     tag = "networks"
 )]
 async fn replace(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<RoutesRequest>, JsonRejection>,
 ) -> Result<Json<RoutesResponse>, Error> {
-    scope::require!(session, "com.hashinbox.networks.routes");
+    scope::require!(session, "com.hashinbox.org.networks.routes");
     let Json(request) = request?;
     let routes = Routes::new(request.routes);
     routes.validate()?;
     let network = path.network();
-    let routes = networks::replace_routes(&state.container, &state.db, &network, routes);
+    let routes = networks::replace_routes(&state.containers, &org, &network, routes);
     Ok(Json(RoutesResponse {
         routes: routes.await?,
         network: network.into(),

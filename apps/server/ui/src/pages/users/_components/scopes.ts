@@ -1,10 +1,12 @@
-// Scopes as text (`com.hashinbox.wallets[x]:read`), checked by the SDK's
+// Scopes as text (`com.hashinbox.org.wallets[x]:read`), checked by the SDK's
 // port of `packages/scope`, so the picker offers only what is held.
 import { DEPENDS, Scope, Scopes, type Packed } from '@hashinbox/client';
 
 export const ROOT = 'com.hashinbox';
+/** What a user or a key may hold: this or below. */
+const ORG = `${ROOT}.org`;
 
-/** The scope tree the server's routes ask for, ids dropped, a parent before its children: `wallets`, `wallets.tags`. */
+/** The scope tree the organization's routes ask for, ids dropped, a parent before its children: `org`, `org.wallets`, `org.wallets.tags`. */
 export type Resources = string[];
 
 /** Every scope of `packed`, written in full. */
@@ -33,6 +35,13 @@ export function allows(held: string[], wanted: string): boolean {
   return Scopes.parse(held.join(' ')).expand(DEPENDS).covers(wanted);
 }
 
+/** What `held` allows in an organization: all a user or a key may be given. */
+export function inOrg(held: string[]): string[] {
+  if (allows(held, ORG)) return [ORG];
+  const inside = held.filter((scope) => scope.startsWith(ORG));
+  return allows(held, `${ORG}:read`) ? [...new Set([...inside, `${ORG}:read`])] : inside;
+}
+
 /** What a scope allows, in words: `read wallets › tags`, `everything`. */
 export function readable(scope: string): string {
   let parsed: Scope;
@@ -46,47 +55,47 @@ export function readable(scope: string): string {
   return parsed.read ? `read ${what}` : what === 'everything' ? what : `full ${what}`;
 }
 
-/** A tree node in words: `Networks › Endpoints`, `Everything` (`''`: the root). */
+/** A tree node in words: `Networks › Endpoints`, `Everything` (`org`). */
 export function label(path: string): string {
-  if (path === '') return 'Everything';
+  if (path === 'org') return 'Everything';
   return path
     .split('.')
+    .slice(1)
     .map((step) => step.charAt(0).toUpperCase() + step.slice(1))
     .join(' › ');
 }
 
 const ABOUT: Record<string, string> = {
-  '': 'Every resource and action on this server',
-  jobs: 'The job queue: each job, its input, progress and failures',
-  logs: 'Log entries, the live log stream and event messages',
+  org: 'Everything in the organization',
+  'org.jobs': 'The job queue: each job, its input, progress and failures',
+  'org.logs': 'Log entries, the live log stream and event messages',
   markets: 'Market data sources, prices and candles; feeds on or off',
   'markets.tags': 'Tags on markets',
-  networks: 'Networks, their blocks and settings',
-  'networks.endpoints': 'Node endpoints of each network, with their API keys',
-  'networks.routes': 'Which endpoint serves which calls',
-  'networks.transactions': 'Transactions seen on each network',
-  recovery: 'Recovery settings',
-  settings: 'Server settings',
-  stats: 'Server statistics',
-  triggers: 'Triggers and what they do',
-  'triggers.runs': 'Past runs of each trigger',
-  users: 'Users and their scopes',
-  'users.keys': 'API keys of users',
-  wallets: 'Wallets, their indexes and transactions',
-  'wallets.tags': 'Tags on wallets',
+  'org.networks': 'Networks, their blocks and settings',
+  'org.networks.endpoints': 'Node endpoints of each network, with their API keys',
+  'org.networks.routes': 'Which endpoint serves which calls',
+  'org.networks.transactions': 'Transactions seen on each network',
+  'org.settings': 'Server settings',
+  'org.stats': 'Server statistics',
+  'org.triggers': 'Triggers and what they do',
+  'org.triggers.runs': 'Past runs of each trigger',
+  'org.users': 'Users and their scopes',
+  'org.keys': 'API keys of users',
+  'org.wallets': 'Wallets, their indexes and transactions',
+  'org.wallets.tags': 'Tags on wallets',
 };
 
 /** What a tree node covers, one line; unknown ones as `readable`. */
 export function about(path: string): string {
-  return ABOUT[path] ?? readable(full(path === '' ? ROOT : path));
+  return ABOUT[path] ?? readable(full(path));
 }
 
-/** What holding `path` (full) also gives, beyond its subtree: `wallets`. */
+/** What holding `path` (full) also gives, beyond its subtree: `org.wallets`. */
 export function implied(path: string): string[] {
   return (DEPENDS[`${ROOT}.${path}`] ?? []).map(short);
 }
 
-/** The scope tree the server's routes ask for, from its OpenAPI document: each path, ids dropped, and its parents. */
+/** The scope tree the organization's routes ask for, from the server's OpenAPI document: each path, ids dropped, and its parents. */
 export function resourcesOf(document: unknown): Resources {
   const paths = new Set<string>();
   const routes = (document as { paths?: Record<string, Record<string, unknown>> }).paths ?? {};
@@ -95,6 +104,7 @@ export function resourcesOf(document: unknown): Resources {
       const security = (operation as { security?: Record<string, string[]>[] }).security ?? [];
       for (const template of security.flatMap((r) => Object.values(r).flat())) {
         const steps = short(template.replace(/\[[^\]]*\]/g, '').replace(/:read$/, '')).split('.');
+        if (steps[0] !== 'org') continue;
         steps.forEach((_, at) => paths.add(steps.slice(0, at + 1).join('.')));
       }
     }

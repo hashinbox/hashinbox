@@ -1,21 +1,26 @@
-//! `GET /v1/assets`: every configured asset.
+//! `GET /api/org/assets`: every configured asset.
 
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use crate::models::Session;
 
 use crate::{
-    api::AppState,
-    models::{Asset, NetworkName},
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
+    models::{Asset, NetworkName, organization::OrgId},
 };
 use error::Error;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(list))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+    });
 }
 
 /// One configured asset: its id, where its wallets live, and what they hold.
@@ -30,7 +35,7 @@ struct Listing {
     metadata: Asset,
 }
 
-/// `GET /v1/assets`: every configured asset.
+/// `GET /api/org/assets`: every configured asset.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[schema(as = AssetList)]
 struct ListResponse {
@@ -40,7 +45,7 @@ struct ListResponse {
 
 #[utoipa::path(
     get,
-    path = "/v1/assets",
+    path = "/api/org/assets",
     operation_id = "assets_list",
     summary = "List every configured asset",
     description = "Every asset of every configured network, with its metadata. This is the \
@@ -54,10 +59,11 @@ struct ListResponse {
     tag = "assets"
 )]
 async fn list(
+    org: OrgId,
     _session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
-    let assets = state.container.assets().into_iter();
+    let assets = state.containers.get(&org).await?.assets().into_iter();
     Ok(Json(ListResponse {
         assets: assets.map(Listing::from).collect(),
     }))

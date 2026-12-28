@@ -22,7 +22,7 @@ export interface Asset {
   ticker: string | null;
 }
 
-/** `GET /v1/assets`: every configured asset. */
+/** `GET /api/org/assets`: every configured asset. */
 export interface AssetList {
   /** Assets in network, then id, order. */
   assets: Listing[];
@@ -52,7 +52,7 @@ export interface Block {
   timestamp?: number | null;
 }
 
-/** `GET /v1/networks/{chain}/{network}/blocks`: a page of blocks. */
+/** `GET /api/org/networks/{chain}/{network}/blocks`: a page of blocks. */
 export interface BlockList {
   /** Live kept blocks, latest first. */
   blocks: Block[];
@@ -64,7 +64,7 @@ export interface BlockList {
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/blocks/{position}/transactions`: a
+ * `GET /api/org/networks/{chain}/{network}/blocks/{position}/transactions`: a
  * page of a block's transactions.
  */
 export interface BlockTransactions {
@@ -140,44 +140,44 @@ export interface ConfiguredNetwork {
   tip: LiveTip;
 }
 
-/** `POST /v1/user/keys` body. */
+/** `POST /api/org/keys` body. */
 export interface CreateKeyRequest {
   /** Unix ms it stops working; never when absent. */
   expires_at?: number;
   /** What it is for, 1 to 128 characters: `shop backend`. */
   name: string;
   /**
-   * Its scopes, packed, covered by the caller's; the caller's when
-   * absent.
+   * Its scopes, packed, `com.hashinbox.org` or below, covered by the
+   * caller's; the caller's in the organization when absent.
    */
   scopes?: Record<string, ScopeGroup>;
 }
 
 /**
- * `POST /v1/session` body: `email` and `password` or `passphrase` (and
+ * `POST /api/session` body: `email` and `password` or `passphrase` (and
  * the `X-Totp` header) log in.
  */
 export interface CreateSessionRequest {
   /** A login: the user's email. */
   email?: string;
   /**
-   * A login: the recovery passphrase (12 words, any spacing or case),
-   * for any user; or `password`, not both.
+   * A login: the user's recovery passphrase (12 words, any spacing or
+   * case); or `password`, not both.
    */
   passphrase?: string;
   /** A login: the user's password; or `passphrase`, not both. */
   password?: string;
   /**
-   * Fewer scopes than the user's, packed
-   * (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
-   * absent.
+   * Fewer scopes than the user's, everywhere or in any organization,
+   * packed (`{"com.hashinbox": ["org.wallets[x]:read"]}`); the user's, as
+   * they change, when absent.
    */
   scopes?: Record<string, ScopeGroup>;
   /** Seconds it lasts, 1 or more; 43200 when absent. */
   ttl?: number;
 }
 
-/** `POST /v1/users` body. */
+/** `POST /api/org/users` body. */
 export interface CreateUserRequest {
   /** Its login, unique. */
   email: string;
@@ -189,13 +189,14 @@ export interface CreateUserRequest {
    */
   password?: string;
   /**
-   * Its scopes, packed, covered by the creator's; none when absent.
-   * The root user holds every scope.
+   * Its scopes in the organization, packed, `com.hashinbox.org` or below,
+   * covered by the creator's; none when absent. The root user holds every
+   * scope.
    */
   scopes?: Record<string, ScopeGroup>;
 }
 
-/** `POST /v1/wallets/{id}/indexes` body. */
+/** `POST /api/org/wallets/{id}/indexes` body. */
 export interface CreateWalletIndexRequest {
   /** The asset id to index the wallet in. */
   asset: string;
@@ -209,7 +210,7 @@ export interface CreateWalletIndexRequest {
 }
 
 /**
- * `POST /v1/wallets` body: a wallet in one network, created without
+ * `POST /api/org/wallets` body: a wallet in one network, created without
  * indexes. With `secret`, its key is imported and kept; else with
  * `address`, the address is watched without a key; with neither, a new key
  * is generated and kept.
@@ -220,14 +221,14 @@ export interface CreateWalletRequest {
    * address the key must derive.
    */
   address?: string;
-  /** Chain name, as `GET /v1/assets` lists it. */
+  /** Chain name, as `GET /api/org/assets` lists it. */
   chain: string;
   /**
    * Your own reference for the wallet (e.g. your customer id), 1 to 128
    * characters once trimmed; not unique.
    */
   external_id?: string;
-  /** Network name, as `GET /v1/assets` lists it. */
+  /** Network name, as `GET /api/org/assets` lists it. */
   network: string;
   /**
    * A raw private key in the chain's import format: Ethereum hex, Solana
@@ -257,8 +258,8 @@ export interface CreatedUser {
    * `Authorization: Bearer …`.
    */
   token?: string;
-  /** The user. */
-  user: User;
+  /** The user, in the organization. */
+  user: OrgUser;
 }
 
 /**
@@ -308,16 +309,16 @@ export type IndexState = "indexing" | "paused" | "no_data";
 export interface IssuedSession {
   /** Unix seconds it expires. */
   expires_at: number;
-  /** What it may do, packed. */
-  scopes: Record<string, ScopeGroup>;
+  /**
+   * The fewer scopes it asked for, packed; absent: all the user's, as they
+   * change.
+   */
+  scopes?: Record<string, ScopeGroup>;
   /** The JWT: send it as `Authorization: Bearer …`. */
   token: string;
-  /** The logged-in user (a login only). */
-  user?: User;
+  /** The logged-in user. */
+  user: User;
 }
-
-/** Who issued a session. */
-export type Issuer = "user" | "key";
 
 /** One job of the queue. */
 export interface Job {
@@ -365,7 +366,7 @@ export interface JobCounts {
   succeeded: number;
 }
 
-/** `GET /v1/jobs`: a page of jobs. */
+/** `GET /api/org/jobs`: a page of jobs. */
 export interface JobList {
   /** The jobs last written, latest first. */
   jobs: Job[];
@@ -380,7 +381,7 @@ export interface JobList {
 export type JobState =
   "pending" | "running" | "succeeded" | "failed" | "skipped" | "idle";
 
-/** `GET /v1/user/keys`: a page of keys. */
+/** `GET /api/org/keys`: a page of keys. */
 export interface KeyList {
   /** The caller's user's keys, in id order. */
   keys: UserKey[];
@@ -500,7 +501,7 @@ export interface Leg {
   wallet_index_id: string;
 }
 
-/** `GET /v1/wallets/{id}/indexes/{asset}/legs`: a page of mined legs. */
+/** `GET /api/org/wallets/{id}/indexes/{asset}/legs`: a page of mined legs. */
 export interface LegPage {
   /**
    * Live mined legs, latest first, each with the balance after it
@@ -513,12 +514,6 @@ export interface LegPage {
    */
   next_cursor: string | null;
 }
-
-/**
- * A setting as listed: its value, or for a secret one only whether it is
- * set.
- */
-export type Listed = Setting | SecretSetting;
 
 /** One configured asset: its id, where its wallets live, and what they hold. */
 export interface Listing {
@@ -553,7 +548,7 @@ export interface LogEntry {
   fields: Record<string, string>;
   /**
    * Its id, newest highest: given as it is kept, so the same on the live
-   * stream (`/v1/logs/stream`) as stored.
+   * stream (`/api/org/logs/stream`) as stored.
    */
   id: number;
   /** The job it ran in; always present, null: none. */
@@ -571,7 +566,7 @@ export interface LogEntry {
   network: string | null;
   /**
    * The event's code: `rpc.http.failed`, `index.step`, … Its message is
-   * its template (`GET /v1/logs/messages`) filled from `fields`.
+   * its template (`GET /api/logs/messages`) filled from `fields`.
    */
   target: string;
   /**
@@ -638,13 +633,13 @@ export interface MarketCandle1h {
   updated_at: number;
 }
 
-/** `GET /v1/markets/{name}/candles`. */
+/** `GET /api/markets/{name}/candles`. */
 export interface MarketCandles {
   /** The market's hourly candles of the asset, oldest first. */
   candles: MarketCandle1h[];
 }
 
-/** `GET /v1/markets`. */
+/** `GET /api/markets`. */
 export interface MarketList {
   /** Every market, by name. */
   markets: MarketListing[];
@@ -850,7 +845,7 @@ export interface NetworkIndexing {
 
 /** Every stored network. */
 export interface NetworkList {
-  /** Every chain this server runs, which `POST /v1/networks` takes. */
+  /** Every chain this server runs, which `POST /api/org/networks` takes. */
   chains: string[];
   /** Networks in chain, then name, order. */
   networks: ConfiguredNetwork[];
@@ -871,7 +866,7 @@ export interface NetworkRoutes {
   routes: RpcRoute[];
 }
 
-/** `GET /v1/networks/{chain}/{network}/transactions`: a page of transactions. */
+/** `GET /api/org/networks/{chain}/{network}/transactions`: a page of transactions. */
 export interface NetworkTransactions {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
@@ -882,11 +877,11 @@ export interface NetworkTransactions {
   transactions: Transaction[];
 }
 
-/** `POST /v1/networks` body. */
+/** `POST /api/org/networks` body. */
 export interface NewNetwork {
   /** The chain's block (slot) time, in milliseconds. */
   block_time_ms: number;
-  /** A chain of `GET /v1/networks`' `chains`. */
+  /** A chain of `GET /api/org/networks`' `chains`. */
   chain: string;
   /**
    * The chain's own id of the network, as its nodes report it: the EVM
@@ -907,6 +902,66 @@ export interface NewNetwork {
   testnet: boolean;
 }
 
+/** A user as their organization lists them: the person, and what they may do there. */
+export interface OrgUser {
+  /** Unix ms they were added. */
+  created_at: number;
+  /**
+   * Unix ms they were disabled in this organization: they and their keys
+   * refused there.
+   */
+  disabled_at?: number | null;
+  /** Their login, unique. */
+  email: string;
+  /** The user's id, a uuid v7. */
+  id: string;
+  /** Whether they have a password. */
+  login: boolean;
+  /** Their name, as shown. */
+  name: string;
+  /**
+   * What they may do in this organization, packed in JSON
+   * (`{"com.hashinbox": "org.wallets:read"}`); `com.hashinbox.org` or
+   * below.
+   */
+  scopes: Record<string, ScopeGroup>;
+}
+
+/** `GET /api/org/users`: a page of the organization's users. */
+export interface OrgUserList {
+  /**
+   * Pass as `cursor` for the next page; null on the last page. Always
+   * present.
+   */
+  next_cursor: string | null;
+  /** Users in id order, each with the scopes it holds there. */
+  users: OrgUser[];
+}
+
+/** The request's organization. */
+export interface OrganizationRead {
+  /** Its id, also its subdomain. */
+  id: string;
+  /** Its name. */
+  name: string;
+  /**
+   * Every public setting's value (its default when never written), by
+   * key: `{"instance": "hashinbox"}`.
+   */
+  settings: Record<string, unknown>;
+}
+
+/**
+ * Who asks to change the recovery passphrase, proved again: the current
+ * password or the current words, exactly one.
+ */
+export interface RecoveryProof {
+  /** The current 12 words; or `current_password`, not both. */
+  current_passphrase?: string;
+  /** The current password; or `current_passphrase`, not both. */
+  current_password?: string;
+}
+
 /** The health of every indexed network. */
 export interface Report {
   /** Every indexed network. */
@@ -915,7 +970,7 @@ export interface Report {
   ready: boolean;
 }
 
-/** `POST /v1/networks/endpoints` body. */
+/** `POST /api/org/networks/endpoints` body. */
 export interface RpcAdditions {
   /** Nodes to append, each after its network's current ones, in order. */
   nodes: NetworkNode[];
@@ -954,7 +1009,7 @@ export interface RpcNodeFailure {
 }
 
 /**
- * `GET /v1/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
+ * `GET /api/org/networks/{chain}/{network}/endpoints/{id}/failures`: a page of
  * what disabled or enabled a node.
  */
 export interface RpcNodeFailureList {
@@ -994,13 +1049,13 @@ export interface RpcNodeStats {
   updated_at: number;
 }
 
-/** `POST /v1/networks/{chain}/{network}/endpoints/test` body. */
+/** `POST /api/org/networks/{chain}/{network}/endpoints/test` body. */
 export interface RpcNodeTest {
   /** The node's URL, written as `endpoints` writes one. */
   url: string;
 }
 
-/** `POST` and `PUT /v1/networks/{chain}/{network}/endpoints` body. */
+/** `POST` and `PUT /api/org/networks/{chain}/{network}/endpoints` body. */
 export interface RpcNodes {
   /**
    * One to 16 distinct node URLs, in failover order. A URL carries everything:
@@ -1020,7 +1075,7 @@ export interface RpcRoute {
   method: string;
 }
 
-/** `PUT /v1/networks/{chain}/{network}/routes` body. */
+/** `PUT /api/org/networks/{chain}/{network}/routes` body. */
 export interface RpcRoutes {
   /**
    * Every route of the network; empty: none. A method appears once, over
@@ -1031,7 +1086,7 @@ export interface RpcRoutes {
 
 /** One send job of a run. */
 export interface RunJob {
-  /** The job id: `GET /v1/jobs/{id}` reads it. */
+  /** The job id: `GET /api/org/jobs/{id}` reads it. */
   id: string;
   /**
    * Why it failed, or why its last attempt is being retried; always
@@ -1050,20 +1105,8 @@ export type RunOutcome = "pending" | "succeeded" | "failed" | "mixed";
  */
 export type ScopeGroup = string | string[];
 
-/** A secret setting as listed: never its value or default. */
-export interface SecretSetting {
-  /** What it is for: its declaration's doc comment. */
-  description: string;
-  /** Its name: `recovery_passphrase`. */
-  key: string;
-  /** Whether it has been set. */
-  set: boolean;
-  /** When it was last set (Unix ms); absent when not set. */
-  updated_at?: number | null;
-}
-
 /**
- * `POST /v1/wallets/{id}/transactions` body: one payment from the path's
+ * `POST /api/org/wallets/{id}/transactions` body: one payment from the path's
  * wallet in one asset.
  */
 export interface Send {
@@ -1082,7 +1125,7 @@ export interface Send {
 
 /** An enqueued send. */
 export interface SendAccepted {
-  /** The send job; `GET /v1/jobs/{id}` reports it. */
+  /** The send job; `GET /api/org/jobs/{id}` reports it. */
   job: string;
 }
 
@@ -1100,34 +1143,25 @@ export interface ServerHour {
 
 /** The caller's session, decoded and checked. */
 export interface SessionRead {
-  /**
-   * How its login proved who it is (`pwd` or `passphrase`, then `otp`);
-   * empty for a key's.
-   */
+  /** How its login proved who it is (`pwd` or `passphrase`, then `otp`). */
   amr: Amr[];
   /** Unix seconds. */
   expires_at: number;
   /** Unix seconds. */
   issued_at: number;
-  /** Its key, when a key issued it. */
-  key?: UserKey;
-  /** Who issued it. */
-  kind: Issuer;
-  /** What it may do, packed. */
+  /** What it may do above organizations, packed. */
   scopes: Record<string, ScopeGroup>;
-  /** Who it is for; always present, null: not said. */
-  sub: string | null;
   /** Its user. */
   user: User;
 }
 
-/** `PATCH /v1/markets/{name}` body. */
+/** `PATCH /api/markets/{name}` body. */
 export interface SetMarketRequest {
   /** Whether it is asked for quotes. */
   feed: boolean;
 }
 
-/** `PUT /v1/networks/{chain}/{network}/endpoints/{id}/state` body. */
+/** `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state` body. */
 export interface SetRpcNodeState {
   /** Why, kept in its records (`failures`); none: `by hand`. */
   reason?: string | null;
@@ -1155,16 +1189,13 @@ export interface Setting {
   value: unknown;
 }
 
-/** `GET /v1/settings`. */
+/** `GET /api/org/settings`. */
 export interface SettingList {
-  /**
-   * Every setting, in declaration order: a secret one as `{key, set,
-   * description}` only.
-   */
-  settings: Listed[];
+  /** Every setting, in declaration order. */
+  settings: Setting[];
 }
 
-/** `GET /v1/stats`. */
+/** `GET /api/org/stats`. */
 export interface Stats {
   /** Distinct addresses indexed, keyed or watch-only. */
   addresses: number;
@@ -1253,7 +1284,7 @@ export interface StoredNetwork {
   testnet: boolean;
 }
 
-/** `GET /v1/wallets/tags`: a page of tags. */
+/** `GET /api/org/wallets/tags`: a page of tags. */
 export interface TagList {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
@@ -1262,7 +1293,7 @@ export interface TagList {
   next_cursor: string | null;
   /**
    * Tags in use on any wallet, sorted, each once. A wallet's own tags are
-   * on it (`GET /v1/wallets`).
+   * on it (`GET /api/org/wallets`).
    */
   tags: string[];
 }
@@ -1309,7 +1340,7 @@ export interface Trigger {
    * id, "destination": target, "amount": amount}}`.
    */
   action: unknown;
-  /** Chain name, as `GET /v1/assets` lists it. */
+  /** Chain name, as `GET /api/org/assets` lists it. */
   chain: string;
   /**
    * When it acts: `{"since": {"seconds": …}}` and compares under
@@ -1330,7 +1361,7 @@ export interface Trigger {
   /** Its slug: 1 to 64 of `[a-z0-9-]`. */
   id: string;
   last_round: LastRound | null;
-  /** Network name, as `GET /v1/assets` lists it. */
+  /** Network name, as `GET /api/org/assets` lists it. */
   network: string;
   /**
    * Which wallet indexes it acts on: `{"ids": […]}`, `{"asset": "…"}`,
@@ -1341,13 +1372,13 @@ export interface Trigger {
   updated_at: number;
 }
 
-/** `POST /v1/triggers` body: triggers of one network stored together, all or none. */
+/** `POST /api/org/triggers` body: triggers of one network stored together, all or none. */
 export interface TriggerBatch {
   /** One to 16 triggers, each with its `id`. */
   triggers: TriggerDefinition[];
 }
 
-/** `POST /v1/triggers`: the triggers created. */
+/** `POST /api/org/triggers`: the triggers created. */
 export interface TriggerBatchCreated {
   /** The batch's triggers, in its order. */
   triggers: Trigger[];
@@ -1367,7 +1398,7 @@ export interface TriggerDefinition {
   selector: unknown;
 }
 
-/** `GET /v1/triggers`: a page of triggers. */
+/** `GET /api/org/triggers`: a page of triggers. */
 export interface TriggerList {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
@@ -1395,7 +1426,7 @@ export interface TriggerRun {
   stats: TriggerStats;
 }
 
-/** `GET /v1/triggers/{id}/runs`: a page of runs. */
+/** `GET /api/org/triggers/{id}/runs`: a page of runs. */
 export interface TriggerRunList {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
@@ -1433,13 +1464,13 @@ export interface TwoFactor {
   created_at: number;
 }
 
-/** `POST /v1/user/2fa`. */
+/** `POST /api/user/2fa`. */
 export interface TwoFactorStarted {
   /** The `otpauth://` URI for an authenticator app (its QR code). */
   uri: string;
 }
 
-/** `PUT /v1/user` body: what changes. */
+/** `PUT /api/user` body: what changes. */
 export interface UpdateOwnUserRequest {
   /**
    * The new password, 8 characters at least; the current one is not
@@ -1448,15 +1479,21 @@ export interface UpdateOwnUserRequest {
   password: string;
 }
 
-/** `PATCH /v1/users/{id}` body: what changes. */
+/** `PATCH /api/org/users/{id}` body: what changes. */
 export interface UpdateUserRequest {
-  /** Disabled (it, its keys and every session refused), or enabled again. */
+  /**
+   * Disabled in the organization (as if not in it, its keys refused), or
+   * enabled again.
+   */
   disabled?: boolean;
-  /** Its new scopes, packed, covered by the caller's. */
+  /**
+   * Its new scopes in the organization, packed, `com.hashinbox.org` or
+   * below, covered by the caller's.
+   */
   scopes?: Record<string, ScopeGroup>;
 }
 
-/** `PATCH /v1/wallets/{id}/indexes/{asset}` body. */
+/** `PATCH /api/org/wallets/{id}/indexes/{asset}` body. */
 export interface UpdateWalletIndexRequest {
   /**
    * `paused`: skipped, no facts kept for blocks while paused; `indexing`:
@@ -1467,8 +1504,8 @@ export interface UpdateWalletIndexRequest {
 }
 
 /**
- * One `user` row. Its JSON shows neither the password hash (only whether
- * it has one, `login`) nor the session secret.
+ * One `user` row. Its JSON shows no hash (only whether it has one: `login`,
+ * `recovery`) nor the session secret.
  */
 export interface User {
   /** Unix ms. */
@@ -1482,15 +1519,21 @@ export interface User {
   /** Unix ms; every session issued in its second or before is refused. */
   invalidated_at?: number | null;
   /**
-   * The argon2id hash of its password; `None`: no dashboard login. In
+   * The argon2id hash of its password; `None`: no password login. In
    * JSON, `login`: whether it has one.
    */
   login: boolean;
   /** Its name, as shown. */
   name: string;
   /**
-   * The widest scopes it may issue, packed in JSON
-   * (`{"com.hashinbox": ["wallets:read"]}`).
+   * The argon2id hash of its recovery passphrase's words. In JSON,
+   * `recovery`: whether it has one.
+   */
+  recovery: boolean;
+  /**
+   * What it may do everywhere, packed in JSON
+   * (`{"com.hashinbox": "logs:read"}`); in one organization, that one's
+   * scopes besides.
    */
   scopes: Record<string, ScopeGroup>;
 }
@@ -1514,41 +1557,52 @@ export interface UserKey {
   name: string;
   /** Unix ms it was revoked: it and its sessions refused for good. */
   revoked_at?: number | null;
-  /** What it may do, covered by its user's; packed in JSON. */
+  /**
+   * What it may do in its organization, packed in JSON; never more than
+   * its user may there.
+   */
   scopes: Record<string, ScopeGroup>;
   /** The user that issued it. */
   user_id: string;
 }
 
-/** `GET /v1/users`: a page of users. */
+/** `GET /api/users`: a page of users. */
 export interface UserList {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
    * present.
    */
   next_cursor: string | null;
-  /** Users in id (creation) order. */
+  /** Users in id order, each with the scopes it holds everywhere. */
   users: User[];
 }
 
-/** `GET /v1/user`. */
+/** An organization a user is in. */
+export interface UserOrganization {
+  /** The organization's id. */
+  id: string;
+  /** Its name. */
+  name: string;
+  /** What the user may do there besides their own scopes, packed. */
+  scopes: Record<string, ScopeGroup>;
+}
+
+/** `GET /api/user`. */
 export interface UserRead {
-  /** The calling key, when a key calls. */
-  key?: UserKey;
+  /**
+   * The organizations it is in, by id, and what it may do in each besides
+   * its own scopes.
+   */
+  organizations: UserOrganization[];
   two_factor: TwoFactor | null;
   /** The caller's user. */
   user: User;
 }
 
-/** The server's version, and its public settings. */
+/** The server's version. */
 export interface Version {
   /** True on a fresh install (no user yet); absent otherwise. */
   missing_root?: boolean | null;
-  /**
-   * Every public setting's value (its default when never written), by
-   * key: `{"instance": "hashinbox"}`.
-   */
-  settings: Record<string, unknown>;
   /** The build's version: its git tag description, or the crate version. */
   version: string;
 }
@@ -1653,7 +1707,7 @@ export interface WalletIndex {
   wallet_id: string;
 }
 
-/** `GET /v1/wallets`: a page of wallets. */
+/** `GET /api/org/wallets`: a page of wallets. */
 export interface WalletList {
   /**
    * Pass as `cursor` for the next page; null on the last page. Always
@@ -1664,7 +1718,17 @@ export interface WalletList {
   wallets: Wallet[];
 }
 
-/** `PUT /v1/settings/{key}` body. */
+/** `PUT /api/user/recovery` body. */
+export interface WriteRecoveryRequest {
+  /** The current 12 words; or `current_password`, not both. */
+  current_passphrase?: string;
+  /** The current password; or `current_passphrase`, not both. */
+  current_password?: string;
+  /** The new words: 12 BIP39 words, any case and spacing. */
+  passphrase: string;
+}
+
+/** `PUT /api/org/settings/{key}` body. */
 export interface WriteSettingRequest {
   /**
    * Its new value: JSON of the setting's type; `null`, where the type

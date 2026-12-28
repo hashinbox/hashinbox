@@ -59,7 +59,7 @@ async fn a_node_down_at_boot_fails_its_network_alone_until_it_answers() {
     bad.node(0).faults().down(true);
     let app = boot(&good, &bad, other.clone()).await;
     let wallet = app.api.wallet(&other).await;
-    let uri = format!("/v1/wallets/{}/indexes", wallet.id);
+    let uri = format!("/api/org/wallets/{}/indexes", wallet.id);
     let body = serde_json::json!({"asset": "native", "start": 1});
     let (status, error) = app.api.call(Method::POST, &uri, Some(body)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");

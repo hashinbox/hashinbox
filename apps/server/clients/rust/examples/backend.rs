@@ -19,7 +19,7 @@ use hashinbox_client::{HttpClient, Issue, Secret};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let var = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
     let secret = Secret::parse(var("HASHINBOX_KEY_ID")?, var("HASHINBOX_SECRET")?)?;
-    let backend = secret.issue(Issue::new().scope("com.hashinbox.wallets")?)?;
+    let backend = secret.issue(Issue::new().scope("com.hashinbox.org.wallets")?)?;
     let client = HttpClient::new(var("HASHINBOX_URL")?)
         .timeout(Duration::from_secs(30))
         .with(token(backend.token));
@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wallet = wallets_create(&client, WalletsCreateRequest { body }).await?;
     println!("wallet: {}", wallet.id);
 
-    let scope = format!("com.hashinbox.wallets[{}]:read", escape_id(&wallet.id));
+    let scope = format!("com.hashinbox.org.wallets[{}]:read", escape_id(&wallet.id));
     let token = secret.issue(
         Issue::new()
             .scope(&scope)?

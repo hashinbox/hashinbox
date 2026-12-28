@@ -1,5 +1,7 @@
-//! `/v1/jobs`: the job queue — every job, where it is, why it failed, what
-//! it was given and what its worker has done so far.
+//! `/api/org/jobs`: the job queue as the request's organization reads it — its
+//! payments, and for the default organization the server's own jobs too —
+//! where each job is, why it failed, what it was given and what its worker
+//! has done so far.
 
 use std::sync::Arc;
 
@@ -10,26 +12,34 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use error::{Error, ResultExt as _};
 
-use crate::models::Session;
+use crate::models::{Rows, Session, organization::OrgId};
 
-use crate::api::IndexParams;
+use crate::api::{IndexParams, OrgParams};
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     models::{task, task_job},
 };
 use dsql::Paged as _;
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list))
-        .routes(routes!(read))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list));
+        r.routes(routes!(read));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(list_all));
+        r.routes(routes!(read_any));
+    });
 }
 
-/// Which jobs `GET /v1/jobs` lists.
+/// Which jobs a list reads.
 #[derive(Clone, Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct ListQuery {
@@ -168,7 +178,7 @@ impl From<task_job::Job> for Job {
     }
 }
 
-/// `GET /v1/jobs`: a page of jobs.
+/// `GET /api/org/jobs`: a page of jobs.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = JobList)]
 struct ListResponse {
@@ -182,7 +192,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/jobs",
+    path = "/api/org/jobs",
     operation_id = "jobs_list",
     summary = "List queued jobs",
     params(ListQuery, IndexParams),
@@ -196,12 +206,52 @@ struct ListResponse {
     tag = "jobs"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<ListQuery>, QueryRejection>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
+    scope::require!(session, "com.hashinbox.org.jobs:read");
+    page(&state, &Rows::Of(org), query, index).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/jobs",
+    operation_id = "all_jobs_list",
+    summary = "List every organization's queued jobs",
+    description = "As `GET /api/org/jobs`, of every organization and the server's own, of one \
+        organization (`org`), or the server's own alone (`org=none`).",
+    params(OrgParams, ListQuery, IndexParams),
+    responses(
+        (status = 200, description = "The latest jobs", body = ListResponse),
+        (status = 400, description = "Malformed query, cursor, or limit, or a chain without its network", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 503, description = "The queue is unavailable", body = Error)
+    ),
+    tag = "jobs"
+)]
+async fn list_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    org: Result<Query<OrgParams>, QueryRejection>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
+    let Query(org) = org?;
+    page(&state, &org.rows()?, query, index).await
+}
+
+/// The page of `rows`' jobs that `query` and `index` ask for.
+async fn page(
+    state: &AppState,
+    rows: &Rows,
+    query: Result<Query<ListQuery>, QueryRejection>,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<Json<ListResponse>, Error> {
     let Query(query) = query?;
     query.validate()?;
     let Query(index) = index?;
@@ -209,6 +259,7 @@ async fn list(
     let limit = page.limit;
     let network = query.network();
     let filter = task::Filter {
+        rows,
         network: network.as_ref(),
         kind: query.kind.as_deref(),
         status: query.state.map(|state| task::status(state.into())),
@@ -245,7 +296,7 @@ impl JobPath {
 
 #[scope::utoipa(
     get,
-    path = "/v1/jobs/{id}",
+    path = "/api/org/jobs/{id}",
     operation_id = "job_get",
     summary = "Read a queued job",
     description = "The job's outcome, what it was given and what its worker has done; for a \
@@ -261,14 +312,45 @@ impl JobPath {
     tag = "jobs"
 )]
 async fn read(
+    org: OrgId,
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<JobPath>,
+) -> Result<Json<Job>, Error> {
+    scope::require!(session, "com.hashinbox.org.jobs:read");
+    get(&state, &Rows::Of(org), &path).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/jobs/{id}",
+    operation_id = "any_job_get",
+    summary = "Read a queued job of any organization",
+    description = "As `GET /api/org/jobs/{id}`, whoever's job it is, the server's own too.",
+    params(JobPath),
+    responses(
+        (status = 200, description = "The job", body = Job),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Job is unknown", body = Error),
+        (status = 503, description = "The queue is unavailable", body = Error)
+    ),
+    tag = "jobs"
+)]
+async fn read_any(
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<JobPath>,
 ) -> Result<Json<Job>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
+    get(&state, &Rows::All, &path).await
+}
+
+/// The job `path` names, among `rows`.
+async fn get(state: &AppState, rows: &Rows, path: &JobPath) -> Result<Json<Job>, Error> {
     let id = path.id()?;
     let row = dsql::with_conn(&state.db, async |c| {
-        task::db::get_by_id(c, id).await.optional()
+        task::db::get_by_id_for(c, rows, id).await.optional()
     })
     .await?
     .ok_or_else(|| Error::not_found("job does not exist"))?;

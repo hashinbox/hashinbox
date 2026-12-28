@@ -8,8 +8,8 @@ import pytest
 from hashinbox import (
     HttpClient,
     Secret,
-    SessionGetRequest,
     SessionStore,
+    assets_list,
     health_get,
     session,
 )
@@ -35,7 +35,5 @@ async def test_a_key_session() -> None:
         pytest.skip("HASHINBOX_KEY_ID and HASHINBOX_KEY_SECRET are not set")
     store = SessionStore(session=Secret.parse(id, value).issue())
     async with HttpClient(URL).use(session(store)) as api:
-        # Raw: the generated `SessionRead.kind` decodes as the error `Kind`.
-        read = await api.send(SessionGetRequest())
-        assert read["key"]["id"] == id
+        await assets_list(api)
         assert store.session is not None and store.session.issuer == id

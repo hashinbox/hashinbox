@@ -26,12 +26,15 @@ use tower::ServiceExt as _;
 use super::support::{
     as_root,
     db::seeded,
-    scripted::{Script, container, limited, network},
+    scripted::{Script, container, limited, network, running},
 };
 use crate::{
     api,
     api::AppState,
-    models::wallet::{self, Wallet},
+    models::{
+        organization::OrgId,
+        wallet::{self, Wallet},
+    },
 };
 
 /// The raw body of `GET uri`.
@@ -53,7 +56,7 @@ async fn text(router: &Router, uri: &str) -> (StatusCode, String) {
 
 /// The status and the events (name, data, id) of `GET uri`, read to its
 /// end, sent with each of `headers`.
-async fn events(
+pub(super) async fn events(
     router: &Router,
     uri: &str,
     headers: &[(&str, &str)],
@@ -141,13 +144,12 @@ async fn wallets_balance_legs_and_sends() {
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -158,10 +160,10 @@ async fn wallets_balance_legs_and_sends() {
             body.extend(kind);
         }
         let router = router.clone();
-        async move { call(&router, Method::POST, "/v1/wallets", Some(body)).await }
+        async move { call(&router, Method::POST, "/api/org/wallets", Some(body)).await }
     };
     let index = |id: &str, start: Value| {
-        let (router, uri) = (router.clone(), format!("/v1/wallets/{id}/indexes"));
+        let (router, uri) = (router.clone(), format!("/api/org/wallets/{id}/indexes"));
         let mut body = json!({ "asset": "native" });
         if let (Some(body), false) = (body.as_object_mut(), start.is_null()) {
             body.insert("start".to_owned(), start);
@@ -191,12 +193,12 @@ async fn wallets_balance_legs_and_sends() {
         (status, &index_of["requested_from"]),
         (StatusCode::OK, &json!(0))
     );
-    let (status, list) = call(&router, Method::GET, "/v1/wallets", None).await;
+    let (status, list) = call(&router, Method::GET, "/api/org/wallets", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["wallets"].as_array().map(Vec::len), Some(2));
 
     BlockStore::insert(
-        &crate::usecase::sdk::Stores::new(db.clone(), Default::default()),
+        &crate::usecase::sdk::Stores::new(db.clone(), OrgId::default_org(), Default::default()),
         &paid("alice", 150_000_000),
     )
     .await
@@ -204,7 +206,7 @@ async fn wallets_balance_legs_and_sends() {
     let (status, alice) = call(
         &router,
         Method::GET,
-        "/v1/wallets/bitcoin.regtest.alice",
+        "/api/org/wallets/bitcoin.regtest.alice",
         None,
     )
     .await;
@@ -214,12 +216,12 @@ async fn wallets_balance_legs_and_sends() {
     let (status, _) = call(
         &router,
         Method::PUT,
-        "/v1/wallets/bitcoin.regtest.alice/tags/vip",
+        "/api/org/wallets/bitcoin.regtest.alice/tags/vip",
         None,
     )
     .await;
     assert!(status.is_success(), "{status}");
-    let (status, list) = call(&router, Method::GET, "/v1/wallets", None).await;
+    let (status, list) = call(&router, Method::GET, "/api/org/wallets", None).await;
     assert_eq!(status, StatusCode::OK);
     let alice = list["wallets"]
         .as_array()
@@ -227,7 +229,7 @@ async fn wallets_balance_legs_and_sends() {
         .cloned()
         .unwrap_or_default();
     assert_eq!(alice["tags"], json!(["vip"]), "{list}");
-    let (_, tags) = call(&router, Method::GET, "/v1/wallets/tags", None).await;
+    let (_, tags) = call(&router, Method::GET, "/api/org/wallets/tags", None).await;
     assert_eq!(tags, json!({ "tags": ["vip"], "next_cursor": null }));
     assert_eq!(
         alice["indexes"]["native"]["balance_pending"], "150000000",
@@ -237,7 +239,7 @@ async fn wallets_balance_legs_and_sends() {
     let (status, legs) = call(
         &router,
         Method::GET,
-        "/v1/wallets/bitcoin.regtest.alice/indexes/native/legs?limit=1",
+        "/api/org/wallets/bitcoin.regtest.alice/indexes/native/legs?limit=1",
         None,
     )
     .await;
@@ -246,7 +248,7 @@ async fn wallets_balance_legs_and_sends() {
     assert_eq!(legs["legs"][0]["state"], 1);
     assert_eq!(legs["legs"][0]["amount"], "150000000");
     assert_eq!(legs["next_cursor"], "0:1");
-    let blocks = "/v1/networks/bitcoin/regtest/blocks";
+    let blocks = "/api/org/networks/bitcoin/regtest/blocks";
     let (status, page) = call(
         &router,
         Method::GET,
@@ -272,12 +274,12 @@ async fn wallets_balance_legs_and_sends() {
     let (status, _) = call(
         &router,
         Method::POST,
-        "/v1/wallets/bitcoin.regtest.alice/transactions",
+        "/api/org/wallets/bitcoin.regtest.alice/transactions",
         Some(send.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let from = format!("/v1/wallets/{generated_id}/transactions");
+    let from = format!("/api/org/wallets/{generated_id}/transactions");
     // One payment per send: a list of transfers is no body of it.
     let list = json!({ "transfers": [{ "destination": "bob", "amount": "0.1" }] });
     let (status, _) = call(&router, Method::POST, &from, Some(list)).await;
@@ -292,20 +294,23 @@ async fn wallets_balance_legs_and_sends() {
     }
     let (status, accepted) = call(&router, Method::POST, &from, Some(send)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    let job = format!("/v1/jobs/{}", accepted["job"].as_str().unwrap_or_default());
+    let job = format!(
+        "/api/org/jobs/{}",
+        accepted["job"].as_str().unwrap_or_default()
+    );
     let (status, job) = call(&router, Method::GET, &job, None).await;
     assert_eq!((status, &job["state"]), (StatusCode::OK, &json!("pending")));
     assert_eq!(job["kind"], json!("broadcast"));
     let (status, listed) = call(
         &router,
         Method::GET,
-        "/v1/jobs?kind=broadcast&state=pending",
+        "/api/org/jobs?kind=broadcast&state=pending",
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed["jobs"][0]["id"], job["id"]);
-    let (status, body) = call(&router, Method::GET, "/v1/jobs?limit=0", None).await;
+    let (status, body) = call(&router, Method::GET, "/api/org/jobs?limit=0", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["message"], "jobs: limit must be between 1 and 500",
@@ -313,10 +318,10 @@ async fn wallets_balance_legs_and_sends() {
     );
     assert_eq!(body["details"]["fields"][0]["field"], "limit", "{body}");
 
-    let (status, assets) = call(&router, Method::GET, "/v1/assets", None).await;
+    let (status, assets) = call(&router, Method::GET, "/api/org/assets", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(assets["assets"][0]["metadata"]["decimals"], 8);
-    let (status, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (status, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(status, StatusCode::OK);
     let network = &networks["networks"][0];
     assert_eq!(network["endpoints"], json!([]));
@@ -324,7 +329,7 @@ async fn wallets_balance_legs_and_sends() {
         (&network["index"]["tip"], &network["tip"]["live"]),
         (&Value::Null, &Value::Null)
     );
-    let endpoints = "/v1/networks/bitcoin/regtest/endpoints";
+    let endpoints = "/api/org/networks/bitcoin/regtest/endpoints";
     let (status, listed) = call(&router, Method::GET, endpoints, None).await;
     assert_eq!((status, &listed["endpoints"]), (StatusCode::OK, &json!([])));
     let (status, _) = call(
@@ -340,17 +345,23 @@ async fn wallets_balance_legs_and_sends() {
     let (status, _) = call(
         &router,
         Method::GET,
-        "/v1/networks/bitcoin/x/endpoints",
+        "/api/org/networks/bitcoin/x/endpoints",
         None,
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&router, Method::GET, "/v1/networks/bitcoin/regtest", None).await;
+    let (status, _) = call(
+        &router,
+        Method::GET,
+        "/api/org/networks/bitcoin/regtest",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(
         &router,
         Method::GET,
-        "/v1/networks/bitcoin/regtest/tip",
+        "/api/org/networks/bitcoin/regtest/tip",
         None,
     )
     .await;
@@ -364,12 +375,13 @@ async fn wallets_balance_legs_and_sends() {
     db.conn()
         .await
         .unwrap()
-        .batch_execute(
+        .batch_execute(&super::support::db::rows(
+            "default",
             "INSERT INTO network_index (chain, network, tip, confirmed)
              VALUES ('bitcoin', 'regtest', 5, 4);
              INSERT INTO network_endpoint (chain, network, url, position)
              VALUES ('bitcoin', 'regtest', 'http://ready.invalid/', 0)",
-        )
+        ))
         .await
         .unwrap();
     let (status, health) = call(&router, Method::GET, "/health", None).await;
@@ -384,9 +396,14 @@ async fn wallets_balance_legs_and_sends() {
     let nodes = crate::models::RpcEndpoints::new(nodes);
     nodes.validate().unwrap();
     let network = base::Network::new(base::Chain::new("bitcoin"), "regtest");
-    crate::models::endpoint::db::upsert(&mut db.conn().await.unwrap(), &network, &nodes)
-        .await
-        .unwrap();
+    crate::models::endpoint::db::upsert(
+        &mut db.conn().await.unwrap(),
+        &OrgId::default_org(),
+        &network,
+        &nodes,
+    )
+    .await
+    .unwrap();
     let urls = |nodes: &Value| -> Value {
         nodes
             .as_array()
@@ -400,7 +417,7 @@ async fn wallets_balance_legs_and_sends() {
         (status, urls(&listed["endpoints"])),
         (StatusCode::OK, stored.clone())
     );
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(urls(&networks["networks"][0]["endpoints"]), stored);
     let (status, _) = call(&router, Method::DELETE, &format!("{endpoints}/99"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -423,13 +440,12 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     let state = Arc::new(AppState {
-        container: container.clone(),
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -445,8 +461,8 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
             raw.deserialize::<u64>().unwrap()
         }
     };
-    let endpoints = "/v1/networks/bitcoin/regtest/endpoints";
-    let routes = "/v1/networks/bitcoin/regtest/routes";
+    let endpoints = "/api/org/networks/bitcoin/regtest/endpoints";
+    let routes = "/api/org/networks/bitcoin/regtest/routes";
     let nodes = [answering(0).await, answering(1).await, answering(2).await];
     let (status, put) = call(
         &router,
@@ -526,14 +542,14 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(
         networks["networks"][0]["routes"],
         json!([]),
         "removing a node removes its routes"
     );
     assert_eq!(ask("m").await, 0);
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     let state = &networks["networks"][0]["endpoints"][0];
     assert!(
         state["stats"]["calls"].as_u64() > Some(1),
@@ -545,15 +561,19 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and_goes() {
     let (_, db, _directory) = seeded().await;
-    let container = limited(&db, Arc::new(Script::default()), Some(30));
+    let container = limited(
+        &db,
+        &OrgId::default_org(),
+        Arc::new(Script::default()),
+        Some(30),
+    );
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -561,13 +581,13 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
     let (status, _) = call(
         &router,
         Method::POST,
-        "/v1/wallets",
+        "/api/org/wallets",
         Some(json!({ "chain": "bitcoin", "network": "regtest", "address": "alice" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let watch = |start: u64| json!({ "asset": "native", "start": start });
-    let indexes = "/v1/wallets/bitcoin.regtest.alice/indexes";
+    let indexes = "/api/org/wallets/bitcoin.regtest.alice/indexes";
 
     // The tip is 100: block 70 is the oldest start within 30 positions.
     let (status, error) = call(&router, Method::POST, indexes, Some(watch(69))).await;
@@ -593,18 +613,18 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
         .batch_execute("UPDATE network SET max_depth = 30")
         .await
         .unwrap();
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(networks["networks"][0]["max_depth"], 30);
     // No node told a tip yet, and none is stored: the list asks no node.
     assert_eq!(networks["networks"][0]["tip"]["live"], Value::Null);
 
-    let uri = "/v1/wallets/bitcoin.regtest.alice";
+    let uri = "/api/org/wallets/bitcoin.regtest.alice";
     let native = format!("{uri}/indexes/native");
     let state = |index_state: &str| Some(json!({ "index_state": index_state }));
     let (status, paused) = call(&router, Method::PATCH, &native, state("paused")).await;
     assert_eq!(status, StatusCode::OK, "{paused}");
     assert_eq!(paused["state"], "paused");
-    let (_, list) = call(&router, Method::GET, "/v1/wallets", None).await;
+    let (_, list) = call(&router, Method::GET, "/api/org/wallets", None).await;
     assert_eq!(
         list["wallets"][0]["indexes"]["native"]["state"], "paused",
         "{list}"
@@ -619,7 +639,7 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
     let reconcile = format!("{native}/reconcile");
     let (status, error) = call(&router, Method::POST, &reconcile, None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
-    let nobody = "/v1/wallets/bitcoin.regtest.nobody/indexes/native";
+    let nobody = "/api/org/wallets/bitcoin.regtest.nobody/indexes/native";
     let (status, _) = call(&router, Method::PATCH, nobody, state("paused")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&router, Method::DELETE, &native, None).await;
@@ -635,13 +655,12 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -652,7 +671,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
             body.extend(kind);
         }
         let router = router.clone();
-        async move { call(&router, Method::POST, "/v1/wallets", Some(body)).await }
+        async move { call(&router, Method::POST, "/api/org/wallets", Some(body)).await }
     };
 
     // The scripted chain's key text is its address text.
@@ -672,7 +691,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
         (status, &frank["external_id"]),
         (StatusCode::CREATED, &json!("cus-1"))
     );
-    let frank_uri = "/v1/wallets/bitcoin.regtest.frank";
+    let frank_uri = "/api/org/wallets/bitcoin.regtest.frank";
     let (_, read) = call(&router, Method::GET, frank_uri, None).await;
     assert_eq!(read["external_id"], "cus-1", "{read}");
     let (status, error) = create(json!({ "address": "frank", "external_id": "cus-2" })).await;
@@ -694,7 +713,12 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     hank.external_id = Some("cus-4".to_owned());
     let mut conn = db.conn().await.unwrap();
     let late = dsql::begin(&mut conn, async |tx| {
-        wallet::db::insert(tx, &hank).await?;
+        wallet::db::insert(
+            tx,
+            &crate::models::organization::OrgId::default_org(),
+            &hank,
+        )
+        .await?;
         let late = json!({ "address": "hank", "external_id": "cus-5" });
         let late = tokio::spawn(create(late));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -710,7 +734,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     let (status, _) = call(
         &router,
         Method::GET,
-        "/v1/wallets/bitcoin.regtest.gina",
+        "/api/org/wallets/bitcoin.regtest.gina",
         None,
     )
     .await;
@@ -733,7 +757,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
         (status, &erin["keyed"]),
         (StatusCode::CREATED, &json!(false))
     );
-    let erin_uri = "/v1/wallets/bitcoin.regtest.erin";
+    let erin_uri = "/api/org/wallets/bitcoin.regtest.erin";
     let (status, _) = call(&router, Method::PUT, &format!("{erin_uri}/tags/vip"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, index) = call(
@@ -754,7 +778,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     // Watching a keyed address answers it as is.
     let (status, erin) = create(json!({ "address": "erin" })).await;
     assert_eq!((status, &erin["keyed"]), (StatusCode::OK, &json!(true)));
-    let (_, list) = call(&router, Method::GET, "/v1/wallets", None).await;
+    let (_, list) = call(&router, Method::GET, "/api/org/wallets", None).await;
     let listed = list["wallets"]
         .as_array()
         .and_then(|wallets| wallets.iter().find(|w| w["id"] == "bitcoin.regtest.erin"))
@@ -777,11 +801,11 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (_, tags) = call(&router, Method::GET, "/v1/wallets/tags", None).await;
+    let (_, tags) = call(&router, Method::GET, "/api/org/wallets/tags", None).await;
     assert_eq!(tags, json!({ "tags": [], "next_cursor": null }));
 
     // Indexes need a kept wallet and an asset.
-    let unknown = "/v1/wallets/bitcoin.regtest.nobody";
+    let unknown = "/api/org/wallets/bitcoin.regtest.nobody";
     let fresh = json!({ "asset": "native" });
     let (status, _) = call(
         &router,
@@ -808,6 +832,7 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
 async fn a_network_asset_icon_is_served_and_an_unknown_one_is_not() {
     let router = crate::ui::Settings::from_params(crate::ui::SettingsParams {
         api_base: String::new(),
+        multitenant: false,
     })
     .routes()
     .expect("ui routes");
@@ -840,8 +865,13 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     let queue = crate::usecase::tasks::queue(db.clone());
-    let worker = Arc::new(Index::new(container.clone(), db.clone(), queue.clone()));
+    let worker = Arc::new(Index::new(
+        running(&db, &container),
+        db.clone(),
+        queue.clone(),
+    ));
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
@@ -872,13 +902,12 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     assert!(job.run_at >= now + 1_000, "{job:?}");
 
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue,
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -890,7 +919,7 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     let indexing = &health["networks"][0]["indexing"];
     assert_eq!(indexing["tip"], Value::Null, "{health}");
     assert_eq!(indexing["job_reason"], json!(reason), "{health}");
-    let (status, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (status, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         networks["networks"][0]["index"]["job_reason"],
@@ -911,29 +940,28 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
                created_at, updated_at) VALUES
              (7,'n.a','broadcast',2,0,1,NULL,'{}',0,0),
              (8,'n.b','broadcast',3,0,1,'insufficient-funds','{}',0,0);
-             INSERT INTO "trigger" (id, chain, network, group_id, selector, "check", action,
-               enabled, created_at, updated_at) VALUES
-             ('t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
+             INSERT INTO "trigger" (org_id, id, chain, network, group_id, selector, "check",
+               action, enabled, created_at, updated_at) VALUES
+             ('default','t','bitcoin','regtest','g','{"asset":"native"}','{"all":[]}',
               '{"name":"send","input":{}}',TRUE,0,0);
-             INSERT INTO trigger_run (id, "trigger", started_at, jobs, stats)
-               VALUES ('t.5','t',5,'["7","8"]',
+             INSERT INTO trigger_run (org_id, id, "trigger", started_at, jobs, stats)
+               VALUES ('default','t.5','t',5,'["7","8"]',
                 '{"selected":3,"kept":2,"checked":true,"jobs":2}');"#,
         )
         .await
         .expect("seeded");
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
     let router = as_root(api::router(state)).await;
-    let (status, page) = call(&router, Method::GET, "/v1/triggers/t/runs", None).await;
+    let (status, page) = call(&router, Method::GET, "/api/org/triggers/t/runs", None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let run = &page["runs"][0];
     assert_eq!(run["started_at"], json!(5));
@@ -957,13 +985,12 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     let container = container(&db, Arc::new(Script::default()));
     let other = db.clone();
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -994,11 +1021,11 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     };
     let select = || json!({"select": {"asset": "native"}});
     let half = create("half", compare(select(), "count", "1.5"));
-    let (status, body) = call(&router, Method::POST, "/v1/triggers", Some(half)).await;
+    let (status, body) = call(&router, Method::POST, "/api/org/triggers", Some(half)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("whole number"), "{body}");
     let fine = create("fine", compare(select(), "count", "2"));
-    let (status, body) = call(&router, Method::POST, "/v1/triggers", Some(fine)).await;
+    let (status, body) = call(&router, Method::POST, "/api/org/triggers", Some(fine)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["triggers"][0]["enabled"], json!(true), "absent: on");
 
@@ -1007,24 +1034,24 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     definition.as_object_mut().expect("an object").remove("id");
     let mut paused = definition.clone();
     paused["enabled"] = json!(false);
-    let (status, body) = call(&router, Method::PUT, "/v1/triggers/fine", Some(paused)).await;
+    let (status, body) = call(&router, Method::PUT, "/api/org/triggers/fine", Some(paused)).await;
     assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
     let (status, body) = call(
         &router,
         Method::PUT,
-        "/v1/triggers/fine",
+        "/api/org/triggers/fine",
         Some(definition.clone()),
     )
     .await;
     assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
-    let (_, body) = call(&router, Method::GET, "/v1/triggers/fine", None).await;
+    let (_, body) = call(&router, Method::GET, "/api/org/triggers/fine", None).await;
     assert_eq!(body["enabled"], json!(false), "{body}");
 
     // A pause that lands while a PUT without `enabled` is in flight stays:
     // the PUT does not write what it was not given.
     let mut on = definition.clone();
     on["enabled"] = json!(true);
-    let (status, _) = call(&router, Method::PUT, "/v1/triggers/fine", Some(on)).await;
+    let (status, _) = call(&router, Method::PUT, "/api/org/triggers/fine", Some(on)).await;
     assert_eq!(status, StatusCode::OK);
     let mut conn = other.conn().await.unwrap();
     let put = dsql::begin(&mut conn, async |tx| {
@@ -1032,7 +1059,15 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
             .await?;
         let put = tokio::spawn({
             let router = router.clone();
-            async move { call(&router, Method::PUT, "/v1/triggers/fine", Some(definition)).await }
+            async move {
+                call(
+                    &router,
+                    Method::PUT,
+                    "/api/org/triggers/fine",
+                    Some(definition),
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         Ok::<_, diesel::result::Error>(put)
@@ -1041,7 +1076,7 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     .unwrap();
     let (status, body) = put.await.unwrap();
     assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
-    let (_, body) = call(&router, Method::GET, "/v1/triggers/fine", None).await;
+    let (_, body) = call(&router, Method::GET, "/api/org/triggers/fine", None).await;
     assert_eq!(body["enabled"], json!(false), "{body}");
 }
 
@@ -1078,21 +1113,20 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
         .indexer
         .clone();
     let state = Arc::new(AppState {
-        container,
+        containers: running(&db, &container),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
     let router = as_root(api::router(state)).await;
     let alice = json!({ "chain": "bitcoin", "network": "regtest", "secret": "alice" });
-    let (status, _) = call(&router, Method::POST, "/v1/wallets", Some(alice)).await;
+    let (status, _) = call(&router, Method::POST, "/api/org/wallets", Some(alice)).await;
     assert_eq!(status, StatusCode::CREATED);
-    let wallet = "/v1/wallets/bitcoin.regtest.alice";
+    let wallet = "/api/org/wallets/bitcoin.regtest.alice";
     let indexes = format!("{wallet}/indexes");
     let (status, index) = call(
         &router,
@@ -1129,7 +1163,14 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
         let alice = base::Address::new(network.clone(), "alice");
         let wanted = [(alice, base::Asset::native(network.clone()))];
         dsql::with_conn(&db, async |c| {
-            crate::models::wallet_index::db::find(c, &network, &wanted, 0).await
+            crate::models::wallet_index::db::find(
+                c,
+                &crate::models::organization::OrgId::default_org(),
+                &network,
+                &wanted,
+                0,
+            )
+            .await
         })
         .await
     };
@@ -1200,23 +1241,23 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
 async fn the_legs_route_shows_when_a_jump_archived_a_coin() {
     let (_, db, _directory) = seeded().await;
     let state = Arc::new(AppState {
-        container: container(&db, Arc::new(Script::default())),
+        containers: running(&db, &container(&db, Arc::new(Script::default()))),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
     let router = as_root(api::router(state)).await;
     super::storage::jumped(&crate::usecase::sdk::Stores::new(
         db.clone(),
+        OrgId::default_org(),
         Default::default(),
     ))
     .await;
-    let legs = "/v1/wallets/bitcoin.regtest.alice/indexes/native/legs";
+    let legs = "/api/org/wallets/bitcoin.regtest.alice/indexes/native/legs";
     let (status, page) = call(&router, Method::GET, legs, None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let shown: Vec<(Value, Value, Value)> = page["legs"]
@@ -1249,18 +1290,17 @@ async fn the_legs_route_shows_when_a_jump_archived_a_coin() {
 
 /// The routes over `container` and `db`, sends queued in `queue`.
 async fn app(
-    container: &Arc<base::Container<crate::usecase::Transport>>,
+    container: &Arc<crate::usecase::containers::Container>,
     db: &crate::db::Db,
     queue: &crate::usecase::tasks::Queue,
 ) -> Router {
     let state = Arc::new(AppState {
-        container: container.clone(),
+        containers: running(db, container),
         db: db.clone(),
         queue: queue.clone(),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -1269,7 +1309,7 @@ async fn app(
 
 /// `worker`'s job of `input` enqueued, claimed, run once and settled: the
 /// job as stored after.
-async fn run_once<W: tasks::Worker + 'static>(
+pub(super) async fn run_once<W: tasks::Worker + 'static>(
     queue: &crate::usecase::tasks::Queue,
     worker: W,
     input: &W::Input,
@@ -1292,19 +1332,29 @@ async fn run_once<W: tasks::Worker + 'static>(
 
 /// Stores `urls` as the scripted network's nodes, loaded into its
 /// transport; their ids, in order.
-async fn stored(
-    container: &Arc<base::Container<crate::usecase::Transport>>,
+pub(super) async fn stored(
+    container: &Arc<crate::usecase::containers::Container>,
     db: &crate::db::Db,
+    urls: Vec<String>,
+) -> Vec<i64> {
+    stored_in(container, db, &OrgId::default_org(), urls).await
+}
+
+/// [`stored`] of `org`'s network, run by `container`.
+pub(super) async fn stored_in(
+    container: &Arc<crate::usecase::containers::Container>,
+    db: &crate::db::Db,
+    org: &OrgId,
     urls: Vec<String>,
 ) -> Vec<i64> {
     let nodes = urls.into_iter().map(rpc::Endpoint::new).collect();
     let nodes = crate::models::RpcEndpoints::new(nodes);
     nodes.validate().unwrap();
     let mut conn = db.conn().await.unwrap();
-    crate::models::endpoint::db::upsert(&mut conn, &network(), &nodes)
+    crate::models::endpoint::db::upsert(&mut conn, org, &network(), &nodes)
         .await
         .unwrap();
-    let stored = crate::models::network::db::get(&mut conn, &network()).await;
+    let stored = crate::models::network::db::get(&mut conn, org, &network()).await;
     let stored = stored.expect("the network");
     crate::usecase::networks::load(container, &network(), Some(&stored)).unwrap();
     stored.endpoints.ids()
@@ -1328,7 +1378,7 @@ async fn a_node_is_disabled_and_enabled_and_a_network_with_none_idles() {
             raw.await.unwrap().deserialize::<u64>().unwrap()
         }
     };
-    let endpoints = "/v1/networks/bitcoin/regtest/endpoints";
+    let endpoints = "/api/org/networks/bitcoin/regtest/endpoints";
     let nodes = [answering(0).await, answering(1).await];
     let put = json!({ "endpoints": nodes });
     let (status, put) = call(&router, Method::PUT, endpoints, Some(put)).await;
@@ -1352,7 +1402,7 @@ async fn a_node_is_disabled_and_enabled_and_a_network_with_none_idles() {
     assert_eq!(listed["failures"][0]["message"], "flaky");
     assert_eq!(ask("m").await, 1, "a disabled node gets no call");
     let route = json!({ "routes": [{ "method": "m", "endpoint_ids": [ids[0]] }] });
-    let routes = "/v1/networks/bitcoin/regtest/routes";
+    let routes = "/api/org/networks/bitcoin/regtest/routes";
     let (status, _) = call(&router, Method::PUT, routes, Some(route)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ask("m").await, 1, "its route skips it");
@@ -1378,16 +1428,17 @@ async fn a_node_is_disabled_and_enabled_and_a_network_with_none_idles() {
         let (status, _) = call(&router, Method::PUT, &state(*id), Some(off.clone())).await;
         assert_eq!(status, StatusCode::OK);
     }
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
     let (_, health) = call(&router, Method::GET, "/health", None).await;
     assert_eq!(health["networks"][0]["enabled_endpoints"], 0, "{health}");
 
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
-    let worker = Index::new(container.clone(), db.clone(), queue.clone());
+    let worker = Index::new(running(&db, &container), db.clone(), queue.clone());
     let job = run_once(&queue, worker, &target).await;
     assert_eq!(job.status, tasks::Status::Idle, "stopped: {job:?}");
     assert_eq!(job.reason, None, "{job:?}");
@@ -1429,14 +1480,14 @@ fn limited_batch(body: &Value) -> Value {
 
 /// The scripted network's stored nodes, as the API lists them.
 async fn listed(router: &Router) -> Vec<Value> {
-    let endpoints = "/v1/networks/bitcoin/regtest/endpoints";
+    let endpoints = "/api/org/networks/bitcoin/regtest/endpoints";
     let (_, listed) = call(router, Method::GET, endpoints, None).await;
     listed["endpoints"].as_array().unwrap().clone()
 }
 
 /// Node `id`'s records, newest first, as the API lists them.
 async fn records(router: &Router, id: i64) -> Vec<Value> {
-    let at = format!("/v1/networks/bitcoin/regtest/endpoints/{id}/failures");
+    let at = format!("/api/org/networks/bitcoin/regtest/endpoints/{id}/failures");
     let (_, listed) = call(router, Method::GET, &at, None).await;
     listed["failures"].as_array().unwrap().clone()
 }
@@ -1518,9 +1569,10 @@ async fn a_node_of_another_chain_is_disabled_by_the_probe() {
     let queue = crate::usecase::tasks::queue(db.clone());
     let router = app(&container, &db, &queue).await;
     let ids = stored(&container, &db, vec![answering(1).await]).await;
-    let networks = crate::models::network::db::find_all(&mut db.conn().await.unwrap())
-        .await
-        .unwrap();
+    let networks =
+        crate::models::network::db::find_all(&mut db.conn().await.unwrap(), &OrgId::default_org())
+            .await
+            .unwrap();
     let stored = networks.iter().find(|n| n.key() == network()).unwrap();
     let mut config = base::NetworkConfig::from(stored);
     config.chain_id = Some("elsewhere".to_owned());
@@ -1627,10 +1679,11 @@ async fn the_last_node_disabled_by_its_guard_idles_the_index_job() {
     assert!(failed.is_err());
     assert!(transport.has_no_node(), "refused at once");
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
-    let worker = Index::new(container.clone(), db.clone(), queue.clone());
+    let worker = Index::new(running(&db, &container), db.clone(), queue.clone());
     let job = run_once(&queue, worker, &target).await;
     assert_eq!(job.status, tasks::Status::Idle, "stopped: {job:?}");
     assert_eq!(job.reason, None, "{job:?}");
@@ -1638,11 +1691,12 @@ async fn the_last_node_disabled_by_its_guard_idles_the_index_job() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{health}");
 
     let mut conn = db.conn().await.unwrap();
-    let stored = crate::models::network::db::get(&mut conn, &network()).await;
+    let stored =
+        crate::models::network::db::get(&mut conn, &OrgId::default_org(), &network()).await;
     crate::usecase::networks::load(&container, &network(), stored.optional().unwrap().as_ref())
         .unwrap();
     assert!(transport.has_no_node(), "the next load leaves it out");
-    let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
 }
 
@@ -1722,7 +1776,7 @@ async fn rpc_http_carries_its_fields_and_the_network_and_node_spans() {
     .with_subscriber(subscriber(&db, crate::usecase::logs::feed()))
     .await;
 
-    let at = "/v1/logs?network=bitcoin/regtest&target=rpc.http.answered,rpc.http.failed";
+    let at = "/api/logs?network=bitcoin/regtest&target=rpc.http.answered,rpc.http.failed";
     let mut http = kept(&router, at, 3).await;
     http.reverse();
     assert_eq!(http.len(), 3, "{http:?}");
@@ -1793,7 +1847,7 @@ async fn a_range_beyond_the_head_is_debug_and_not_a_failure() {
     .with_subscriber(subscriber(&db, crate::usecase::logs::feed()))
     .await;
 
-    let at = "/v1/logs?target=rpc.http.not_yet";
+    let at = "/api/logs?target=rpc.http.not_yet";
     let http = kept(&router, at, 1).await;
     assert_eq!(http[0]["level"], "debug", "{http:?}");
     assert_eq!(http[0]["fields"]["rpc_errors"], "-32602");
@@ -1824,15 +1878,16 @@ async fn an_index_run_logs_one_step_in_its_job_and_network() {
     let router = app(&container, &db, &queue).await;
     stored(&container, &db, vec!["http://a.invalid/".to_owned()]).await;
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
-    let worker = Index::new(container.clone(), db.clone(), queue.clone());
+    let worker = Index::new(running(&db, &container), db.clone(), queue.clone());
     let job = run_once(&queue, worker, &target)
         .with_subscriber(subscriber(&db, crate::usecase::logs::feed()))
         .await;
 
-    let at = format!("/v1/logs?job_id={}", job.id);
+    let at = format!("/api/org/logs?job_id={}", job.id);
     let entries = super::support::until("the job's entries stored", || async {
         let (_, listed) = call(&router, Method::GET, &at, None).await;
         let logs = listed["logs"].as_array().cloned().unwrap_or_default();
@@ -1871,7 +1926,7 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     stored(&container, &db, vec!["http://a.invalid/".to_owned()]).await;
     let dispatch = subscriber(&db, crate::usecase::logs::feed());
     async {
-        let span = crate::usecase::network_span(&network());
+        let span = crate::usecase::network_span(&OrgId::default_org(), &network());
         span.in_scope(|| {
             tracing::info!(target: "index.step", outcome = "first", "Index step finished");
             tracing::warn!(target: "index.reorg", from = 3, "Kept blocks reorged");
@@ -1881,7 +1936,7 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     .with_subscriber(dispatch)
     .await;
     let all = super::support::until("the entries stored", || async {
-        let (_, listed) = call(&router, Method::GET, "/v1/logs", None).await;
+        let (_, listed) = call(&router, Method::GET, "/api/logs", None).await;
         let found = listed["logs"].as_array().is_some_and(|l| l.len() == 3);
         found.then(|| listed.clone()).ok_or(listed.to_string())
     })
@@ -1889,7 +1944,7 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     assert_eq!(all["logs"][0]["target"], "api", "newest first");
     assert_eq!(all["logs"][0]["message"], "No network's", "without its NUL");
     assert_eq!(all["logs"][0]["network"], Value::Null);
-    let at = "/v1/logs?network=bitcoin/regtest";
+    let at = "/api/logs?network=bitcoin/regtest";
     let (_, page) = call(&router, Method::GET, &format!("{at}&limit=1"), None).await;
     let newest = &page["logs"][0];
     assert_eq!(newest["target"], "index.reorg", "{page}");
@@ -1907,20 +1962,20 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     let count = |listed: &Value| listed["logs"].as_array().map(Vec::len);
     let (_, warned) = call(&router, Method::GET, &format!("{at}&level=warn"), None).await;
     assert_eq!(count(&warned), Some(1));
-    let (_, only) = call(&router, Method::GET, "/v1/logs?level=info&only=true", None).await;
+    let (_, only) = call(&router, Method::GET, "/api/logs?level=info&only=true", None).await;
     assert_eq!(count(&only), Some(2), "info alone, not the warn: {only}");
-    let (_, targeted) = call(&router, Method::GET, "/v1/logs?target=api", None).await;
+    let (_, targeted) = call(&router, Method::GET, "/api/logs?target=api", None).await;
     assert_eq!(count(&targeted), Some(1));
-    let both = "/v1/logs?target=api,index.reorg";
+    let both = "/api/logs?target=api,index.reorg";
     let (_, targeted) = call(&router, Method::GET, both, None).await;
     assert_eq!(count(&targeted), Some(2));
-    let (status, body) = call(&router, Method::GET, "/v1/logs?level=loud", None).await;
+    let (status, body) = call(&router, Method::GET, "/api/logs?level=loud", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["details"]["fields"],
         json!([{"field": "level", "message": "not error, warn, info, debug or trace"}])
     );
-    let (status, _) = call(&router, Method::GET, "/v1/logs?network=regtest", None).await;
+    let (status, _) = call(&router, Method::GET, "/api/logs?network=regtest", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // By time: none after the future, all before it; from a moment, oldest first.
@@ -1929,14 +1984,14 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     let (_, after) = call(
         &router,
         Method::GET,
-        &format!("/v1/logs?after={later}"),
+        &format!("/api/logs?after={later}"),
         None,
     )
     .await;
     assert_eq!(count(&after), Some(0));
     let (_, before) = call(&router, Method::GET, &format!("{at}&before={later}"), None).await;
     assert_eq!(count(&before), Some(2));
-    let (_, before) = call(&router, Method::GET, "/v1/logs?before=1", None).await;
+    let (_, before) = call(&router, Method::GET, "/api/logs?before=1", None).await;
     assert_eq!(count(&before), Some(0));
     let (_, forward) = call(&router, Method::GET, &format!("{at}&after=0&limit=1"), None).await;
     assert_eq!(forward["logs"][0]["target"], "index.step", "oldest first");
@@ -1963,7 +2018,12 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
         ))
         .await
         .unwrap();
-    let job = run_once(&queue, Prune::new(db.clone(), container.clone()), &()).await;
+    let job = run_once(
+        &queue,
+        Prune::new(db.clone(), running(&db, &container)),
+        &(),
+    )
+    .await;
     assert_eq!(job.reason, None, "{job:?}");
     let targets = log::table.select(log::target).order(log::target.asc());
     let kept: Vec<String> = targets.load(&mut db.conn().await.unwrap()).await.unwrap();
@@ -1971,8 +2031,9 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
 }
 
 /// A job keeps its newest 10 000 entries, the entries of no job each
-/// network's newest 10 000 and no network's newest 10 000; a month-old one
-/// goes however few its job has.
+/// network's newest 10 000 and no network's newest 10 000, and each
+/// organization's its own newest 10 000; a month-old one goes however few
+/// its job has.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
     use dsql::prelude::*;
@@ -1987,26 +2048,37 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
         .await
         .unwrap()
         .batch_execute(&format!(
-            "INSERT INTO q (id, topic, kind, status, run_at, attempts, reason, input,
+            "INSERT INTO organization (id, name, created_at) VALUES ('acme', 'Acme', 0);
+             INSERT INTO network (org_id, chain, network, testnet, enabled, block_time_ms,
+               confirmations) VALUES ('acme', 'bitcoin', 'regtest', TRUE, TRUE, 600000, 0);
+             INSERT INTO q (id, topic, kind, status, run_at, attempts, reason, input,
                created_at, updated_at) VALUES
              (901,'n.a','broadcast',0,0,0,NULL,'{{}}',0,0),
              (902,'n.b','broadcast',0,0,0,NULL,'{{}}',0,0);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10005)
-             INSERT INTO log (at, level, target, message, fields, chain, network, job_id)
-             SELECT {now}, 'info', 'big', CAST(i AS TEXT), '{{}}', 'bitcoin', 'regtest', 901
+             INSERT INTO log (at, level, target, message, fields, chain, network, job_id,
+               org_id)
+             SELECT {now}, 'info', 'big', CAST(i AS TEXT), '{{}}', 'bitcoin', 'regtest', 901, NULL
                FROM n
-             UNION ALL SELECT {now}, 'info', 'small', CAST(i AS TEXT), '{{}}', NULL, NULL, 902
-               FROM n WHERE i <= 3
+             UNION ALL SELECT {now}, 'info', 'small', CAST(i AS TEXT), '{{}}', NULL, NULL, 902,
+               NULL FROM n WHERE i <= 3
              UNION ALL SELECT {now}, 'info', 'regtest', CAST(i AS TEXT), '{{}}', 'bitcoin',
-               'regtest', NULL FROM n WHERE i <= 10003
-             UNION ALL SELECT {now}, 'info', 'none', CAST(i AS TEXT), '{{}}', NULL, NULL, NULL
-               FROM n WHERE i <= 10002;
+               'regtest', NULL, NULL FROM n WHERE i <= 10003
+             UNION ALL SELECT {now}, 'info', 'none', CAST(i AS TEXT), '{{}}', NULL, NULL, NULL,
+               NULL FROM n WHERE i <= 10002
+             UNION ALL SELECT {now}, 'info', 'acme', CAST(i AS TEXT), '{{}}', 'bitcoin',
+               'regtest', NULL, 'acme' FROM n WHERE i <= 10004;
              INSERT INTO log (at, level, target, message, fields, job_id)
                VALUES (0, 'info', 'small', 'ancient', '{{}}', 902);"
         ))
         .await
         .expect("seeded");
-    let job = run_once(&queue, Prune::new(db.clone(), container.clone()), &()).await;
+    let job = run_once(
+        &queue,
+        Prune::new(db.clone(), running(&db, &container)),
+        &(),
+    )
+    .await;
     assert_eq!(job.reason, None, "{job:?}");
     let kept: Vec<(String, Option<String>)> = log::table
         .select((log::target, log::message))
@@ -2018,6 +2090,8 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
         ("small", 3, "1"),
         ("regtest", 10_000, "4"),
         ("none", 10_000, "3"),
+        // An organization's, capped apart from its network's.
+        ("acme", 10_000, "5"),
     ] {
         let messages: Vec<u32> = kept
             .iter()
@@ -2051,17 +2125,18 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
     db.conn()
         .await
         .unwrap()
-        .batch_execute(&super::support::db::blobs(
-            "INSERT INTO wallet (id, chain, network, address, curve, secret) VALUES
-              ('bitcoin.regtest.payer','bitcoin','regtest','payer','secp256k1',x'01'),
-              ('bitcoin.regtest.payee','bitcoin','regtest','payee',NULL,NULL);
+        .batch_execute(&super::support::db::rows(
+            "default",
+            "INSERT INTO wallet (id, org_id, chain, network, address, curve, secret) VALUES
+              ('bitcoin.regtest.payer','default','bitcoin','regtest','payer','secp256k1',x'01'),
+              ('bitcoin.regtest.payee','default','bitcoin','regtest','payee',NULL,NULL);
              INSERT INTO wallet_index (id, wallet_id, asset, requested_from, birthday,
                indexed_at, state) VALUES
               ('bitcoin.regtest.payer.native','bitcoin.regtest.payer','native',0,0,0,0),
               ('bitcoin.regtest.payee.native','bitcoin.regtest.payee','native',0,0,0,0);
              INSERT INTO network_index (chain, network, tip, confirmed)
                VALUES ('bitcoin','regtest',0,0)
-               ON CONFLICT (chain, network) DO UPDATE SET tip = 0, confirmed = 0;",
+               ON CONFLICT (org_id, chain, network) DO UPDATE SET tip = 0, confirmed = 0;",
         ))
         .await
         .expect("seeded");
@@ -2087,19 +2162,19 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
         })
     };
     let body = json!({"triggers": [trigger("pays", "1"), trigger("waits", "5")]});
-    let (status, created) = call(&router, Method::POST, "/v1/triggers", Some(body)).await;
+    let (status, created) = call(&router, Method::POST, "/api/org/triggers", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
-    let actions = Arc::new(crate::usecase::workers::trigger::actions::registry());
-    let worker = Round::new(container.clone(), db.clone(), queue.clone(), actions);
+    let worker = Round::new(running(&db, &container), db.clone(), queue.clone());
     let round = run_once(&queue, worker, &target)
         .with_subscriber(subscriber(&db, crate::usecase::logs::feed()))
         .await;
 
-    let at = "/v1/logs?target=trigger.round.acted,trigger.fired,trigger.skipped";
+    let at = "/api/org/logs?target=trigger.round.acted,trigger.fired,trigger.skipped";
     let logs = kept(&router, at, 3).await;
     let of = |target: &str| {
         let found = logs.iter().find(|entry| entry["target"] == target);
@@ -2121,7 +2196,7 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
         assert_eq!(counted["fields"][count], value, "{count}: {counted}");
     }
     assert!(counted["fields"]["ms"].is_string(), "{counted}");
-    let (_, sends) = call(&router, Method::GET, "/v1/jobs?kind=broadcast", None).await;
+    let (_, sends) = call(&router, Method::GET, "/api/org/jobs?kind=broadcast", None).await;
     let send = sends["jobs"][0]["id"].as_str().expect("the queued send");
     let fired = of("trigger.fired");
     assert_eq!(fired["level"], "info");
@@ -2137,7 +2212,7 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
     assert_eq!(skipped["trigger_id"], "waits");
     assert_eq!(skipped["fields"]["reason"], "check did not hold");
 
-    let (_, waits) = call(&router, Method::GET, "/v1/logs?trigger_id=waits", None).await;
+    let (_, waits) = call(&router, Method::GET, "/api/org/logs?trigger_id=waits", None).await;
     let waits = waits["logs"].as_array().expect("entries");
     assert!(!waits.is_empty());
     assert!(
@@ -2173,6 +2248,7 @@ async fn a_broadcast_job_keeps_its_node_calls_and_steps_under_its_id() {
     stored(&container, &db, vec![node.await]).await;
     let dispatch = subscriber(&db, crate::usecase::logs::feed());
     let intent = SendIntent {
+        org: OrgId::default_org(),
         chain: network().chain.to_string(),
         network: network().name,
         address: "sender".to_owned(),
@@ -2181,12 +2257,12 @@ async fn a_broadcast_job_keeps_its_node_calls_and_steps_under_its_id() {
         amount: "1".into(),
         fee: base::FeeLevel::Normal,
     };
-    let worker = Broadcast::new(container.clone(), db.clone());
+    let worker = Broadcast::new(running(&db, &container), db.clone());
     let job = run_once(&queue, worker, &intent)
         .with_subscriber(dispatch)
         .await;
 
-    let at = format!("/v1/logs?job_id={}", job.id);
+    let at = format!("/api/org/logs?job_id={}", job.id);
     let listed = super::support::until("the job's entries stored", || async {
         let (_, listed) = call(&router, Method::GET, &at, None).await;
         let targets: Vec<String> = listed["logs"]
@@ -2235,7 +2311,7 @@ async fn a_broadcast_job_keeps_its_node_calls_and_steps_under_its_id() {
         let (_, listed) = call(
             &router,
             Method::GET,
-            &format!("/v1/logs?{filter}={id}"),
+            &format!("/api/org/logs?{filter}={id}"),
             None,
         )
         .await;
@@ -2250,35 +2326,34 @@ async fn the_log_stream_sends_each_new_entry_its_filters_read() {
     let (_, db, _directory) = seeded().await;
     let feed = crate::usecase::logs::feed();
     let state = Arc::new(AppState {
-        container: container(&db, Arc::new(Script::default())),
+        containers: running(&db, &container(&db, Arc::new(Script::default()))),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: feed.clone(),
         candles: Default::default(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
     let router = as_root(api::router(state)).await;
-    let (status, _) = text(&router, "/v1/logs/stream?network=regtest").await;
+    let (status, _) = text(&router, "/api/logs/stream?network=regtest").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let uri = "/v1/logs/stream?level=warn&target=index.reorg&network=bitcoin/regtest";
+    let uri = "/api/logs/stream?level=warn&target=index.reorg&network=bitcoin/regtest";
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let response = router.clone().oneshot(request).await.expect("a response");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
-    let uri = "/v1/logs/stream?level=info&only=true&wallet_id=bitcoin.regtest.w1";
+    let uri = "/api/logs/stream?level=info&only=true&wallet_id=bitcoin.regtest.w1";
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let wallet = router.clone().oneshot(request).await.expect("a response");
     assert_eq!(wallet.status(), StatusCode::OK);
-    let uri = "/v1/logs/stream?trigger_id=t1";
+    let uri = "/api/logs/stream?trigger_id=t1";
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let trigger = router.oneshot(request).await.expect("a response");
     assert_eq!(trigger.status(), StatusCode::OK);
     tracing::dispatcher::with_default(&subscriber(&db, feed), || {
-        let span = crate::usecase::network_span(&network());
+        let span = crate::usecase::network_span(&OrgId::default_org(), &network());
         span.in_scope(|| {
             tracing::info!(target: "index.reorg", "Too mild");
             tracing::warn!(target: "index.step", "Another event");
@@ -2330,13 +2405,12 @@ async fn the_log_stream_ends_each_window_and_resumes_after_the_last_id() {
     let (_, db, _directory) = seeded().await;
     let build = |feed: &crate::usecase::logs::Feed| {
         let state = Arc::new(AppState {
-            container: container(&db, Arc::new(Script::default())),
+            containers: running(&db, &container(&db, Arc::new(Script::default()))),
             db: db.clone(),
             queue: crate::usecase::tasks::queue(db.clone()),
-            actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
             logs: feed.clone(),
             candles: Default::default(),
-            chains: Default::default(),
+            multitenant: None,
             root_exists: Default::default(),
             stream: httpio::sse::SseStream::default()
                 .lifetime(std::time::Duration::from_millis(300)),
@@ -2351,7 +2425,7 @@ async fn the_log_stream_ends_each_window_and_resumes_after_the_last_id() {
             tracing::warn!(target: "index.reorg", "{message}");
         });
     };
-    let uri = "/v1/logs/stream?target=index.reorg";
+    let uri = "/api/logs/stream?target=index.reorg";
     let messages = |events: &[(String, String, String)]| {
         let entries = events.iter().filter(|(event, ..)| event.is_empty());
         let entries = entries.map(|(_, data, _)| serde_json::from_str::<Value>(data).unwrap());
@@ -2392,7 +2466,7 @@ async fn the_log_stream_ends_each_window_and_resumes_after_the_last_id() {
 
     // After a restart (a new feed, holding none), they are read stored.
     for _ in 0..50 {
-        let (_, listed) = call(&router, Method::GET, "/v1/logs?target=index.reorg", None).await;
+        let (_, listed) = call(&router, Method::GET, "/api/logs?target=index.reorg", None).await;
         if listed["logs"].as_array().map_or(0, Vec::len) == 3 {
             break;
         }
@@ -2401,7 +2475,7 @@ async fn the_log_stream_ends_each_window_and_resumes_after_the_last_id() {
     let restarted = build(&crate::usecase::logs::feed());
     let login =
         json!({"email": super::support::ROOT_EMAIL, "password": super::support::ROOT_PASSWORD});
-    let (_, issued) = call(&restarted, Method::POST, "/v1/session", Some(login)).await;
+    let (_, issued) = call(&restarted, Method::POST, "/api/session", Some(login)).await;
     let bearer = format!("Bearer {}", issued["token"].as_str().expect("a token"));
     let resumed = [("authorization", bearer.as_str())];
     let (_, again) = events(&restarted, &format!("{uri}&cursor={one}"), &resumed).await;
@@ -2420,10 +2494,11 @@ async fn an_index_step_that_never_answers_times_out_and_retries() {
     let container = container(&db, Arc::new(script));
     let queue = crate::usecase::tasks::queue(db.clone());
     let target = Target {
+        org: OrgId::default_org(),
         chain: "bitcoin".into(),
         network: "regtest".into(),
     };
-    let worker = Index::new(container, db.clone(), queue.clone())
+    let worker = Index::new(running(&db, &container), db.clone(), queue.clone())
         .with_step(std::time::Duration::from_millis(50));
     let job = run_once(&queue, worker, &target).await;
     let reason = job.reason.clone().unwrap_or_default();
@@ -2438,7 +2513,7 @@ async fn the_log_messages_are_the_catalog() {
     let container = container(&db, Arc::new(Script::default()));
     let queue = crate::usecase::tasks::queue(db.clone());
     let router = app(&container, &db, &queue).await;
-    let (status, listed) = call(&router, Method::GET, "/v1/logs/messages", None).await;
+    let (status, listed) = call(&router, Method::GET, "/api/logs/messages", None).await;
     assert_eq!(status, StatusCode::OK);
     let catalog = serde_json::to_value(&*crate::events::MESSAGES).unwrap();
     assert_eq!(listed["messages"], catalog);
@@ -2465,13 +2540,12 @@ async fn markets_list_set_read_candles_and_log() {
         MarketCandles1hExchangeAssetMapCached::default(),
     );
     let state = Arc::new(AppState {
-        container: container.clone(),
+        containers: running(&db, &container),
         db: db.clone(),
         queue: queue.clone(),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: feed.clone(),
         candles: candles.clone(),
-        chains: Default::default(),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -2486,7 +2560,7 @@ async fn markets_list_set_read_candles_and_log() {
         .await
         .unwrap();
 
-    let (status, listed) = call(&router, Method::GET, "/v1/markets", None).await;
+    let (status, listed) = call(&router, Method::GET, "/api/markets", None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let names: Vec<&str> = listed["markets"]
         .as_array()
@@ -2504,17 +2578,22 @@ async fn markets_list_set_read_candles_and_log() {
     assert_eq!(listed["prices"]["BTC"], "100");
 
     let off = Some(json!({"feed": false}));
-    let (status, set) = call(&router, Method::PATCH, "/v1/markets/binance", off.clone())
+    let (status, set) = call(&router, Method::PATCH, "/api/markets/binance", off.clone())
         .with_subscriber(subscriber(&db, feed.clone()))
         .await;
     assert_eq!(status, StatusCode::OK, "{set}");
     assert_eq!(set["feed"], false);
-    let (status, _) = call(&router, Method::PATCH, "/v1/markets/nope", off).await;
+    let (status, _) = call(&router, Method::PATCH, "/api/markets/nope", off).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let set = kept(&router, "/v1/logs?market=binance&target=market.feed.set", 1).await;
+    let set = kept(
+        &router,
+        "/api/logs?market=binance&target=market.feed.set",
+        1,
+    )
+    .await;
     assert_eq!(set[0]["fields"]["feed"], "false");
 
-    let at = "/v1/markets/binance/candles?asset=BTC";
+    let at = "/api/markets/binance/candles?asset=BTC";
     let (status, read) = call(&router, Method::GET, at, None).await;
     assert_eq!(status, StatusCode::OK, "{read}");
     let candles = read["candles"].as_array().unwrap();
@@ -2529,7 +2608,7 @@ async fn markets_list_set_read_candles_and_log() {
     let (_, read) = call(
         &router,
         Method::GET,
-        "/v1/markets/kraken/candles?asset=BTC",
+        "/api/markets/kraken/candles?asset=BTC",
         None,
     )
     .await;
@@ -2537,7 +2616,7 @@ async fn markets_list_set_read_candles_and_log() {
     let (status, _) = call(
         &router,
         Method::GET,
-        "/v1/markets/nope/candles?asset=BTC",
+        "/api/markets/nope/candles?asset=BTC",
         None,
     )
     .await;
@@ -2545,7 +2624,7 @@ async fn markets_list_set_read_candles_and_log() {
 
     let failed = kept(
         &router,
-        "/v1/logs?market=kraken&target=market.feed.failed",
+        "/api/logs?market=kraken&target=market.feed.failed",
         1,
     )
     .await;
@@ -2553,13 +2632,13 @@ async fn markets_list_set_read_candles_and_log() {
     assert_eq!(failed[0]["fields"]["status"], "-", "no HTTP answer");
     let answered = kept(
         &router,
-        "/v1/logs?market=binance&target=market.feed.answered",
+        "/api/logs?market=binance&target=market.feed.answered",
         1,
     )
     .await;
     assert_eq!(answered[0]["level"], "debug");
     assert_eq!(answered[0]["fields"]["assets"], "7", "every seeded ticker");
-    let (_, all) = call(&router, Method::GET, "/v1/logs?market=kraken", None).await;
+    let (_, all) = call(&router, Method::GET, "/api/logs?market=kraken", None).await;
     let all = all["logs"].as_array().unwrap();
     assert!(
         all.iter().all(|entry| entry["market"] == "kraken"),
@@ -2599,17 +2678,19 @@ async fn evm_node(chain_id: &'static str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_network_is_created_live_its_node_tested_and_added() {
     let (_, db, _directory) = seeded().await;
+    let containers = crate::usecase::Containers::new(
+        db.clone(),
+        crate::usecase::tasks::queue(db.clone()),
+        crate::usecase::Chains::default().with::<chain_ethereum::Info, chain_ethereum::Factory>(),
+        Default::default(),
+    );
     let state = Arc::new(AppState {
-        container: container(&db, Arc::new(Script::default())),
+        containers: Arc::new(containers),
         db: db.clone(),
         queue: crate::usecase::tasks::queue(db.clone()),
-        actions: Arc::new(crate::usecase::workers::trigger::actions::registry()),
         logs: crate::usecase::logs::feed(),
         candles: Default::default(),
-        chains: Arc::new(
-            crate::usecase::Chains::default()
-                .with::<chain_ethereum::Info, chain_ethereum::Factory>(),
-        ),
+        multitenant: None,
         root_exists: Default::default(),
         stream: Default::default(),
     });
@@ -2623,12 +2704,12 @@ async fn a_network_is_created_live_its_node_tested_and_added() {
     };
 
     let body = new("ethereum", "my-devnet", json!("1337"));
-    let (status, created) = call(&router, Method::POST, "/v1/networks", Some(body)).await;
+    let (status, created) = call(&router, Method::POST, "/api/org/networks", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["chain_id"], "1337");
     assert_eq!(created["assets"][0]["ticker"], "ETH");
     assert_eq!(created["endpoints"], json!([]));
-    let (_, listed) = call(&router, Method::GET, "/v1/networks", None).await;
+    let (_, listed) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(listed["chains"], json!(["ethereum"]));
     let names: Vec<&Value> = listed["networks"]
         .as_array()
@@ -2639,7 +2720,7 @@ async fn a_network_is_created_live_its_node_tested_and_added() {
     assert!(names.contains(&&json!("my-devnet")), "{listed}");
 
     // Registered without a restart: its node is tested, then added.
-    let endpoints = "/v1/networks/ethereum/my-devnet/endpoints";
+    let endpoints = "/api/org/networks/ethereum/my-devnet/endpoints";
     let url = evm_node("0x539").await;
     let test = format!("{endpoints}/test");
     let (status, told) = call(&router, Method::POST, &test, Some(json!({ "url": url }))).await;
@@ -2660,7 +2741,7 @@ async fn a_network_is_created_live_its_node_tested_and_added() {
     assert_eq!(added["endpoints"].as_array().unwrap().len(), 1);
 
     let again = new("ethereum", "my-devnet", json!("1337"));
-    let (status, body) = call(&router, Method::POST, "/v1/networks", Some(again)).await;
+    let (status, body) = call(&router, Method::POST, "/api/org/networks", Some(again)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["kind"], "already_exists", "{body}");
     for (refused, why) in [
@@ -2668,7 +2749,7 @@ async fn a_network_is_created_live_its_node_tested_and_added() {
         (new("ethereum", "no-id", Value::Null), "chain_id"),
         (new("ethereum", "Bad Name", json!("1")), "network name"),
     ] {
-        let (status, body) = call(&router, Method::POST, "/v1/networks", Some(refused)).await;
+        let (status, body) = call(&router, Method::POST, "/api/org/networks", Some(refused)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["kind"], "invalid_argument", "{body}");
         assert!(

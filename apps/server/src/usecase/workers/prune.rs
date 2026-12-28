@@ -18,14 +18,13 @@
 
 use std::{sync::Arc, time::Duration};
 
-use dsql::Conn;
 use tasks::{Ack, Context, Policy, Store, StoreError, Topic, Worker, millis};
 
 use super::{FOREVER, TIMEOUT, trigger};
 use crate::{
     db::Db,
-    models::{Network, block, log, network, task},
-    usecase::Transport,
+    models::{Network, block, log, network, organization, task},
+    usecase::{Containers, containers::Container},
 };
 
 /// The job kind.
@@ -51,50 +50,59 @@ const HISTORY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The most log entries one job keeps, newest first.
 const LOGS_PER_JOB: i64 = 10_000;
 
-/// The most log entries of no job one network keeps (and no network),
-/// newest first.
+/// The most log entries of no job one network of an organization keeps, and
+/// one organization and the server outside any network, newest first.
 const LOGS_PER_NETWORK: i64 = 10_000;
 
 /// Deletes the jobs that succeeded long enough ago, and the blocks nothing
 /// needs.
 pub(crate) struct Prune {
     db: Db,
-    container: Arc<base::Container<Transport>>,
+    containers: Arc<Containers>,
 }
 
 impl Prune {
-    pub(crate) const fn new(db: Db, container: Arc<base::Container<Transport>>) -> Self {
-        Self { db, container }
+    pub(crate) const fn new(db: Db, containers: Arc<Containers>) -> Self {
+        Self { db, containers }
     }
 
-    /// Prunes the blocks of each network below its line ([`Self::line`]),
-    /// one write per network.
+    /// Prunes the blocks of each organization's networks below their line
+    /// ([`line`]), one write per network.
     ///
     /// # Errors
     ///
     /// When a read or a write fails.
-    pub(crate) async fn blocks(&self, conn: &mut Conn) -> error::Result<()> {
-        for network in network::db::find_all(conn).await? {
-            let Some(line) = self.line(&network) else {
-                continue;
-            };
-            block::db::delete_unused_below(conn, &network.key(), i64::try_from(line)?).await?;
+    pub(crate) async fn blocks(&self) -> error::Result<()> {
+        let orgs = dsql::with_conn(&self.db, organization::db::find_ids).await?;
+        for org in &orgs {
+            let container = self.containers.get(org).await?;
+            dsql::with_conn(&self.db, async |c| {
+                for network in network::db::find_all(c, org).await? {
+                    let Some(line) = line(&container, &network) else {
+                        continue;
+                    };
+                    let (network, line) = (network.key(), i64::try_from(line)?);
+                    block::db::delete_unused_below(c, org, &network, line).await?;
+                }
+                Ok::<_, error::Error>(())
+            })
+            .await?;
         }
         Ok(())
     }
+}
 
-    /// Below what `network`'s blocks may go: on a chain that reads balances
-    /// its indexer's last final block (nothing below it is read again);
-    /// else its stored tip less its `max_depth`. `None`: not yet, or never.
-    fn line(&self, network: &Network) -> Option<u64> {
-        if let Ok(service) = self.container.service(&network.key())
-            && service.balances.is_some()
-        {
-            return service.indexer.stats().confirmed;
-        }
-        let tip = network.index.as_ref()?.tip?;
-        Some(tip.saturating_sub(network.max_depth?))
+/// Below what `network`'s blocks may go: on a chain that reads balances
+/// its indexer's last final block (nothing below it is read again); else
+/// its stored tip less its `max_depth`. `None`: not yet, or never.
+fn line(container: &Container, network: &Network) -> Option<u64> {
+    if let Ok(service) = container.service(&network.key())
+        && service.balances.is_some()
+    {
+        return service.indexer.stats().confirmed;
     }
+    let tip = network.index.as_ref()?.tip?;
+    Some(tip.saturating_sub(network.max_depth?))
 }
 
 impl Worker for Prune {
@@ -116,8 +124,8 @@ impl Worker for Prune {
 
     /// Deletes what succeeded before [`KEEP`] ago, the log entries before
     /// [`ROUTINE_KEPT`] (`debug`, `trace`) or [`HISTORY_KEPT`] ago and those
-    /// past [`LOGS_PER_JOB`] or [`LOGS_PER_NETWORK`], then prunes blocks ([`Self::blocks`]); a failed read or write
-    /// retries.
+    /// past [`LOGS_PER_JOB`] or [`LOGS_PER_NETWORK`], then
+    /// prunes blocks ([`Self::blocks`]); a failed read or write retries.
     async fn run(&self, _cx: Context<'_, (), ()>) -> Ack {
         let now = tasks::now();
         let (Ok(before), Ok(routine_before), Ok(history_before)) = (
@@ -137,7 +145,8 @@ impl Worker for Prune {
                 Ok::<_, error::Error>(())
             })
             .await?;
-            self.blocks(&mut conn).await
+            drop(conn);
+            self.blocks().await
         }
         .await;
         match pruned {

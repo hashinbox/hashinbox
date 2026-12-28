@@ -1,4 +1,4 @@
-//! `/v1/triggers`: triggers (a selector, an optional filter, a check and an
+//! `/api/org/triggers`: triggers (a selector, an optional filter, a check and an
 //! action on one network) and their runs. The JSON forms of selector,
 //! filter, check and action are `crate::models::trigger`'s.
 
@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::routes;
 
 use diesel::OptionalExtension as _;
 use error::{Error, bail, ensure};
@@ -28,28 +28,32 @@ use ::trigger::{
     conditions::Logic,
     selection::Selector,
 };
-use base::Container;
 
 use super::jobs::JobState;
 use crate::api::IndexParams;
 use crate::{
-    api::AppState,
+    api::{
+        AppState,
+        group::{Router, org, session},
+    },
     models::{
         self, Trigger,
+        organization::OrgId,
         trigger::{self, Check, Filter},
         trigger_run::{self, Run, RunOutcome},
     },
-    usecase::{Transport, now},
+    usecase::{containers::Container, now, workers::trigger::actions::registry},
 };
 
-pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new()
-        .routes(routes!(list, create))
-        .routes(routes!(read, replace, delete))
-        .routes(routes!(runs))
+pub(super) fn routes(r: &mut Router) {
+    r.group([org, session], |r| {
+        r.routes(routes!(list, create));
+        r.routes(routes!(read, replace, delete));
+        r.routes(routes!(runs));
+    });
 }
 
-/// `GET /v1/triggers`: a page of triggers.
+/// `GET /api/org/triggers`: a page of triggers.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = TriggerList)]
 struct ListResponse {
@@ -63,7 +67,7 @@ struct ListResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/triggers",
+    path = "/api/org/triggers",
     operation_id = "triggers_list",
     summary = "List triggers",
     params(IndexParams),
@@ -77,16 +81,19 @@ struct ListResponse {
     tag = "triggers"
 )]
 async fn list(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(session, "com.hashinbox.triggers:read");
+    scope::require!(session, "com.hashinbox.org.triggers:read");
     let Query(index) = index?;
     let page = index.page("triggers")?;
     let limit = page.limit;
-    let triggers =
-        dsql::with_conn(&state.db, async |c| trigger::db::find_page(c, page).await).await?;
+    let triggers = dsql::with_conn(&state.db, async |c| {
+        trigger::db::find_page(c, &org, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: triggers.cursor(limit),
         triggers,
@@ -134,10 +141,18 @@ impl Definition {
 }
 
 impl Definition {
-    /// The trigger it describes as trigger `id` of group `group_id`;
-    /// enabled when it does not say.
-    fn trigger(self, id: String, group_id: String, created_at: i64, updated_at: i64) -> Trigger {
+    /// The trigger it describes as trigger `id` of group `group_id` in
+    /// `org`; enabled when it does not say.
+    fn trigger(
+        self,
+        org: &OrgId,
+        id: String,
+        group_id: String,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Trigger {
         Trigger {
+            org_id: org.clone(),
             id,
             chain: self.chain,
             network: self.network,
@@ -158,7 +173,7 @@ impl Definition {
 /// model's own rules against `actions` and the network's assets
 /// ([`Trigger::validate`]).
 fn check(
-    container: &Container<Transport>,
+    container: &Container,
     actions: &Registry<tasks::Job>,
     trigger: &Trigger,
 ) -> Result<(), Error> {
@@ -167,7 +182,7 @@ fn check(
     trigger.validate(actions, &network, assets)
 }
 
-/// `POST /v1/triggers` body: triggers of one network stored together, all or none.
+/// `POST /api/org/triggers` body: triggers of one network stored together, all or none.
 #[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[schema(as = TriggerBatch)]
 #[serde(deny_unknown_fields)]
@@ -216,7 +231,7 @@ impl BatchRequest {
     }
 }
 
-/// `POST /v1/triggers`: the triggers created.
+/// `POST /api/org/triggers`: the triggers created.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = TriggerBatchCreated)]
 struct CreateResponse {
@@ -226,7 +241,7 @@ struct CreateResponse {
 
 #[scope::utoipa(
     post,
-    path = "/v1/triggers",
+    path = "/api/org/triggers",
     operation_id = "triggers_create",
     summary = "Create triggers",
     description = "Stores every trigger or none, all on one configured network, each with an \
@@ -247,29 +262,41 @@ struct CreateResponse {
     tag = "triggers"
 )]
 async fn create(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<BatchRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
-    scope::require!(session, "com.hashinbox.triggers");
+    scope::require!(session, "com.hashinbox.org.triggers");
     let Json(request) = request?;
     request.validate()?;
     let now = now();
     // One group for the whole batch, so it can be found (and removed) together.
     let group = uuid::Uuid::now_v7().to_string();
+    let (container, actions) = (state.containers.get(&org).await?, registry(org.clone()));
     let mut rows: Vec<Trigger> = Vec::with_capacity(request.triggers.len());
     for definition in request.triggers {
         // A missing id is the request's to refuse; an empty one fails the
         // trigger's own check.
         let id = definition.id.clone().unwrap_or_default();
-        let row = definition.trigger(id, group.clone(), now, now);
-        check(&state.container, &state.actions, &row)?;
+        let row = definition.trigger(&org, id, group.clone(), now, now);
+        check(&container, &actions, &row)?;
         rows.push(row);
     }
     // All or none: a taken id fails the insert (`already_exists`) and
-    // rolls the batch back.
+    // rolls the batch back. Its key starts with the organization, no field
+    // of the request: the id is the one named.
     dsql::with_conn(&state.db, async |c| {
-        dsql::begin(c, async |tx| trigger::db::insert(tx, rows.clone()).await).await
+        let insert = async |tx: &mut dsql::Conn| -> Result<usize, Error> {
+            match trigger::db::insert(tx, rows.clone()).await {
+                Err(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                    _,
+                )) => bail!(AlreadyExists, field = "id", "the id is taken"),
+                kept => Ok(kept?),
+            }
+        };
+        dsql::begin(c, insert).await
     })
     .await?;
     Ok((StatusCode::CREATED, Json(CreateResponse { triggers: rows })))
@@ -285,7 +312,7 @@ struct TriggerPath {
 
 #[scope::utoipa(
     get,
-    path = "/v1/triggers/{id}",
+    path = "/api/org/triggers/{id}",
     operation_id = "trigger_get",
     summary = "Read a trigger",
     params(TriggerPath),
@@ -299,13 +326,14 @@ struct TriggerPath {
     tag = "triggers"
 )]
 async fn read(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
 ) -> Result<Json<Trigger>, Error> {
-    scope::require!(session, "com.hashinbox.triggers:read");
+    scope::require!(session, "com.hashinbox.org.triggers:read");
     let found = dsql::with_conn(&state.db, async |c| {
-        trigger::db::get_by_id(c, &path.id).await.optional()
+        trigger::db::get_by_id(c, &org, &path.id).await.optional()
     });
     Ok(Json(
         found
@@ -316,7 +344,7 @@ async fn read(
 
 #[scope::utoipa(
     put,
-    path = "/v1/triggers/{id}",
+    path = "/api/org/triggers/{id}",
     operation_id = "trigger_replace",
     summary = "Replace a trigger",
     description = "Replaces everything but its id and creation time; a body `id` is refused. \
@@ -336,23 +364,25 @@ async fn read(
     tag = "triggers"
 )]
 async fn replace(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
     request: Result<Json<Definition>, JsonRejection>,
 ) -> Result<Json<Trigger>, Error> {
-    scope::require!(session, "com.hashinbox.triggers");
+    scope::require!(session, "com.hashinbox.org.triggers");
     let Json(definition) = request?;
     definition.validate()?;
+    let (container, actions) = (state.containers.get(&org).await?, registry(org.clone()));
     // Its id, creation time and group kept, which never change; `enabled`
     // too when not given: not written, so a pause meanwhile stays.
     let row = dsql::with_conn(&state.db, async |c| {
         let missing = || Error::not_found("no such trigger");
-        let kept = trigger::db::get_by_id(c, &path.id).await.optional()?;
+        let kept = trigger::db::get_by_id(c, &org, &path.id).await.optional()?;
         let kept = kept.ok_or_else(missing)?;
         let enabled = definition.enabled;
-        let row = definition.trigger(path.id, kept.group_id, kept.created_at, now());
-        check(&state.container, &state.actions, &row)?;
+        let row = definition.trigger(&org, path.id, kept.group_id, kept.created_at, now());
+        check(&container, &actions, &row)?;
         let updated = trigger::db::update(c, &row, enabled).await.optional()?;
         Ok::<_, Error>(Trigger {
             enabled: updated.ok_or_else(missing)?,
@@ -364,7 +394,7 @@ async fn replace(
 
 #[scope::utoipa(
     delete,
-    path = "/v1/triggers/{id}",
+    path = "/api/org/triggers/{id}",
     operation_id = "trigger_delete",
     summary = "Delete a trigger and its runs",
     params(TriggerPath),
@@ -378,12 +408,15 @@ async fn replace(
     tag = "triggers"
 )]
 async fn delete(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(session, "com.hashinbox.triggers");
-    let deleted = dsql::with_conn(&state.db, async |c| trigger::db::delete(c, &path.id).await);
+    scope::require!(session, "com.hashinbox.org.triggers");
+    let deleted = dsql::with_conn(&state.db, async |c| {
+        trigger::db::delete(c, &org, &path.id).await
+    });
     ensure!(deleted.await? != 0, NotFound, "no such trigger");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -407,7 +440,7 @@ struct TriggerRun {
 /// One send job of a run.
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 struct RunJob {
-    /// The job id: `GET /v1/jobs/{id}` reads it.
+    /// The job id: `GET /api/org/jobs/{id}` reads it.
     id: String,
     state: JobState,
     /// Why it failed, or why its last attempt is being retried; always
@@ -416,7 +449,7 @@ struct RunJob {
     reason: Option<String>,
 }
 
-/// `GET /v1/triggers/{id}/runs`: a page of runs.
+/// `GET /api/org/triggers/{id}/runs`: a page of runs.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = TriggerRunList)]
 struct RunsResponse {
@@ -430,7 +463,7 @@ struct RunsResponse {
 
 #[scope::utoipa(
     get,
-    path = "/v1/triggers/{id}/runs",
+    path = "/api/org/triggers/{id}/runs",
     operation_id = "trigger_runs_list",
     summary = "List a trigger's latest runs",
     params(TriggerPath, IndexParams),
@@ -444,17 +477,18 @@ struct RunsResponse {
     tag = "triggers"
 )]
 async fn runs(
+    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TriggerPath>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<RunsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.triggers.runs:read");
+    scope::require!(session, "com.hashinbox.org.triggers.runs:read");
     let Query(index) = index?;
     let page = index.page("runs")?;
     let limit = page.limit;
     let runs = dsql::with_conn(&state.db, async |c| {
-        trigger_run::db::find_page(c, &path.id, page).await
+        trigger_run::db::find_page(c, &org, &path.id, page).await
     })
     .await?;
     Ok(Json(RunsResponse {

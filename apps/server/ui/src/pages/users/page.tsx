@@ -8,7 +8,7 @@ import {
   userUpdateOperation,
   usersCreateOperation,
   usersList,
-  type User,
+  type OrgUser,
   type UserRead,
 } from '@hashinbox/client';
 import { api, openapi } from '@/api/client';
@@ -17,14 +17,14 @@ import { Side, SideItem } from '@/_components/side';
 import { Split } from '@/_components/split';
 import { go, useSegments } from '@/route';
 import { AddUser } from './_components/add';
-import { resourcesOf, unpack, type Resources } from './_components/scopes';
+import { inOrg, resourcesOf, type Resources } from './_components/scopes';
 import { ChangeScopes, UserDetail } from './_components/user';
 import { fail } from '@/store/app';
-import { useCan } from '@/store/session';
+import { useCan, useSession } from '@/store/session';
 
-/** Every user, page by page. */
-async function allUsers(): Promise<User[]> {
-  const users: User[] = [];
+/** Every user of the organization, page by page. */
+async function allUsers(): Promise<OrgUser[]> {
+  const users: OrgUser[] = [];
   let cursor: string | undefined;
   do {
     const page = await usersList(api, { limit: 500, ...(cursor !== undefined && { cursor }) });
@@ -35,7 +35,7 @@ async function allUsers(): Promise<User[]> {
 }
 
 /** Green active, red disabled, grey without a dashboard login. */
-function dotOf(user: User): { color: string; label: string } {
+function dotOf(user: OrgUser): { color: string; label: string } {
   if (user.disabled_at != null) return { color: 'error.main', label: 'Disabled' };
   if (!user.login) return { color: 'text.disabled', label: 'No dashboard login' };
   return { color: 'success.main', label: 'Active' };
@@ -43,10 +43,11 @@ function dotOf(user: User): { color: string; label: string } {
 
 /** Every user beside the one open (`users/{id}`); the caller holds `users:read`. */
 export function Users({ me, onMe }: { me: UserRead; onMe: () => void }) {
-  const [users, setUsers] = useState<User[] | null>(null);
+  const [users, setUsers] = useState<OrgUser[] | null>(null);
   const [resources, setResources] = useState<Resources>([]);
   const [, id, sub] = useSegments();
-  const held = unpack(me.user.scopes);
+  const scopes = useSession((s) => s.held);
+  const held = inOrg([...scopes].map(String));
   const creates = useCan(usersCreateOperation);
   const updates = useCan(userUpdateOperation, { id: id ?? '' });
 

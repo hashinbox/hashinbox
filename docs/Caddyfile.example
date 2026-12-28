@@ -1,0 +1,29 @@
+# `hashinbox serve --multitenant hashinbox.com` behind Caddy (design 110):
+# the website and the server's `/api` on the domain itself, an organization's
+# dashboard and API on each subdomain. Only Caddy may reach the server: it
+# believes the X-Org it is sent.
+
+hashinbox.com {
+	# No organization here: a client's own X-Org is dropped.
+	handle /api/* {
+		reverse_proxy server:8080 {
+			header_up -X-Org
+		}
+	}
+	handle {
+		reverse_proxy node:3000
+	}
+}
+
+*.hashinbox.com {
+	# One certificate for every subdomain needs a DNS challenge: a Caddy built
+	# with your DNS provider's plugin, named here with its token.
+	tls {
+		dns cloudflare {env.DNS_API_TOKEN}
+	}
+	# acme.hashinbox.com is organization `acme`, whatever X-Org the client sent.
+	# Labels count from the right: com 0, hashinbox 1, acme 2.
+	reverse_proxy server:8080 {
+		header_up X-Org {labels.2}
+	}
+}

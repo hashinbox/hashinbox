@@ -36,7 +36,7 @@ pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     }]});
     let (status, created) = app
         .api
-        .call(axum::http::Method::POST, "/v1/triggers", Some(body))
+        .call(axum::http::Method::POST, "/api/org/triggers", Some(body))
         .await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
 

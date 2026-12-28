@@ -66,6 +66,8 @@ pub(crate) mod market_quote;
 pub(crate) mod network;
 pub(crate) mod network_asset;
 pub(crate) mod network_index;
+pub(crate) mod organization;
+pub(crate) mod organization_user;
 pub(crate) mod schema;
 pub(crate) mod session;
 pub(crate) mod setting;
@@ -94,6 +96,8 @@ pub(crate) use log::{Log, LogFilter};
 pub(crate) use network::{Index, Network, NetworkName};
 pub(crate) use network_asset::NetworkAsset;
 pub(crate) use network_index::NetworkIndex;
+pub(crate) use organization::Rows;
+pub(crate) use organization_user::OrganizationUser;
 pub(crate) use task::Task;
 
 pub(crate) use session::{Client, Session};

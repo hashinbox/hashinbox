@@ -80,9 +80,9 @@ test("send builds the URL, query and body, sends the bearer, decodes", async () 
   const client = as(user, { fetch }, "https://h.example/");
   assert.deepEqual(await walletsList(client, { limit: 5 }), { wallets: [] });
   assert.equal(await keyRevoke(client, { id: "hip/a b" }), undefined);
-  assert.equal(sent[0].url, "https://h.example/v1/wallets?limit=5");
+  assert.equal(sent[0].url, "https://h.example/api/org/wallets?limit=5");
   assert.equal(sent[0].auth, `Bearer ${user.token}`);
-  assert.equal(sent[1].url, "https://h.example/v1/user/keys/hip%2Fa%20b");
+  assert.equal(sent[1].url, "https://h.example/api/org/keys/hip%2Fa%20b");
   assert.equal(sent[1].method, "DELETE");
 });
 
@@ -156,7 +156,7 @@ test("login sends no bearer: its 401 keeps the session; the caller keeps the new
   assert.equal(sent[1].auth, null);
   assert.deepEqual(JSON.parse(sent[1].body!), { email: "a@b", password: "p" });
   await sessionDelete(client, { all: true });
-  assert.equal(sent[2].url, "/v1/session?all=true");
+  assert.equal(sent[2].url, "/api/session?all=true");
   assert.equal(sent[2].auth, `Bearer ${vectors.user.token}`);
 });
 
@@ -182,7 +182,7 @@ test("a stream yields its events, split across chunks", async () => {
     { event: "missed", data: '{"missed": 2}', id: undefined },
     { event: "message", data: '{"id":0}', id: "7" },
   ]);
-  assert.equal(sent[0].url, "/v1/logs/stream?level=info");
+  assert.equal(sent[0].url, "/api/org/logs/stream?level=info");
 });
 
 /** A 200 `text/event-stream` answer of `text`. */
@@ -206,7 +206,10 @@ test("a stream reads on across windows, resuming after the last id", async () =>
   assert.deepEqual(seen, ["a", "b", "c"]);
   assert.deepEqual(
     sent.map((call) => call.url),
-    ["/v1/logs/stream?level=info", "/v1/logs/stream?level=info&cursor=2"],
+    [
+      "/api/org/logs/stream?level=info",
+      "/api/org/logs/stream?level=info&cursor=2",
+    ],
   );
   assert.equal(stream.cursor, "3");
 });
@@ -244,7 +247,7 @@ test("a failed connect is tried again after a backoff; a 401 ends it", async () 
   );
   assert.deepEqual(seen, ["a"]);
   assert.equal(sent.length, 4);
-  assert.equal(sent[3].url, "/v1/logs/stream?cursor=1");
+  assert.equal(sent[3].url, "/api/org/logs/stream?cursor=1");
 });
 
 test("a timeout, an abort, a network error: each its kind", async () => {

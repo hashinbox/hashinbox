@@ -3,7 +3,7 @@ import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import { useState, type ReactNode, type SubmitEvent } from 'react';
-import { settingUpdate, usersCreate } from '@hashinbox/client';
+import { usersCreate, settingUpdate } from '@hashinbox/client';
 import { ApiError, api } from '@/api/client';
 import { Welcome } from '@/_components/welcome';
 
@@ -14,36 +14,24 @@ function problemOf(error: unknown): string {
 }
 
 /**
- * The first run, two steps: the root user (`POST /v1/users`, no session
+ * The first run, two steps: the root user (`POST /api/org/users`, no session
  * needed while no user exists), then the organization's name (`instance`).
  * `onDone` opens the dashboard.
  */
 export function Setup({
   instance,
-  onSession,
   onInstance,
   onDone,
 }: {
   /** The name the scene shows. */
   instance: string;
-  /** The root's session, from step 1. */
-  onSession: (token: string) => void;
   /** The organization's new name. */
   onInstance: (name: string) => void;
   onDone: () => void;
 }) {
-  const [named, setNamed] = useState(false);
+  const [created, setCreated] = useState(false);
 
-  if (!named)
-    return (
-      <Account
-        instance={instance}
-        onSession={(token) => {
-          onSession(token);
-          setNamed(true);
-        }}
-      />
-    );
+  if (!created) return <Account instance={instance} onCreated={() => setCreated(true)} />;
   return (
     <Organization
       instance={instance}
@@ -91,13 +79,7 @@ function Footer({ problem, disabled }: { problem: string | null; disabled: boole
 }
 
 /** Step 1: the root user, logged in at once. */
-function Account({
-  instance,
-  onSession,
-}: {
-  instance: string;
-  onSession: (token: string) => void;
-}) {
+function Account({ instance, onCreated }: { instance: string; onCreated: () => void }) {
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
@@ -113,10 +95,7 @@ function Account({
     setProblem(null);
     const body = { email: email.trim(), name: name.trim(), password };
     usersCreate(api, { body })
-      .then((created) => {
-        if (created.token) onSession(created.token);
-        else setProblem('The user was created, but no session came back. Log in.');
-      })
+      .then(onCreated)
       .catch((error: unknown) => setProblem(problemOf(error)))
       .finally(() => setBusy(false));
   };
@@ -172,7 +151,7 @@ function Account({
   );
 }
 
-/** Step 2: the organization's name (`PUT /v1/settings/instance`). */
+/** Step 2: the organization's name (`PUT /api/org/settings/instance`). */
 function Organization({
   instance,
   onInstance,

@@ -28,14 +28,14 @@ import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
+  ApiError,
   assetsList,
   jobsListOperation,
   logsListOperation,
   networksList,
   networksListOperation,
   ownUserGet,
-  settingUpdateOperation,
-  Session,
+  organizationGet,
   sessionDelete,
   triggersListOperation,
   usersListOperation,
@@ -102,9 +102,9 @@ const VIEWS: View[] = [
  * The view a state may show: setup on a fresh install, login without a
  * session, never login or setup after.
  */
-function allowed(view: View, root: Root, issuer: string | null): View {
+function allowed(view: View, root: Root, signedIn: boolean): View {
   if (root === 'missing') return 'setup';
-  if (issuer === null) return 'login';
+  if (!signedIn) return 'login';
   return view === 'login' || view === 'setup' ? 'dashboard' : view;
 }
 
@@ -145,9 +145,8 @@ async function allWallets(): Promise<Wallet[]> {
 }
 
 export function Layout() {
-  // Who is logged in: a renewed session (`X-Session`) is the same one.
-  const issuer = useSession((s) => s.session?.issuer ?? null);
   const me = useSession((s) => s.me);
+  const signedIn = !!me;
   const ended = useSession((s) => s.ended);
   const root = useApp((s) => s.root);
   const name = useApp((s) => s.name);
@@ -160,7 +159,7 @@ export function Layout() {
   const [tagged, setTagged] = useState(0);
   const [explorers, setExplorers] = useState<Map<string, Explorer>>(new Map());
 
-  /** Forgets this tab's session; the login page follows. */
+  /** Forgets the user; the login page follows. */
   const signOut = useCallback(() => useSession.getState().logout(), []);
 
   /** Logs out: this session, or (`everywhere`) every one the user issued. */
@@ -181,37 +180,48 @@ export function Layout() {
 
   // The very first call: a fresh install shows the setup page instead.
   useEffect(() => {
-    versionGet(api)
-      .then((version) => {
-        const instance = version.settings.instance;
+    const read = () => Promise.all([versionGet(api), organizationGet(api)]);
+    // Both are public: a 401 refused an old cookie, and emptied it.
+    read()
+      .catch((error: unknown) => {
+        if (ApiError.wrap(error).status !== 401) throw error;
+        return read();
+      })
+      .then(([version, org]) => {
+        const instance = org.settings.instance;
         useApp.setState({
+          org,
           root: version.missing_root ? 'missing' : 'present',
           ...(typeof instance === 'string' && instance && { name: instance }),
         });
       })
       .catch((error: unknown) => {
-        useApp.setState({ root: 'present' });
-        fail(error);
+        const lost = ApiError.wrap(error).status === 404;
+        useApp.setState({ root: lost ? 'lost' : 'present' });
+        if (!lost) fail(error);
       });
   }, []);
 
-  // The logged-in user, read with this tab's session.
+  // The logged-in user, if the browser holds a session: read once, and
+  // again after a login or a change (`meRead`).
   useEffect(() => {
-    if (issuer === null || root !== 'present') return;
+    if (root !== 'present') return;
     let live = true;
     ownUserGet(api)
       .then((read) => {
-        if (live) useSession.getState().setMe(read);
+        if (live) useSession.getState().setMe(read, useApp.getState().org);
       })
       .catch((error: unknown) => {
-        if (live) fail(error);
+        if (!live) return;
+        if (useSession.getState().me === undefined) signOut();
+        fail(error);
       });
     return () => {
       live = false;
     };
-  }, [issuer, root, meRead]);
+  }, [root, meRead, signOut]);
 
-  const open = root === 'present' && issuer !== null && me !== null;
+  const open = root === 'present' && signedIn;
   const may: Record<View, boolean> = {
     dashboard: true,
     wallets: useCan(READS.wallets),
@@ -226,7 +236,6 @@ export function Layout() {
     login: true,
     setup: true,
   };
-  const recovers = useCan(settingUpdateOperation);
   const networks = may.networks;
   const listsWallets = may.wallets;
 
@@ -268,7 +277,7 @@ export function Layout() {
     return () => {
       live = false;
     };
-  }, [open, issuer, view, tagged, listsWallets, networks]);
+  }, [open, view, tagged, listsWallets, networks]);
 
   useEffect(() => {
     const navigate = () => setView(linked());
@@ -279,23 +288,15 @@ export function Layout() {
   // Each state shows only the views it may: setup, login, or the dashboard.
   // A view the session may not read: the dashboard instead.
   const permitted = may[view];
+  const known = root === 'missing' || (root === 'present' && me !== undefined);
   useEffect(() => {
-    if (root === 'unknown') return;
-    const allowedView = allowed(view, root, issuer);
+    if (!known) return;
+    const allowedView = allowed(view, root, signedIn);
     const want = allowedView === view && !permitted ? 'dashboard' : allowedView;
     if (want !== view) go([want], true);
-  }, [root, issuer, view, permitted]);
+  }, [known, root, signedIn, view, permitted]);
 
-  /** A new session for this tab: kept, and used from the next call on. */
-  const keep = useCallback((value: string) => {
-    useSession.getState().setSession(Session.parse(value));
-  }, []);
-
-  /** A session from the login page: the dashboard opens. */
-  const signIn = (value: string) => {
-    keep(value);
-    go(['dashboard']);
-  };
+  const readMe = () => setMeRead((n) => n + 1);
 
   // Added, or watched in more assets: replaces the listed one with the same id.
   const added = (wallet: Wallet) => {
@@ -336,18 +337,23 @@ export function Layout() {
         ].filter((v) => may[v.view])
       : []),
   ];
-  const known = root !== 'unknown';
-  const shown = allowed(view, root, issuer);
+  const shown = allowed(view, root, signedIn);
 
-  // Logged out: no bar and no menu, only the login or setup page.
-  const chrome = root === 'present' && issuer !== null;
-
+  if (root === 'lost')
+    return (
+      <Box component="main" sx={{ display: 'grid', placeContent: 'center', minHeight: '100dvh' }}>
+        <Typography variant="h5" component="h1">
+          404 · Not found
+        </Typography>
+      </Box>
+    );
   if (!known) return null;
 
   return (
     // The page is at least the screen's height; `main` fills what the bar leaves.
     <Box sx={{ display: 'flex', flexDirection: 'column', minHeight: '100dvh' }}>
-      {chrome && (
+      {/* Logged out: no bar and no menu, only the login or setup page. */}
+      {open && (
         <AppBar>
           <Toolbar sx={{ gap: wide ? 4 : 1, flexWrap: 'wrap', minHeight: 60 }}>
             {!wide && views.length > 0 && (
@@ -385,26 +391,24 @@ export function Layout() {
               </Tabs>
             )}
             <Box sx={{ flexGrow: 1 }} />
-            {open && (
-              <Link
-                href="/user"
-                underline="none"
-                color="text.primary"
-                aria-label={me.user.name || me.user.email}
-                onClick={(e) => {
-                  e.preventDefault();
-                  go(['user']);
-                }}
-                sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
-              >
-                <Avatar sx={{ width: 28, height: 28, fontSize: 12 }}>{initials(me.user)}</Avatar>
-                {wide && <Typography sx={{ fontSize: 14 }}>{me.user.name}</Typography>}
-              </Link>
-            )}
+            <Link
+              href="/user"
+              underline="none"
+              color="text.primary"
+              aria-label={me.user.name || me.user.email}
+              onClick={(e) => {
+                e.preventDefault();
+                go(['user']);
+              }}
+              sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
+            >
+              <Avatar sx={{ width: 28, height: 28, fontSize: 12 }}>{initials(me.user)}</Avatar>
+              {wide && <Typography sx={{ fontSize: 14 }}>{me.user.name}</Typography>}
+            </Link>
           </Toolbar>
         </AppBar>
       )}
-      {chrome && (
+      {open && (
         <Drawer
           anchor="left"
           open={menu && !wide}
@@ -458,7 +462,7 @@ export function Layout() {
       {open && (
         <Explorers.Provider value={explorers}>
           <Box component="main" sx={{ flexGrow: 1, display: 'flex', flexDirection: 'column' }}>
-            {view === 'dashboard' && <Dashboard banner={recovers && <RecoveryBanner />} />}
+            {view === 'dashboard' && <Dashboard banner={!me.user.recovery && <RecoveryBanner />} />}
             {view === 'wallets' && may.wallets && (
               <Wallets
                 wallets={wallets}
@@ -475,15 +479,9 @@ export function Layout() {
             {view === 'markets' && may.markets && <Markets />}
             {view === 'jobs' && may.jobs && <Jobs />}
             {view === 'logs' && may.logs && <Logs />}
-            {view === 'users' && may.users && (
-              <Users me={me} onMe={() => setMeRead((n) => n + 1)} />
-            )}
+            {view === 'users' && may.users && <Users me={me} onMe={readMe} />}
             {view === 'user' && (
-              <Me
-                me={me}
-                onMe={() => setMeRead((n) => n + 1)}
-                own={{ onLogout: logout, onSignedOut: signOut, onSession: keep }}
-              />
+              <Me me={me} onMe={readMe} own={{ onLogout: logout, onSignedOut: signOut }} />
             )}
             {view === 'docs' && <Docs secured />}
           </Box>
@@ -493,7 +491,6 @@ export function Layout() {
       {shown === 'setup' && (
         <Setup
           instance={name}
-          onSession={keep}
           onInstance={(instance) => useApp.setState({ name: instance })}
           onDone={() => {
             useApp.setState({ root: 'present' });
@@ -501,7 +498,7 @@ export function Layout() {
           }}
         />
       )}
-      {shown === 'login' && <Login instance={name} onSession={signIn} />}
+      {shown === 'login' && <Login instance={name} onSession={readMe} />}
       {shown !== 'login' && <TotpDialog />}
 
       <Toast message={toast} onClose={() => useApp.setState({ toast: null })} />

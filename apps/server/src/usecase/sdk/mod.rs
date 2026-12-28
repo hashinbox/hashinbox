@@ -11,26 +11,51 @@ pub(crate) mod transaction_indexes;
 
 use std::sync::Arc;
 
-use crate::{db::Db, models::market_candle_1h::MarketCandles1hExchangeAssetMapCached};
+use crate::{
+    db::Db,
+    models::{market_candle_1h::MarketCandles1hExchangeAssetMapCached, organization::OrgId},
+};
 
-/// Every `base` store over the one database, the legs it keeps valued
-/// by `candles` (the market job's, in memory). Clones share the pool.
+/// Every `base` store of one organization over the one database: its rows
+/// alone. The SDK asks by network, never by organization. The legs kept are
+/// valued by `candles` (the market job's, in memory). Clones share the pool.
 #[derive(Clone)]
 pub(crate) struct Stores {
     db: Db,
+    org: OrgId,
     candles: MarketCandles1hExchangeAssetMapCached,
 }
 
 impl Stores {
-    /// Every store on `db`, valuing by `candles`.
-    pub(crate) const fn new(db: Db, candles: MarketCandles1hExchangeAssetMapCached) -> Self {
-        Self { db, candles }
+    /// Every store of `org` on `db`, valuing by `candles`.
+    pub(crate) const fn new(
+        db: Db,
+        org: OrgId,
+        candles: MarketCandles1hExchangeAssetMapCached,
+    ) -> Self {
+        Self { db, org, candles }
     }
 
-    /// Every store on `db`, valuing by `candles`, as the services take
+    /// Its pool: a test keeps a wallet on it before the wallet's first index.
+    #[cfg(test)]
+    pub(crate) const fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Whose rows it reads and writes.
+    #[cfg(test)]
+    pub(crate) const fn org(&self) -> &OrgId {
+        &self.org
+    }
+
+    /// Every store of `org` on `db`, valuing by `candles`, as the services take
     /// them.
-    pub(crate) fn storage(db: Db, candles: MarketCandles1hExchangeAssetMapCached) -> base::Storage {
-        let stores = Arc::new(Self::new(db, candles));
+    pub(crate) fn storage(
+        db: Db,
+        org: OrgId,
+        candles: MarketCandles1hExchangeAssetMapCached,
+    ) -> base::Storage {
+        let stores = Arc::new(Self::new(db, org, candles));
         base::Storage {
             blocks: stores.clone(),
             indexes: stores.clone(),

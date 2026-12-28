@@ -18,6 +18,7 @@ use super::{
     block::BlockId,
     id::typed_id,
     leg,
+    organization::{OrgId, Rows, rows_of},
     schema::{self, transaction_with_legs, transactions},
     wallet_index,
 };
@@ -284,13 +285,14 @@ pub(crate) mod db {
     /// does not decode or the write fails.
     pub(crate) async fn insert_pending(
         conn: &mut Conn,
+        org: &OrgId,
         transaction: &mut Transaction,
         at: i64,
     ) -> error::Result<()> {
         dsql::begin(conn, async |conn| {
             transaction.broadcasted_at.get_or_insert(at);
             let added = diesel::insert_into(transactions::table)
-                .values(&*transaction)
+                .values((transactions::org_id.eq(org), &*transaction))
                 .on_conflict_do_nothing()
                 .execute(conn)
                 .await?;
@@ -306,7 +308,7 @@ pub(crate) mod db {
                     .or_insert_with(Decimal::zero) += leg.signed()?;
             }
             let ours: BTreeMap<String, wallet_index::db::Spending> =
-                wallet_index::db::find_spending(conn, takes.keys().collect())
+                wallet_index::db::find_spending(conn, org, takes.keys().collect())
                     .await?
                     .into_iter()
                     .map(|index| (index.id.clone(), index))
@@ -320,7 +322,7 @@ pub(crate) mod db {
             // A counterparty this server does not index leaves no leg.
             let ours = ours.into_keys().collect();
             transaction.keep(&ours);
-            leg::db::insert(conn, transaction.legs.clone()).await?;
+            leg::db::insert(conn, org, transaction.legs.clone()).await?;
             Ok(())
         })
         .await
@@ -351,13 +353,14 @@ pub(crate) mod db {
     /// When a value is out of range or the write fails.
     pub(crate) async fn update_mined(
         conn: &mut Conn,
+        org: &OrgId,
         id: impl AsRef<str>,
         position: u64,
         reverted: bool,
     ) -> error::Result<()> {
         diesel::update(
             transactions::table
-                .find(id.as_ref())
+                .find((org, id.as_ref()))
                 .filter(transactions::block.is_null()),
         )
         .set((
@@ -376,15 +379,19 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) async fn upsert(conn: &mut Conn, transaction: &Transaction) -> error::Result<()> {
+    pub(crate) async fn upsert(
+        conn: &mut Conn,
+        org: &OrgId,
+        transaction: &Transaction,
+    ) -> error::Result<()> {
         error::ensure!(
             transaction.block.is_some() && transaction.position.is_some(),
             Internal,
             "a mined transaction has no block"
         );
         diesel::insert_into(transactions::table)
-            .values(transaction)
-            .on_conflict(transactions::id)
+            .values((transactions::org_id.eq(org), transaction))
+            .on_conflict((transactions::org_id, transactions::id))
             .do_update()
             .set(transaction)
             .execute(conn)
@@ -392,10 +399,11 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// `network`'s transactions mined at or above `from`.
+    /// `$org`'s transactions of `$network` mined at or above `$from`.
     macro_rules! mined_from {
-        ($network:expr, $from:expr) => {
+        ($org:expr, $network:expr, $from:expr) => {
             transactions::table
+                .filter(transactions::org_id.eq($org))
                 .filter(transactions::chain.eq($network.chain.as_str()))
                 .filter(transactions::network.eq(&$network.name))
                 .filter(transactions::position.ge($from))
@@ -408,12 +416,15 @@ pub(crate) mod db {
     /// the new fork is read. How many.
     pub(crate) async fn delete_unbroadcast_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::delete(mined_from!(network, from).filter(transactions::broadcasted_at.is_null()))
-            .execute(conn)
-            .await
+        diesel::delete(
+            mined_from!(org, network, from).filter(transactions::broadcasted_at.is_null()),
+        )
+        .execute(conn)
+        .await
     }
 
     /// Sets `network`'s transactions mined at or above `from` pending (no
@@ -422,10 +433,11 @@ pub(crate) mod db {
     /// they may land in the new fork. How many.
     pub(crate) async fn update_pending_from(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::update(mined_from!(network, from))
+        diesel::update(mined_from!(org, network, from))
             .set((
                 transactions::block.eq(None::<String>),
                 transactions::position.eq(None::<i64>),
@@ -437,17 +449,43 @@ pub(crate) mod db {
             .await
     }
 
-    /// Transaction `id` with its kept legs; not found unless kept.
-    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<Transaction> {
+    /// A `transaction_with_legs` row as a [`Transaction`]: all but `org_id`.
+    macro_rules! shown {
+        () => {{
+            use transaction_with_legs as t;
+            (
+                t::id,
+                t::block,
+                t::chain,
+                t::network,
+                t::txid,
+                t::order,
+                t::state,
+                t::reason,
+                t::bytes,
+                t::broadcasted_at,
+                t::position,
+                t::legs,
+            )
+        }};
+    }
+
+    /// Transaction `id` of `org` with its kept legs; not found unless kept.
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> QueryResult<Transaction> {
         transaction_with_legs::table
-            .find(id.as_ref())
+            .find((org, id.as_ref()))
+            .select(shown!())
             .get_result(conn)
             .await
     }
 
-    /// Of every network: how many transactions are kept mined, how many
-    /// of those reverted, and how many are pending.
-    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64, i64)> {
+    /// Of the transactions of every network `rows` takes: how many are kept mined, how
+    /// many of those reverted, and how many are pending.
+    pub(crate) async fn count(conn: &mut Conn, rows: &Rows) -> QueryResult<(i64, i64, i64)> {
         use diesel::{
             dsl::{case_when, count, sum},
             sql_types::Integer,
@@ -457,7 +495,8 @@ pub(crate) mod db {
         let reverted = transactions::block
             .is_not_null()
             .and(transactions::state.eq(2));
-        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = transactions::table
+        let read = rows_of!(transactions::table, transactions::org_id, rows);
+        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = read
             .select((
                 count(transactions::block),
                 sum(case_when(reverted, one())),
@@ -468,13 +507,21 @@ pub(crate) mod db {
         Ok((mined, reverted.unwrap_or(0), pending.unwrap_or(0)))
     }
 
-    /// How many kept transactions of every network are mined in blocks
-    /// stamped in each hour from `since` (Unix seconds) on, as
-    /// (hour, count); hour 0 starts at `since`.
-    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many kept transactions of every network `rows` takes
+    /// ([`count`]) are mined in blocks stamped in each hour from `since`
+    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(
+        conn: &mut Conn,
+        rows: &Rows,
+        since: i64,
+    ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
-        transactions::table
-            .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
+        let read = transactions::table
+            .inner_join(
+                block::table.on(block::org_id
+                    .eq(transactions::org_id)
+                    .and(block::id.nullable().eq(transactions::block))),
+            )
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
             .select((
@@ -482,16 +529,16 @@ pub(crate) mod db {
                     .bind::<BigInt, _>(since)
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
-            ))
-            .load(conn)
-            .await
+            ));
+        rows_of!(read, transactions::org_id, rows).load(conn).await
     }
 
-    /// At most `page.limit` transactions of `network`, pending or mined,
-    /// with their legs, newest first: pending by `broadcasted_at`,
+    /// At most `page.limit` transactions of `org` on `network`, pending or
+    /// mined, each with its legs, newest first: pending by `broadcasted_at`,
     /// then mined by (position, `order`); after `page.after` when given.
     pub(crate) async fn find_page(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -505,6 +552,7 @@ pub(crate) mod db {
         let in_block = coalesce(t::order, 0_i64);
         let broadcast = coalesce(t::broadcasted_at, 0_i64);
         let mut query = t::table
+            .filter(t::org_id.eq(org))
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
             .order((
@@ -521,14 +569,15 @@ pub(crate) mod db {
             let rest = in_block.lt(order).or(in_block.eq(order).and(rest));
             query = query.filter(mined.lt(position).or(mined.eq(position).and(rest)));
         }
-        query.load(conn).await
+        query.select(shown!()).load(conn).await
     }
 
-    /// At most `page.limit` pending transactions of `network` (its mempool),
-    /// with their legs, oldest broadcast first; after `page.after` when
-    /// given.
+    /// At most `page.limit` pending transactions of `org` on `network` (its
+    /// mempool), each with its legs, oldest broadcast first; after
+    /// `page.after` when given.
     pub(crate) async fn find_pending_page(
         conn: &mut Conn,
+        org: &OrgId,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -541,6 +590,7 @@ pub(crate) mod db {
 
         let broadcast = coalesce(t::broadcasted_at, 0_i64);
         let mut query = t::table
+            .filter(t::org_id.eq(org))
             .filter(t::chain.eq(network.chain.as_str()))
             .filter(t::network.eq(&network.name))
             .filter(t::block.is_null())
@@ -550,13 +600,14 @@ pub(crate) mod db {
         if let Some(txid) = txid {
             query = query.filter(dsql::after((broadcast, t::txid), (broadcasted_at, txid)));
         }
-        query.load(conn).await
+        query.select(shown!()).load(conn).await
     }
 
-    /// At most `page.limit` transactions of block `block` (an id), with
-    /// their legs, in block order; after `page.after` when given.
+    /// At most `page.limit` transactions of block `block` (an id) of `org`,
+    /// each with its legs, in block order; after `page.after` when given.
     pub(crate) async fn find_by_block_page(
         conn: &mut Conn,
+        org: &OrgId,
         block: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -567,6 +618,7 @@ pub(crate) mod db {
 
         let in_block = coalesce(t::order, 0_i64);
         let mut query = t::table
+            .filter(t::org_id.eq(org))
             .filter(t::block.eq(block.as_ref()))
             .order((in_block, t::txid))
             .limit(page.limit)
@@ -574,27 +626,31 @@ pub(crate) mod db {
         if let Some(txid) = txid {
             query = query.filter(dsql::after((in_block, t::txid), (order, txid)));
         }
-        query.load(conn).await
+        query.select(shown!()).load(conn).await
     }
 
     /// The pending transactions `sender` pays from (a leg of it spent,
     /// burned or a fee), with their legs.
     pub(crate) async fn find_sent_by(
         conn: &mut Conn,
+        org: &OrgId,
         sender: &base::Address,
     ) -> QueryResult<Vec<Transaction>> {
         use schema::leg;
         use transaction_with_legs as t;
 
         let pays = leg::table
+            .filter(leg::org_id.eq(t::org_id))
             .filter(leg::transaction.eq(t::id.nullable()))
             .filter(leg::address.eq(&sender.value))
             .filter(leg::kind.eq_any([1, 2, 4]));
         t::table
+            .filter(t::org_id.eq(org))
             .filter(t::chain.eq(sender.network.chain.as_str()))
             .filter(t::network.eq(&sender.network.name))
             .filter(t::block.is_null())
             .filter(diesel::dsl::exists(pays))
+            .select(shown!())
             .load(conn)
             .await
     }
@@ -604,11 +660,13 @@ pub(crate) mod db {
     /// is kept. The ids it deleted.
     pub(crate) async fn delete_pending(
         conn: &mut Conn,
+        org: &OrgId,
         ids: &[impl AsRef<str>],
     ) -> QueryResult<Vec<String>> {
         let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
         diesel::delete(
             transactions::table
+                .filter(transactions::org_id.eq(org))
                 .filter(transactions::id.eq_any(ids))
                 .filter(transactions::block.is_null()),
         )
@@ -622,9 +680,11 @@ pub(crate) mod db {
     /// in its gap is never read.
     pub(crate) async fn find_sent(
         conn: &mut Conn,
+        org: &OrgId,
         index: impl AsRef<str>,
     ) -> QueryResult<Vec<String>> {
         schema::leg::table
+            .filter(schema::leg::org_id.eq(org))
             .filter(schema::leg::wallet_index_id.eq(index.as_ref()))
             .filter(schema::leg::block.is_null())
             .filter(schema::leg::kind.eq_any([1, 2, 4]))

@@ -31,7 +31,7 @@ export interface Heard {
   data: unknown;
 }
 
-/** A filter of `/v1/logs` and its stream, as query text: `level`, `job_id`, `before`… */
+/** A filter of `/api/org/logs` and its stream, as query text: `level`, `job_id`, `before`… */
 export type Query = Record<string, string>;
 
 /** Where entries come from: a page of them, the live stream, the events kept, their templates. */
