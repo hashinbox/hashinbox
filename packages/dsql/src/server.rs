@@ -67,6 +67,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// dropped, it is stopped.
 pub(crate) struct Server {
     folder: PathBuf,
+    /// As given: its port, and what `database` is made from again as it starts.
+    url: Url,
     /// How to connect to it: the URL's, completed as it starts.
     database: Config,
     /// Made only with the folder's lock, and dropped before it: dropping a
@@ -88,6 +90,7 @@ impl Server {
         Ok(Some(Self {
             // Absolute: Postgres' programs do not run in this directory.
             folder: std::path::absolute(folder).wrap(Kind::InvalidArgument)?,
+            url: url.clone(),
             database: url.config()?,
             running: None,
         }))
@@ -243,8 +246,8 @@ impl Server {
             // `true` deletes the data when dropped.
             temporary: false,
             host: HOST.to_owned(),
-            // 0: any free one.
-            port: self.database.get_ports().first().copied().unwrap_or(0),
+            // 0: any free one (`tokio_postgres` fills 5432 on an omitted port).
+            port: self.url.port().unwrap_or(0),
             username: BOOTSTRAP_SUPERUSER.to_owned(),
             timeout: Some(TIMEOUT),
             configuration: [
@@ -266,10 +269,9 @@ impl Server {
             sql: String,
         }
 
+        // Made again on the port it started on: `Config::port` only adds one.
+        self.database = self.url.with_port(settings.port)?.config()?;
         let database = &mut self.database;
-        if database.get_ports().is_empty() {
-            database.port(settings.port);
-        }
         if database.get_password().is_none() {
             database.password(&settings.password);
         }
@@ -320,5 +322,22 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_port_asks_embedded_postgres_for_a_free_port() {
+        for (port, expected) in [("", 0), (":0", 0), (":5432", 5432)] {
+            let given = format!("postgres://localhost{port}/d?embedded=.data/pg");
+            let server = Server::from_url(&Url::parse(&given).unwrap())
+                .unwrap()
+                .unwrap();
+            let settings = server.settings(PathBuf::new()).unwrap();
+            assert_eq!(settings.port, expected, "{given}");
+        }
     }
 }

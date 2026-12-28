@@ -35,6 +35,7 @@ async fn a_folders_postgres_keeps_its_data_and_is_run_by_one_process() {
     assert_eq!(setting(&pool, "fsync").await, "on");
     assert_eq!(setting(&pool, "listen_addresses").await, "localhost");
     assert_eq!(setting(&pool, "is_superuser").await, "off");
+    assert_ne!(setting(&pool, "port").await, "5432");
     let mut conn = pool.conn().await.expect("a connection");
     conn.batch_execute("CREATE TABLE kept (id BIGINT); INSERT INTO kept VALUES (1)")
         .await

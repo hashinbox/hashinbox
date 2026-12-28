@@ -65,6 +65,18 @@ impl Url {
         url.as_str().parse().wrap(error::Kind::InvalidArgument)
     }
 
+    /// This URL with `port` replacing any port it carried.
+    ///
+    /// # Errors
+    ///
+    /// Invalid when the URL cannot take a port.
+    pub(crate) fn with_port(&self, port: u16) -> error::Result<Self> {
+        let mut url = self.0.clone();
+        url.set_port(Some(port))
+            .map_err(|()| error::Error::invalid_argument("database URL cannot take a port"))?;
+        Ok(Self(url))
+    }
+
     /// `embedded`: the folder of the Postgres the pool runs; `None`: it runs
     /// none.
     ///
@@ -220,5 +232,22 @@ mod tests {
     fn a_shown_url_has_no_password() {
         let url = Url::parse("postgres://u:secret@h/d?password=secret").unwrap();
         assert_eq!(format!("{url} {url:?}"), "postgres://h/d postgres://h/d");
+    }
+
+    #[test]
+    fn with_port_replaces_the_urls_port() {
+        for given in [
+            "postgres://u:p@localhost/d?options=-c%20a%3Db&embedded=.data/pg",
+            "postgres://u:p@localhost:5432/d?options=-c%20a%3Db&embedded=.data/pg",
+        ] {
+            let config = Url::parse(given)
+                .unwrap()
+                .with_port(41_234)
+                .unwrap()
+                .config()
+                .unwrap();
+            assert_eq!(config.get_ports(), &[41_234], "{given}");
+            assert_eq!(config.get_options(), Some("-c a=b"), "{given}");
+        }
     }
 }
