@@ -108,6 +108,14 @@ async fn call(
     )
 }
 
+/// The scripted network in a list of networks, the networks route's or
+/// `/health`'s: the built-in `bitcoin/mainnet` is listed before it.
+fn scripted(listed: &Value) -> &Value {
+    let networks = listed["networks"].as_array().expect("networks");
+    let regtest = |one: &&Value| one["network"] == "regtest" || one["network"]["name"] == "regtest";
+    networks.iter().find(regtest).expect("the scripted network")
+}
+
 /// Block 0, paying `amount` atomic units to `to`.
 fn paid(to: &str, amount: u64) -> Blocks {
     let transaction = Transaction {
@@ -323,7 +331,7 @@ async fn wallets_balance_legs_and_sends() {
     assert_eq!(assets["assets"][0]["metadata"]["decimals"], 8);
     let (status, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(status, StatusCode::OK);
-    let network = &networks["networks"][0];
+    let network = scripted(&networks);
     assert_eq!(network["endpoints"], json!([]));
     assert_eq!(
         (&network["index"]["tip"], &network["tip"]["live"]),
@@ -386,7 +394,7 @@ async fn wallets_balance_legs_and_sends() {
         .unwrap();
     let (status, health) = call(&router, Method::GET, "/health", None).await;
     assert_eq!((status, &health["ready"]), (StatusCode::OK, &json!(true)));
-    assert_eq!(health["networks"][0]["indexing"]["tip"], 5, "{health}");
+    assert_eq!(scripted(&health)["indexing"]["tip"], 5, "{health}");
 
     let stored = json!([
         "http://a.invalid/",
@@ -418,7 +426,7 @@ async fn wallets_balance_legs_and_sends() {
         (StatusCode::OK, stored.clone())
     );
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
-    assert_eq!(urls(&networks["networks"][0]["endpoints"]), stored);
+    assert_eq!(urls(&scripted(&networks)["endpoints"]), stored);
     let (status, _) = call(&router, Method::DELETE, &format!("{endpoints}/99"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -544,13 +552,13 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
     assert_eq!(status, StatusCode::OK);
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(
-        networks["networks"][0]["routes"],
+        scripted(&networks)["routes"],
         json!([]),
         "removing a node removes its routes"
     );
     assert_eq!(ask("m").await, 0);
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
-    let state = &networks["networks"][0]["endpoints"][0];
+    let state = &scripted(&networks)["endpoints"][0];
     assert!(
         state["stats"]["calls"].as_u64() > Some(1),
         "kept across edits: {state}"
@@ -614,9 +622,9 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
         .await
         .unwrap();
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
-    assert_eq!(networks["networks"][0]["max_depth"], 30);
+    assert_eq!(scripted(&networks)["max_depth"], 30);
     // No node told a tip yet, and none is stored: the list asks no node.
-    assert_eq!(networks["networks"][0]["tip"]["live"], Value::Null);
+    assert_eq!(scripted(&networks)["tip"]["live"], Value::Null);
 
     let uri = "/api/org/wallets/bitcoin.regtest.alice";
     let native = format!("{uri}/indexes/native");
@@ -916,15 +924,12 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{health}");
     assert_eq!(health["ready"], json!(false));
     // Failed before its first tip: no row written yet, only why.
-    let indexing = &health["networks"][0]["indexing"];
+    let indexing = &scripted(&health)["indexing"];
     assert_eq!(indexing["tip"], Value::Null, "{health}");
     assert_eq!(indexing["job_reason"], json!(reason), "{health}");
     let (status, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        networks["networks"][0]["index"]["job_reason"],
-        json!(reason)
-    );
+    assert_eq!(scripted(&networks)["index"]["job_reason"], json!(reason));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1429,9 +1434,9 @@ async fn a_node_is_disabled_and_enabled_and_a_network_with_none_idles() {
         assert_eq!(status, StatusCode::OK);
     }
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
-    assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
+    assert_eq!(enabled(scripted(&networks)), 0, "{networks}");
     let (_, health) = call(&router, Method::GET, "/health", None).await;
-    assert_eq!(health["networks"][0]["enabled_endpoints"], 0, "{health}");
+    assert_eq!(scripted(&health)["enabled_endpoints"], 0, "{health}");
 
     let target = Target {
         org: OrgId::default_org(),
@@ -1697,7 +1702,7 @@ async fn the_last_node_disabled_by_its_guard_idles_the_index_job() {
         .unwrap();
     assert!(transport.has_no_node(), "the next load leaves it out");
     let (_, networks) = call(&router, Method::GET, "/api/org/networks", None).await;
-    assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
+    assert_eq!(enabled(scripted(&networks)), 0, "{networks}");
 }
 
 /// How many of `network`'s nodes, as the API lists it, are enabled.

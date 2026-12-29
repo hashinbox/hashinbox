@@ -1002,8 +1002,10 @@ SELECT
     (SELECT COUNT(*) FROM "trigger" t WHERE t.org_id = o.id) AS triggers
 FROM organization o;
 
--- The networks a new database starts with (in the same write as the schema
--- above): their facts, assets and public endpoints.
+-- The networks every organization starts with, made as its row is inserted:
+-- their facts, assets and public endpoints. Whoever inserts the row needs no
+-- right on these tables and makes nothing but these rows: the function runs
+-- as its owner, on this schema's tables alone (its `search_path`, below).
 -- Edit the rows to add, tune or disable a network; `settings` holds a
 -- chain's own knobs (empty: every default). Ethereum fetches 10 blocks a
 -- step (`batch`), which public nodes serve without rate-limiting. Ethereum
@@ -1015,96 +1017,124 @@ FROM organization o;
 -- finalizes within a few blocks), BEP-20 stablecoins at 18 decimals. Tron
 -- reads no balance: it reads every block from a watch's start (no
 -- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
--- block), 10 blocks a step (two requests each).
+-- block), 10 blocks a step (two requests each). Bitcoin reads no balance
+-- either: every block from a watch's start, confirmed 5 below the tip (6
+-- deep), one block a step (with its inputs' coins a block is about 14 MB).
+CREATE FUNCTION organization_networks_made() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+AS $$
+BEGIN
+    INSERT INTO network (org_id, chain, network, chain_id, testnet, enabled, block_time_ms,
+        confirmations, max_depth, explorer_address, explorer_transaction, settings)
+    VALUES
+        (NEW.id, 'ethereum', 'sepolia', '11155111', TRUE, TRUE, 12000, 64, NULL,
+            'https://sepolia.etherscan.io/address/{address}',
+            'https://sepolia.etherscan.io/tx/{tx}', '{"batch": 10}'),
+        (NEW.id, 'ethereum', 'mainnet', '1', FALSE, TRUE, 12000, 64, NULL,
+            'https://etherscan.io/address/{address}',
+            'https://etherscan.io/tx/{tx}', '{"batch": 10}'),
+        (NEW.id, 'bnb', 'testnet', '97', TRUE, TRUE, 450, 15, NULL,
+            'https://testnet.bscscan.com/address/{address}',
+            'https://testnet.bscscan.com/tx/{tx}', '{"batch": 10}'),
+        (NEW.id, 'bnb', 'mainnet', '56', FALSE, TRUE, 450, 15, NULL,
+            'https://bscscan.com/address/{address}',
+            'https://bscscan.com/tx/{tx}', '{"batch": 10}'),
+        (NEW.id, 'solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', TRUE, TRUE, 400, 32, NULL,
+            'https://explorer.solana.com/address/{address}?cluster=devnet',
+            'https://explorer.solana.com/tx/{tx}?cluster=devnet', '{"read_depth": 150}'),
+        (NEW.id, 'solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', FALSE, TRUE, 400, 32, NULL,
+            'https://explorer.solana.com/address/{address}',
+            'https://explorer.solana.com/tx/{tx}', '{}'),
+        (NEW.id, 'tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
+            TRUE, TRUE, 3000, 19, NULL,
+            'https://nile.tronscan.org/#/address/{address}',
+            'https://nile.tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
+        (NEW.id, 'tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
+            FALSE, TRUE, 3000, 19, NULL,
+            'https://tronscan.org/#/address/{address}',
+            'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
+        (NEW.id, 'bitcoin', 'mainnet', NULL, FALSE, TRUE, 600000, 5, NULL,
+            'https://mempool.space/address/{address}',
+            'https://mempool.space/tx/{tx}', '{"batch": 1}');
+
+    -- Circle's USDC (test USDC on the test networks), Tether's USDT; on BNB
+    -- testnet, the BNB Chain faucet's USDT and USDC; on Nile, its test USDT. No
+    -- USDC on Tron: Circle stopped minting it there in 2024 and ended its support.
+    INSERT INTO network_asset (org_id, chain, network, asset, kind, contract, ticker, decimals,
+        display_decimals)
+    VALUES
+        (NEW.id, 'ethereum', 'sepolia', 'native', 'native', NULL, 'ETH', 18, 12),
+        (NEW.id, 'ethereum', 'sepolia', '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'contract',
+            '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'USDC', 6, 2),
+        (NEW.id, 'ethereum', 'mainnet', 'native', 'native', NULL, 'ETH', 18, 12),
+        (NEW.id, 'ethereum', 'mainnet', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'contract',
+            '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'USDC', 6, 2),
+        (NEW.id, 'ethereum', 'mainnet', '0xdac17f958d2ee523a2206206994597c13d831ec7', 'contract',
+            '0xdac17f958d2ee523a2206206994597c13d831ec7', 'USDT', 6, 2),
+        (NEW.id, 'bnb', 'testnet', 'native', 'native', NULL, 'BNB', 18, 8),
+        (NEW.id, 'bnb', 'testnet', '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'contract',
+            '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'USDT', 18, 2),
+        (NEW.id, 'bnb', 'testnet', '0x64544969ed7ebf5f083679233325356ebe738930', 'contract',
+            '0x64544969ed7ebf5f083679233325356ebe738930', 'USDC', 18, 2),
+        (NEW.id, 'bnb', 'mainnet', 'native', 'native', NULL, 'BNB', 18, 8),
+        (NEW.id, 'bnb', 'mainnet', '0x55d398326f99059ff775485246999027b3197955', 'contract',
+            '0x55d398326f99059ff775485246999027b3197955', 'USDT', 18, 2),
+        (NEW.id, 'bnb', 'mainnet', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'contract',
+            '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'USDC', 18, 2),
+        (NEW.id, 'solana', 'devnet', 'native', 'native', NULL, 'SOL', 9, 4),
+        (NEW.id, 'solana', 'devnet', '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'contract',
+            '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'USDC', 6, 2),
+        (NEW.id, 'solana', 'mainnet', 'native', 'native', NULL, 'SOL', 9, 4),
+        (NEW.id, 'solana', 'mainnet', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'contract',
+            'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'USDC', 6, 2),
+        (NEW.id, 'solana', 'mainnet', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'contract',
+            'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'USDT', 6, 2),
+        (NEW.id, 'tron', 'nile', 'native', 'native', NULL, 'TRX', 6, 4),
+        (NEW.id, 'tron', 'nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'contract',
+            'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'USDT', 6, 2),
+        (NEW.id, 'tron', 'mainnet', 'native', 'native', NULL, 'TRX', 6, 4),
+        (NEW.id, 'tron', 'mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'contract',
+            'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6, 2),
+        (NEW.id, 'bitcoin', 'mainnet', 'native', 'native', NULL, 'BTC', 8, 8);
+
+    INSERT INTO network_endpoint (org_id, chain, network, url, position)
+    VALUES
+        (NEW.id, 'ethereum', 'sepolia', 'https://ethereum-sepolia-rpc.publicnode.com', 0),
+        (NEW.id, 'ethereum', 'mainnet', 'https://ethereum-rpc.publicnode.com', 0),
+        (NEW.id, 'bnb', 'testnet', 'https://bsc-testnet-rpc.publicnode.com', 0),
+        (NEW.id, 'bnb', 'mainnet', 'https://bsc-rpc.publicnode.com', 0),
+        (NEW.id, 'solana', 'devnet', 'https://api.devnet.solana.com', 0),
+        (NEW.id, 'solana', 'mainnet', 'https://api.mainnet-beta.solana.com', 0),
+        -- Tron's HTTP API. TronGrid without a key is rate-limited (HTTP 429
+        -- past a few heavy calls a second): on mainnet it cannot keep up alone;
+        -- add `?header.TRON-PRO-API-KEY=<key>` to its URL for real use.
+        (NEW.id, 'tron', 'nile', 'https://nile.trongrid.io', 0),
+        (NEW.id, 'tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
+        (NEW.id, 'tron', 'mainnet', 'https://api.trongrid.io', 1),
+        -- Bitcoin Core's JSON-RPC, from a node that answers JSON-RPC 2.0 and
+        -- serves a block with its inputs' coins (`getblock`, verbosity 3)
+        -- without a key: publicnode.com's does neither.
+        (NEW.id, 'bitcoin', 'mainnet', 'https://api.zan.top/public/btc-mainnet', 0);
+    RETURN NULL;
+END;
+$$;
+-- Its names are this schema's, a temporary table last: a caller's own
+-- `network` neither takes the rows nor runs anything as the owner.
+DO $$ BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.organization_networks_made() SET search_path = %I, pg_temp',
+        current_schema(), current_schema());
+END $$;
+-- Its owner alone makes a trigger of it: no other role runs it on a table of
+-- its own, to make these rows again for an organization that dropped them.
+REVOKE ALL ON FUNCTION organization_networks_made() FROM PUBLIC;
+CREATE TRIGGER organization_networks_made AFTER INSERT ON organization
+FOR EACH ROW EXECUTE FUNCTION organization_networks_made();
 
 -- The organization a new database starts with: a self-hosted install's only
 -- one.
 INSERT INTO organization (id, name, created_at)
 VALUES ('default', 'default', 0);
-
-INSERT INTO network (org_id, chain, network, chain_id, testnet, enabled, block_time_ms,
-    confirmations, max_depth, explorer_address, explorer_transaction, settings)
-VALUES
-    ('default', 'ethereum', 'sepolia', '11155111', TRUE, TRUE, 12000, 64, NULL,
-        'https://sepolia.etherscan.io/address/{address}',
-        'https://sepolia.etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('default', 'ethereum', 'mainnet', '1', FALSE, TRUE, 12000, 64, NULL,
-        'https://etherscan.io/address/{address}',
-        'https://etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('default', 'bnb', 'testnet', '97', TRUE, TRUE, 450, 15, NULL,
-        'https://testnet.bscscan.com/address/{address}',
-        'https://testnet.bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('default', 'bnb', 'mainnet', '56', FALSE, TRUE, 450, 15, NULL,
-        'https://bscscan.com/address/{address}',
-        'https://bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('default', 'solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', TRUE, TRUE, 400, 32, NULL,
-        'https://explorer.solana.com/address/{address}?cluster=devnet',
-        'https://explorer.solana.com/tx/{tx}?cluster=devnet', '{"read_depth": 150}'),
-    ('default', 'solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', FALSE, TRUE, 400, 32, NULL,
-        'https://explorer.solana.com/address/{address}',
-        'https://explorer.solana.com/tx/{tx}', '{}'),
-    ('default', 'tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
-        TRUE, TRUE, 3000, 19, NULL,
-        'https://nile.tronscan.org/#/address/{address}',
-        'https://nile.tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
-    ('default', 'tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
-        FALSE, TRUE, 3000, 19, NULL,
-        'https://tronscan.org/#/address/{address}',
-        'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}');
-
--- Circle's USDC (test USDC on the test networks), Tether's USDT; on BNB
--- testnet, the BNB Chain faucet's USDT and USDC; on Nile, its test USDT. No
--- USDC on Tron: Circle stopped minting it there in 2024 and ended its support.
-INSERT INTO network_asset (org_id, chain, network, asset, kind, contract, ticker, decimals,
-    display_decimals)
-VALUES
-    ('default', 'ethereum', 'sepolia', 'native', 'native', NULL, 'ETH', 18, 12),
-    ('default', 'ethereum', 'sepolia', '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'contract',
-        '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'USDC', 6, 2),
-    ('default', 'ethereum', 'mainnet', 'native', 'native', NULL, 'ETH', 18, 12),
-    ('default', 'ethereum', 'mainnet', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'contract',
-        '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'USDC', 6, 2),
-    ('default', 'ethereum', 'mainnet', '0xdac17f958d2ee523a2206206994597c13d831ec7', 'contract',
-        '0xdac17f958d2ee523a2206206994597c13d831ec7', 'USDT', 6, 2),
-    ('default', 'bnb', 'testnet', 'native', 'native', NULL, 'BNB', 18, 8),
-    ('default', 'bnb', 'testnet', '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'contract',
-        '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'USDT', 18, 2),
-    ('default', 'bnb', 'testnet', '0x64544969ed7ebf5f083679233325356ebe738930', 'contract',
-        '0x64544969ed7ebf5f083679233325356ebe738930', 'USDC', 18, 2),
-    ('default', 'bnb', 'mainnet', 'native', 'native', NULL, 'BNB', 18, 8),
-    ('default', 'bnb', 'mainnet', '0x55d398326f99059ff775485246999027b3197955', 'contract',
-        '0x55d398326f99059ff775485246999027b3197955', 'USDT', 18, 2),
-    ('default', 'bnb', 'mainnet', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'contract',
-        '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'USDC', 18, 2),
-    ('default', 'solana', 'devnet', 'native', 'native', NULL, 'SOL', 9, 4),
-    ('default', 'solana', 'devnet', '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'contract',
-        '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'USDC', 6, 2),
-    ('default', 'solana', 'mainnet', 'native', 'native', NULL, 'SOL', 9, 4),
-    ('default', 'solana', 'mainnet', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'contract',
-        'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'USDC', 6, 2),
-    ('default', 'solana', 'mainnet', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'contract',
-        'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'USDT', 6, 2),
-    ('default', 'tron', 'nile', 'native', 'native', NULL, 'TRX', 6, 4),
-    ('default', 'tron', 'nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'contract',
-        'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'USDT', 6, 2),
-    ('default', 'tron', 'mainnet', 'native', 'native', NULL, 'TRX', 6, 4),
-    ('default', 'tron', 'mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'contract',
-        'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6, 2);
-
-INSERT INTO network_endpoint (org_id, chain, network, url, position)
-VALUES
-    ('default', 'ethereum', 'sepolia', 'https://ethereum-sepolia-rpc.publicnode.com', 0),
-    ('default', 'ethereum', 'mainnet', 'https://ethereum-rpc.publicnode.com', 0),
-    ('default', 'bnb', 'testnet', 'https://bsc-testnet-rpc.publicnode.com', 0),
-    ('default', 'bnb', 'mainnet', 'https://bsc-rpc.publicnode.com', 0),
-    ('default', 'solana', 'devnet', 'https://api.devnet.solana.com', 0),
-    ('default', 'solana', 'mainnet', 'https://api.mainnet-beta.solana.com', 0),
-    -- Tron's HTTP API. TronGrid without a key is rate-limited (HTTP 429
-    -- past a few heavy calls a second): on mainnet it cannot keep up alone;
-    -- add `?header.TRON-PRO-API-KEY=<key>` to its URL for real use.
-    ('default', 'tron', 'nile', 'https://nile.trongrid.io', 0),
-    ('default', 'tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
-    ('default', 'tron', 'mainnet', 'https://api.trongrid.io', 1);
 
 -- Every market implementation, its price feed on.
 INSERT INTO market (name, feed, updated_at)

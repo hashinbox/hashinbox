@@ -16,7 +16,11 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header::AUTHORIZATION},
 };
 use crypto::{mnemonic::Mnemonic, totp};
-use dsql::prelude::SimpleAsyncConnection as _;
+use diesel::{
+    dsl::sql,
+    sql_types::{BigInt, Text},
+};
+use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
 use error::ResultExt as _;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
@@ -302,6 +306,46 @@ async fn an_organization_id_is_a_subdomain_none_of_ours() {
         let insert =
             format!("INSERT INTO organization (id, name, created_at) VALUES ('{refused}', 'x', 0)");
         assert!(conn.batch_execute(&insert).await.is_err(), "{refused:?}");
+    }
+}
+
+/// What organization `org` holds of `table`, as JSON text: its rows without
+/// what names them (the organization, a node's id), in one order.
+async fn held(conn: &mut dsql::Conn, table: &str, org: &str) -> String {
+    let rows = format!(
+        "(SELECT coalesce(jsonb_agg(kept ORDER BY kept), '[]')::text FROM (SELECT
+          to_jsonb(t) - 'org_id' - 'id' AS kept FROM {table} t WHERE org_id = '{org}') held)"
+    );
+    let held = diesel::select(sql::<Text>(&rows)).get_result(conn);
+    held.await.expect("the rows")
+}
+
+/// Every organization starts with the networks, assets and nodes `default`
+/// does (`init.sql`'s `organization_networks_made`), each node with its
+/// counts, whoever inserts it: the function runs as its owner, only its owner
+/// may make a trigger of it, and a temporary `network` of the inserting
+/// session takes none of the rows.
+#[tokio::test]
+async fn a_new_organization_starts_with_the_networks_default_has() {
+    let (db, _directory) = fresh().await;
+    let mut conn = db.conn().await.expect("a connection");
+    let made = "BEGIN;
+        CREATE TEMP TABLE network (LIKE network) ON COMMIT DROP;
+        INSERT INTO organization (id, name, created_at) VALUES ('acme', 'Acme', 1);
+        DO $$ BEGIN
+            ASSERT (SELECT prosecdef FROM pg_proc
+                WHERE oid = 'organization_networks_made'::regproc), 'it runs as the caller';
+            ASSERT NOT has_function_privilege('public', 'organization_networks_made()', 'EXECUTE'),
+                'any role may run it';
+            ASSERT NOT EXISTS (SELECT FROM network_endpoint e LEFT JOIN network_endpoint_stats s
+                ON s.endpoint_id = e.id WHERE s.endpoint_id IS NULL), 'a node has no counts';
+        END $$;
+        COMMIT";
+    conn.batch_execute(made).await.expect("an organization");
+    for table in ["network", "network_asset", "network_endpoint"] {
+        let of_default = held(&mut conn, table, "default").await;
+        assert_ne!(of_default, "[]", "{table}");
+        assert_eq!(held(&mut conn, table, "acme").await, of_default, "{table}");
     }
 }
 
@@ -3055,7 +3099,10 @@ async fn an_organizations_stats_view_counts_its_own() {
         .first(&mut conn)
         .await
         .expect("a's counts");
-    assert_eq!(stats, (1, 1, 0, 0));
+    // Its own networks, however many are built in: `default` and `b` hold theirs.
+    let own = sql::<BigInt>("(SELECT COUNT(*) FROM network WHERE org_id = 'a')");
+    let own = diesel::select(own).get_result::<i64>(&mut conn);
+    assert_eq!(stats, (1, own.await.expect("a's networks"), 0, 0));
 }
 
 diesel::table! {

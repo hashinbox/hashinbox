@@ -162,7 +162,8 @@ pub(crate) mod db {
             .await
     }
 
-    /// Inserts `org`.
+    /// Inserts `org`. Its networks, assets and nodes are made with it, by the
+    /// schema (`init.sql`'s `organization_networks_made`).
     #[cfg(test)]
     pub(crate) async fn insert(conn: &mut Conn, org: &Organization) -> QueryResult<usize> {
         diesel::insert_into(organization::table)

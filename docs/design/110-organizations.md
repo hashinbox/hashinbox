@@ -255,6 +255,8 @@ Today it is one setting for the whole organization and signs in as **any** of it
 
 This costs one read of the chain, and one copy of its blocks, per organization and network. It is what makes an organization's nodes, balances and failures its own.
 
+**Every organization starts with today's networks, assets and nodes**, all enabled, `default` too: a trigger on `organization` in `init.sql` makes them as its row is inserted. Whoever inserts the row needs no right on those tables, so the Node app's role has none.
+
 ### Jobs
 
 - `q.org_id`: set for `index`, triggers and payments; empty for `market` and `prune`.
