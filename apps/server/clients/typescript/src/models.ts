@@ -1473,9 +1473,11 @@ export interface TwoFactorStarted {
 /** `PUT /api/user` body: what changes. */
 export interface UpdateOwnUserRequest {
   /**
-   * The new password, 8 characters at least; the current one is not
-   * asked.
+   * The current password; only a session opened with the recovery
+   * passphrase may leave it out.
    */
+  current_password?: string;
+  /** The new password, 8 characters at least. */
   password: string;
 }
 

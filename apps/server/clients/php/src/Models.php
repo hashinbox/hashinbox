@@ -4173,17 +4173,21 @@ final readonly class TwoFactorStarted
 final readonly class UpdateOwnUserRequest
 {
     /**
-     * @param string $password The new password, 8 characters at least; the current one is not
-     *     asked.
+     * @param string $password The new password, 8 characters at least.
+     * @param ?string $currentPassword The current password; only a session opened with the recovery
+     *     passphrase may leave it out.
      */
-    public function __construct(public string $password) {}
+    public function __construct(public string $password, public ?string $currentPassword = null) {}
 
     /**
      * @param array<string, mixed> $data
      */
     public static function fromJson(array $data): self
     {
-        return new self(password: Json::string(Json::field($data, 'password')));
+        return new self(
+            currentPassword: isset($data['current_password']) ? Json::string($data['current_password']) : null,
+            password: Json::string(Json::field($data, 'password')),
+        );
     }
 
     /**
@@ -4191,7 +4195,11 @@ final readonly class UpdateOwnUserRequest
      */
     public function toJson(): array
     {
-        return ['password' => $this->password];
+        $data = ['password' => $this->password];
+        if ($this->currentPassword !== null) {
+            $data['current_password'] = $this->currentPassword;
+        }
+        return $data;
     }
 }
 

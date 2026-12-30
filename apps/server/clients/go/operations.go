@@ -443,7 +443,7 @@ type OwnUserUpdateResponse struct {
 
 // OwnUserUpdate changes the logged-in user's password.
 //
-// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+// Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
 func OwnUserUpdate(ctx context.Context, client Client, request OwnUserUpdateRequest) (OwnUserUpdateResponse, error) {
 	var response OwnUserUpdateResponse
 	err := client.Do(ctx, request, &response)

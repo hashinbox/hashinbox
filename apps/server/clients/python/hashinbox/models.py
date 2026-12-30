@@ -2900,16 +2900,24 @@ class TwoFactorStarted:
 class UpdateOwnUserRequest:
     """`PUT /api/user` body: what changes."""
 
-    # The new password, 8 characters at least; the current one is not
-    # asked.
+    # The current password; only a session opened with the recovery
+    # passphrase may leave it out.
+    current_password: str | None = None
+    # The new password, 8 characters at least.
     password: str
 
     @classmethod
     def from_json(cls, data: Any) -> UpdateOwnUserRequest:
-        return cls(password=data["password"])
+        return cls(
+            current_password=data.get("current_password"),
+            password=data["password"],
+        )
 
     def to_json(self) -> dict[str, Any]:
-        return {"password": self.password}
+        data: dict[str, Any] = {"password": self.password}
+        if self.current_password is not None:
+            data["current_password"] = self.current_password
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)

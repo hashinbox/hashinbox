@@ -6221,7 +6221,7 @@
           "auth"
         ],
         "summary": "Change the logged-in user's password",
-        "description": "Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.",
+        "description": "Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.",
         "operationId": "own_user_update",
         "requestBody": {
           "content": {
@@ -6245,7 +6245,7 @@
             }
           },
           "400": {
-            "description": "Malformed body, or a password too short",
+            "description": "Malformed body, a password too short, or the current password missing",
             "content": {
               "application/json": {
                 "schema": {
@@ -6255,7 +6255,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid bearer token",
+            "description": "Missing or invalid bearer token; the current password wrong (`wrong_credentials`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -9743,9 +9743,13 @@
           "password"
         ],
         "properties": {
+          "current_password": {
+            "type": "string",
+            "description": "The current password; only a session opened with the recovery\npassphrase may leave it out."
+          },
           "password": {
             "type": "string",
-            "description": "The new password, 8 characters at least; the current one is not\nasked.",
+            "description": "The new password, 8 characters at least.",
             "minLength": 8
           }
         },

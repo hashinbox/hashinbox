@@ -412,7 +412,7 @@ async def own_user_update(
 ) -> OwnUserUpdateResponse:
     """Change the logged-in user's password: `PUT /api/user`.
 
-    Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+    Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
     """
     return IssuedSession.from_json(await client.send(request))
 

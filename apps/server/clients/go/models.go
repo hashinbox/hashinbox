@@ -1320,8 +1320,10 @@ type TwoFactorStarted struct {
 
 // UpdateOwnUserRequest is `PUT /api/user` body: what changes.
 type UpdateOwnUserRequest struct {
-	// The new password, 8 characters at least; the current one is not
-	// asked.
+	// The current password; only a session opened with the recovery
+	// passphrase may leave it out.
+	CurrentPassword *string `json:"current_password,omitempty"`
+	// The new password, 8 characters at least.
 	Password string `json:"password"`
 }
 

@@ -1012,6 +1012,68 @@ async fn a_browsers_cookie_is_its_session_in_every_organization() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_password_login_changes_its_password_with_the_current_one() {
+    let (router, state, _directory) = app().await;
+    let (a, _b) = two_orgs(&state.db).await;
+    org_user(&state.db, &a, "alice@example.com", OWNER).await;
+    let token = session(&router, "alice@example.com").await;
+    let other = session(&router, "alice@example.com").await;
+    let update = (Method::PUT, "/api/user");
+    let read = async |token: &str| {
+        let user = (Method::GET, "/api/user");
+        call(&router, user, None, Some(token), None).await.0
+    };
+
+    // Left out: only a login with the recovery words may.
+    let new = Some(json!({"password": "another password"}));
+    let (status, body) = call(&router, update.clone(), None, Some(&token), new).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["details"]["fields"][0]["field"],
+        json!("current_password")
+    );
+
+    // Wrong, as a browser sends it: nothing changes, no session ends, the
+    // cookie stays.
+    let wrong = json!({"password": "another password", "current_password": "not the password"});
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/user")
+        .header("content-type", "application/json")
+        .header("cookie", format!("hashinbox_session={token}"))
+        .body(Body::from(wrong.to_string()))
+        .expect("a request");
+    let (status, headers, body) = sent(&router, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["reason"], json!(reason::WRONG_CREDENTIALS));
+    assert!(headers.get("set-cookie").is_none(), "{headers:?}");
+    for kept in [&token, &other] {
+        assert_eq!(read(kept).await, StatusCode::OK);
+    }
+    session(&router, "alice@example.com").await;
+
+    // Right: changed, a fresh session, every other one ended.
+    let right = json!({"password": "another password", "current_password": PASSWORD});
+    let (status, fresh) = call(&router, update, None, Some(&token), Some(right)).await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    for ended in [&token, &other] {
+        assert_eq!(read(ended).await, StatusCode::UNAUTHORIZED);
+    }
+    let fresh = fresh["token"].as_str().expect("a token");
+    assert_eq!(read(fresh).await, StatusCode::OK);
+    // The new password logs in, the old one no more.
+    let at = (Method::POST, "/api/session");
+    let login = async |password: &str| {
+        let body = json!({"email": "alice@example.com", "password": password});
+        call(&router, at.clone(), None, None, Some(body)).await
+    };
+    assert_eq!(login("another password").await.0, StatusCode::CREATED);
+    let (status, body) = login(PASSWORD).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["reason"], json!(reason::WRONG_CREDENTIALS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_password_or_two_factor_off_ends_the_sessions_everywhere() {
     let (router, state, _directory) = app().await;
     let (a, b) = two_orgs(&state.db).await;
@@ -1027,7 +1089,7 @@ async fn a_new_password_or_two_factor_off_ends_the_sessions_everywhere() {
         }
     };
     let update = (Method::PUT, "/api/user");
-    let new = Some(json!({"password": PASSWORD}));
+    let new = Some(json!({"password": PASSWORD, "current_password": PASSWORD}));
     let (status, fresh) = call(&router, update, None, Some(&token), new).await;
     assert_eq!(status, StatusCode::OK, "{fresh}");
     ended(&token).await;
