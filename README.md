@@ -126,12 +126,13 @@ Open <http://localhost:5173/>.
 ## Roadmap
 
 - [x] Website 
+- [ ] Introduce actions for triggers
 - [ ] Builder proper documentation
 - [ ] Decouple API from workers and allow multiple workers
 - [ ] Introduce hashpay and payment forms 
 - [ ] Build frameworks specific extensions (Shopify, WooCommernce, Next.js)
 - [x] Introduce postgres
-- [ ] Introduce organizations
+- [x] Introduce organizations
 - [ ] Introduce high-performance node proxy
 - [ ] Cloud version
 - [ ] Introduce atomic swaps
