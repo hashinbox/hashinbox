@@ -25,12 +25,14 @@ use error::Wrap as _;
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use ::trigger::Decision;
+use base::{Chain, Network};
 use dsql::Conn;
 use error::{ResultExt as _, ensure};
+use serde::{Deserialize, Serialize};
 use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
 use tracing::Instrument as _;
 
-use super::{TIMEOUT, broadcast::SendIntent, index::Target};
+use super::{TIMEOUT, broadcast::SendIntent};
 use crate::{
     db::Db,
     models::{
@@ -42,6 +44,35 @@ use crate::{
 
 /// The job kind.
 pub(crate) const KIND: &str = "triggers";
+
+/// The organization and network a trigger round evaluates.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Target {
+    pub(crate) org: OrgId,
+    pub(crate) chain: String,
+    pub(crate) network: String,
+}
+
+impl Target {
+    /// `network` of `org`.
+    pub(crate) fn new(org: OrgId, network: &Network) -> Self {
+        Self {
+            org,
+            chain: network.chain.as_str().to_owned(),
+            network: network.name.clone(),
+        }
+    }
+
+    /// Its network.
+    pub(crate) fn network(&self) -> Network {
+        Network::new(Chain::new(&self.chain), &self.network)
+    }
+
+    /// `chain:network`: one topic segment naming the network.
+    pub(crate) fn segment(&self) -> String {
+        format!("{}:{}", self.chain, self.network)
+    }
+}
 
 /// Runs a network's triggers: the triggers job.
 pub(crate) struct Round {
@@ -96,7 +127,7 @@ impl Worker for Round {
             // connection goes back before the round prices with nodes.
             let read = dsql::with_conn(&self.db, async |c| {
                 dsql::read(c, async |tx| {
-                    let Some(confirmed) = network_index::db::get_confirmed(tx, org, &network)
+                    let Some(confirmed) = network_index::db::get_confirmed(tx, &network)
                         .await
                         .optional()?
                     else {

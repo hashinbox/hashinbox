@@ -153,15 +153,6 @@ pub(crate) mod db {
             .await
     }
 
-    /// Every organization's id, in order.
-    pub(crate) async fn find_ids(conn: &mut Conn) -> QueryResult<Vec<OrgId>> {
-        organization::table
-            .select(organization::id)
-            .order(organization::id)
-            .load(conn)
-            .await
-    }
-
     /// Inserts `org`.
     #[cfg(test)]
     pub(crate) async fn insert(conn: &mut Conn, org: &Organization) -> QueryResult<usize> {

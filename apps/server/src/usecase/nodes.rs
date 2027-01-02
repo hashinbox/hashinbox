@@ -38,15 +38,17 @@ const PROBE: Duration = Duration::from_secs(3);
 
 /// A chain's transport of one node, under its stack ([`NodeFactory::build`]):
 /// [`http`], or the chain's own (Tron's REST).
-pub(crate) type Open = fn(&rpc::Url, rpc::Endpoint) -> Result<Arc<dyn rpc::Client>, rpc::Error>;
+pub(crate) type Open =
+    fn(&rpc::Url, rpc::Endpoint, rpc::Policy) -> Result<Arc<dyn rpc::Client>, rpc::Error>;
 
 /// JSON-RPC over HTTP ([`rpc::Http`]): every chain's but those that bring
 /// their own.
 pub(crate) fn http(
     url: &rpc::Url,
     endpoint: rpc::Endpoint,
+    policy: rpc::Policy,
 ) -> Result<Arc<dyn rpc::Client>, rpc::Error> {
-    Ok(Arc::new(rpc::Http::new(url, endpoint)?))
+    Ok(Arc::new(rpc::Http::with_policy(url, endpoint, policy)?))
 }
 
 /// A chain's reader of one node.
@@ -72,6 +74,13 @@ pub(super) struct NodeFactory {
     pub(super) db: Option<Db>,
     /// The network as events name it: `chain/name`.
     pub(super) label: String,
+    /// True for the server's shared nodes (`org_id IS NULL`): its spans clear
+    /// `org` so fallback RPC/node events never leak into an organization's
+    /// `/api/org/logs`.
+    pub(super) server: bool,
+    /// Outbound address policy enforced on every node built here
+    /// (`Policy::Public` under `--multitenant`, `Policy::Any` self-hosted).
+    pub(super) policy: rpc::Policy,
 }
 
 impl NodeFactory {
@@ -83,7 +92,11 @@ impl NodeFactory {
         endpoint_id: Option<i64>,
     ) -> error::Result<Node> {
         let url = endpoint.parse()?;
-        self.build((self.open)(&url, endpoint.clone())?, &url, endpoint_id)
+        self.build(
+            (self.open)(&url, endpoint.clone(), self.policy)?,
+            &url,
+            endpoint_id,
+        )
     }
 
     /// The node of this network around `inner` (its HTTP client, or a
@@ -107,9 +120,20 @@ impl NodeFactory {
         let id = endpoint_id.map_or_else(|| "new".to_owned(), |id| id.to_string());
         let network = self.label.clone();
         let host = url.node.host_str().unwrap_or_default().to_owned();
-        let span: rpc::MakeSpan = Arc::new(
-            move || tracing::info_span!("node", network = %network, node = %id, endpoint = %host),
-        );
+        let server = self.server;
+        let span: rpc::MakeSpan = Arc::new(move || {
+            if server {
+                tracing::info_span!(
+                    "node",
+                    network = %network,
+                    node = %id,
+                    endpoint = %host,
+                    org = ""
+                )
+            } else {
+                tracing::info_span!("node", network = %network, node = %id, endpoint = %host)
+            }
+        });
         let client: Arc<dyn rpc::Client> = Arc::new(rpc::Traced::new(client, span.clone()));
 
         // 3. Guard (stored nodes only): refuses once the switch is off, before
@@ -400,6 +424,7 @@ pub(crate) fn unrecoverable(endpoint_id: i64, error: &Error) -> Option<EndpointF
             "the node refused a method as not on its plan (error code {})",
             failure.code
         ),
+        Error::InvalidConfiguration(reason) => reason.clone(),
         _ => return None,
     };
     Some(EndpointFailure::new(
@@ -416,6 +441,8 @@ pub(crate) fn unrecoverable(endpoint_id: i64, error: &Error) -> Option<EndpointF
 pub(crate) struct NodeSwitch {
     db: Db,
     endpoint_id: i64,
+    /// Deduplicates concurrent `turn_off` DB writes before `off` flips.
+    disabling: AtomicBool,
     off: AtomicBool,
 }
 
@@ -425,6 +452,7 @@ impl NodeSwitch {
         Arc::new(Self {
             db,
             endpoint_id,
+            disabling: AtomicBool::new(false),
             off: AtomicBool::new(false),
         })
     }
@@ -436,14 +464,16 @@ impl NodeSwitch {
 
     /// Whether it was turned off since it was loaded.
     pub(crate) fn is_off(&self) -> bool {
-        self.off.load(Ordering::Relaxed)
+        self.off.load(Ordering::Acquire)
     }
 
-    /// Turns it off for `failure`: at once, and `failure` stored the first
-    /// time only; logged as `endpoint.disabled`, warn. A failed write is
-    /// logged; it stays off until the next load.
+    /// Turns it off for `failure`: records `failure` in the database the first
+    /// time only, then flips `off` so a concurrent `Transport::load` reading
+    /// before the DB write commits reuses this `Arc<Node>` instead of creating
+    /// a fresh enabled node; logged as `endpoint.disabled`, warn. A failed
+    /// write is logged; it still stays off until the next load.
     pub(crate) async fn turn_off(&self, failure: EndpointFailure) {
-        if self.off.swap(true, Ordering::Relaxed) {
+        if self.disabling.swap(true, Ordering::AcqRel) {
             return;
         }
         let (node, kind, reason) = (
@@ -453,8 +483,9 @@ impl NodeSwitch {
         );
         let stored = dsql::with_conn(&self.db, async |c| {
             endpoint_failure::db::insert(c, &failure).await
-        });
-        let stored = stored.await;
+        })
+        .await;
+        self.off.store(true, Ordering::Release);
         let Err(error) = stored else {
             tracing::warn!(target: crate::events::ENDPOINT_DISABLED, node, kind, reason);
             return;

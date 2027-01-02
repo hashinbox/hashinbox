@@ -239,18 +239,21 @@ pub trait WalletIndexStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<()>;
 
-    /// Settles `index` at `holding`, what the chain says it holds at a
-    /// final position `S` (`holding.position`), in one write, no block
-    /// kept: at `S`, an `adjustment` of `holding.amount` less the index's
-    /// total (its live legs, none above `S`), none when that is zero; the
-    /// index continuing from `S + 1`. Its pending sends stay:
-    /// each one's transaction index settles itself. `false`: `S` already
-    /// holds its adjustment; nothing written; try again later.
+    /// Settles `index` (and, in a multi-organization store, any other
+    /// indexing row for the same address/asset whose next position is still
+    /// below `below`, the chain's read line) at `holding`, what the chain
+    /// says it holds at a final position `S` (`holding.position`), in one
+    /// write, no block kept: at `S`, an `adjustment` of `holding.amount`
+    /// less the index's total (its live legs, none above `S`), none when
+    /// that is zero; the index continuing from `S + 1`. Its pending sends
+    /// stay: each one's transaction index settles itself. `false`: `S`
+    /// already holds its adjustment or no row remained below `below`;
+    /// nothing written; try again later.
     ///
     /// # Errors
     ///
     /// When the store cannot read or write.
-    async fn settle(&self, index: &WalletIndex, holding: &Holding) -> Result<bool>;
+    async fn settle(&self, index: &WalletIndex, below: u64, holding: &Holding) -> Result<bool>;
 
     /// Restarts `index` at `birthday`, the jump line it fell below, in one
     /// write: its birthday there, `indexed_at` unset, indexing; its
@@ -304,7 +307,7 @@ impl WalletIndexer {
         let Some(holding) = read.await? else {
             return Ok(());
         };
-        self.store.settle(index, &holding).await?;
+        self.store.settle(index, line, &holding).await?;
         Ok(())
     }
 }

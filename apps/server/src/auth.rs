@@ -37,6 +37,9 @@ scope::schema! {
         logs,
         stats,
         markets,
+        networks,
+        networks.endpoints,
+        networks.routes,
         users,
     }
 }
@@ -64,6 +67,15 @@ pub(crate) const DEPENDS: &[(&str, &[&str])] = &[
     (
         "com.hashinbox.org.networks.routes",
         &["com.hashinbox.org.networks.endpoints:read"],
+    ),
+    // Server nodes & routes need the server networks list.
+    (
+        "com.hashinbox.networks.endpoints",
+        &["com.hashinbox.networks:read"],
+    ),
+    (
+        "com.hashinbox.networks.routes",
+        &["com.hashinbox.networks.endpoints:read"],
     ),
 ];
 

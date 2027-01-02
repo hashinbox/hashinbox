@@ -87,7 +87,7 @@ export interface ChainHour {
   transactions: number;
 }
 
-/** One stored network, and its tip as its nodes last told it. */
+/** One stored network, whether an enabled node can serve it, and its live tip. */
 export interface ConfiguredNetwork {
   /** Its native currency and tokens. */
   assets: NetworkAsset[];
@@ -105,8 +105,10 @@ export interface ConfiguredNetwork {
   /** Whether the server starts indexing it. */
   enabled: boolean;
   /**
-   * Its nodes as stored, in failover order; none enabled: no call can go
-   * out, its index job idles and its payments wait.
+   * Its nodes as stored, in failover order: the server's shared nodes on
+   * `/api/networks` (none enabled idles indexing) or the organization's
+   * optional custom nodes on `/api/org/networks` (empty falls back to the
+   * server's shared nodes).
    */
   endpoints: RpcNode[];
   /**
@@ -133,6 +135,11 @@ export interface ConfiguredNetwork {
    * to all of them.
    */
   routes: RpcRoute[];
+  /**
+   * Whether the network currently has at least one enabled RPC node
+   * serving it (the server's or the organization's own).
+   */
+  served: boolean;
   /** The chain's own knobs; an absent key is the chain's default. */
   settings: unknown;
   /** Whether its coins are test coins. */
@@ -845,7 +852,7 @@ export interface NetworkIndexing {
 
 /** Every stored network. */
 export interface NetworkList {
-  /** Every chain this server runs, which `POST /api/org/networks` takes. */
+  /** Every chain this server runs, which `POST /api/networks` takes. */
   chains: string[];
   /** Networks in chain, then name, order. */
   networks: ConfiguredNetwork[];
@@ -877,11 +884,11 @@ export interface NetworkTransactions {
   transactions: Transaction[];
 }
 
-/** `POST /api/org/networks` body. */
+/** `POST /api/networks` body. */
 export interface NewNetwork {
   /** The chain's block (slot) time, in milliseconds. */
   block_time_ms: number;
-  /** A chain of `GET /api/org/networks`' `chains`. */
+  /** A chain of `GET /api/networks`' `chains`. */
   chain: string;
   /**
    * The chain's own id of the network, as its nodes report it: the EVM
@@ -1250,8 +1257,10 @@ export interface StoredNetwork {
   /** Whether the server starts indexing it. */
   enabled: boolean;
   /**
-   * Its nodes as stored, in failover order; none enabled: no call can go
-   * out, its index job idles and its payments wait.
+   * Its nodes as stored, in failover order: the server's shared nodes on
+   * `/api/networks` (none enabled idles indexing) or the organization's
+   * optional custom nodes on `/api/org/networks` (empty falls back to the
+   * server's shared nodes).
    */
   endpoints: RpcNode[];
   /**
@@ -1473,9 +1482,11 @@ export interface TwoFactorStarted {
 /** `PUT /api/user` body: what changes. */
 export interface UpdateOwnUserRequest {
   /**
-   * The new password, 8 characters at least; the current one is not
-   * asked.
+   * The current password; only a session opened with the recovery
+   * passphrase may leave it out.
    */
+  current_password?: string;
+  /** The new password, 8 characters at least. */
   password: string;
 }
 

@@ -3,35 +3,42 @@
 //! model and the market candles in memory: each model writes its own
 //! table, the order lives here.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use base::{Block as BaseBlock, Network};
 use dsql::Conn;
 
 use crate::models::{
-    Block, block, leg, market_candle_1h::MarketCandles1hExchangeAssetMapCached, network_asset,
-    organization::OrgId, transaction, transaction_index, wallet_index,
+    Block, NetworkAsset, block, leg, market_candle_1h::MarketCandles1hExchangeAssetMapCached,
+    network_asset, organization::OrgId, transaction, transaction_index, wallet_index,
 };
 
-/// One block as [`keep`] kept it: what its events (`index.block`,
-/// `index.leg`, `index.found`) tell once the write commits.
+/// One organization's kept facts from a shared server block ([`Kept`]).
+pub(crate) struct OrgKept {
+    /// Legs kept for this organization, each with its index's running total.
+    pub(crate) legs: leg::Legs,
+    /// Watched transactions found in this block for this organization.
+    pub(crate) found: Vec<(String, bool)>,
+}
+
+/// One shared block as [`keep`] kept and fanned out across organizations.
 pub(crate) struct Kept {
     /// Its position.
     pub(crate) position: i64,
     /// Its transactions, as fetched.
     pub(crate) transactions: usize,
-    /// Its transactions kept: with a leg of a wallet index, or watched.
+    /// Total matched transactions across all affected organizations.
     pub(crate) matched: usize,
-    /// Its legs kept, each with its index's total after it.
-    pub(crate) legs: leg::Legs,
-    /// The watched transactions found in it: txid, and whether it reverted.
-    pub(crate) found: Vec<(String, bool)>,
+    /// Total legs kept across all affected organizations.
+    pub(crate) legs: usize,
+    /// Per-organization kept facts, in deterministic `OrgId` order.
+    pub(crate) per_org: BTreeMap<OrgId, OrgKept>,
 }
 
-/// Keeps `run` (one network, linked) in `org`: each block's row, then applies it
-/// ([`apply`]), its legs valued by `candles`; what each
-/// block kept. A block conflicting with a kept one at
-/// its position fails the write ([`block::db::insert`]); links need no check:
-/// the run is linked, and the indexer reads forward from the last kept
-/// block.
+/// Keeps `run` (one network, linked) once and demuxes matching facts into
+/// every affected organization in one SQL transaction. Organizations are
+/// processed in deterministic ascending `OrgId` order to avoid AB-BA lock
+/// inversion deadlocks.
 ///
 /// # Errors
 ///
@@ -39,100 +46,144 @@ pub(crate) struct Kept {
 /// nothing is kept then.
 pub(crate) async fn keep(
     conn: &mut Conn,
-    org: &OrgId,
     run: &[BaseBlock],
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> error::Result<Vec<Kept>> {
+    let Some(first) = run.first() else {
+        return Ok(Vec::new());
+    };
+    let chain = first.network.chain.as_str().to_owned();
+    let network = first.network.name.clone();
     dsql::begin(conn, async |tx| {
+        let assets = network_asset::db::find_of_network(tx, &chain, &network).await?;
         let mut kept = Vec::with_capacity(run.len());
         for base in run {
             let mut block = Block::try_from(base)?;
-            block::db::insert(tx, org, &mut block).await?;
-            kept.push(apply(tx, org, block, candles).await?);
+            block::db::insert(tx, &mut block).await?;
+            kept.push(apply(tx, block, &assets, candles).await?);
         }
         Ok(kept)
     })
     .await
 }
 
-/// Applies kept `block` to the indexes of `org`, in 072's order:
-///
-/// 1. the wallet and transaction indexes it applies to move onto it, and
-///    it keeps only the wallet indexes' legs and the transactions found,
-///    with their legs of the wallet indexes behind it too ([`Block::keep`]);
-/// 2. its legs of the wallet indexes its legs are of are deleted (a block
-///    kept again writes them again);
-/// 3. each transaction's row is upserted and its legs of no block or
-///    another one (pending, or mined before a reorg) deleted; then the legs
-///    are valued at their assets' latest prices in `candles`
-///    ([`leg::Legs::price`]) and appended to their indexes'
-///    ([`leg::db::append`]).
-///
-/// # Errors
-///
-/// When a value does not decode or a write fails (a seq an index holds).
+/// Applies one kept `block` across every organization whose wallet or
+/// transaction indexes advance onto it, in 072's write order.
 async fn apply(
     conn: &mut Conn,
-    org: &OrgId,
-    mut block: Block,
+    block: Block,
+    assets: &[NetworkAsset],
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> error::Result<Kept> {
     let transactions = block.transactions.len();
-    let ours = wallet_index::db::advance(conn, org, &block).await?;
-    transaction_index::db::update_indexed_at(conn, org, &block).await?;
-    let watched = transaction_index::db::update_found_at(conn, org, &block, &block.txids()).await?;
-    let senders = block.indexes_of(&watched);
-    let behind = wallet_index::db::find_behind_block(conn, org, &block, &senders).await?;
-    block.keep(&ours, &watched, &behind);
-    let found = block.transactions.iter();
-    let found = found.filter(|transaction| watched.contains(transaction.id.as_ref()));
-    let found = found.map(|transaction| (transaction.txid.clone(), transaction.state == 2));
-
-    let found = found.collect();
-    let mut legs = block.take_legs();
-    leg::db::delete_in(conn, org, &block.id, block.position, &legs.indexes()).await?;
-    for transaction in &block.transactions {
-        transaction::db::upsert(conn, org, transaction).await?;
-        leg::db::delete_moved(conn, org, &block.id, &transaction.id).await?;
+    let ours_by_org = wallet_index::db::advance_all(conn, &block).await?;
+    transaction_index::db::update_indexed_at_all(conn, &block).await?;
+    let watched_by_org =
+        transaction_index::db::update_found_at_all(conn, &block, &block.txids()).await?;
+    let affected: BTreeSet<OrgId> = ours_by_org
+        .keys()
+        .chain(watched_by_org.keys())
+        .cloned()
+        .collect();
+    let empty = BTreeSet::new();
+    let mut per_org = BTreeMap::new();
+    let mut total_matched = 0;
+    let mut total_legs = 0;
+    for org in affected {
+        let ours = ours_by_org.get(&org).unwrap_or(&empty);
+        let watched = watched_by_org.get(&org).unwrap_or(&empty);
+        // Fast path: skip cloning and DB writes when this org has no watched
+        // transaction and no leg/reward touching any of its advanced indexes.
+        let touches = !watched.is_empty()
+            || block.transactions.iter().any(|tx| {
+                tx.legs
+                    .iter()
+                    .any(|leg| ours.contains(leg.wallet_index_id.as_ref()))
+            })
+            || block
+                .rewards
+                .iter()
+                .any(|reward| ours.contains(reward.wallet_index_id.as_ref()));
+        if !touches {
+            continue;
+        }
+        let mut org_block = block.clone();
+        let behind = if watched.is_empty() {
+            BTreeSet::new()
+        } else {
+            let senders = org_block.indexes_of(watched);
+            wallet_index::db::find_behind_block(conn, &org, &org_block, &senders).await?
+        };
+        org_block.keep(ours, watched, &behind);
+        let found: Vec<(String, bool)> = org_block
+            .transactions
+            .iter()
+            .filter(|transaction| watched.contains(transaction.id.as_ref()))
+            .map(|transaction| (transaction.txid.clone(), transaction.state == 2))
+            .collect();
+        let matched = org_block.transactions.len();
+        let mut legs = org_block.take_legs();
+        if !legs.is_empty() {
+            leg::db::delete_in(
+                conn,
+                &org,
+                &org_block.id,
+                org_block.position,
+                &legs.indexes(),
+            )
+            .await?;
+        }
+        for transaction in &org_block.transactions {
+            transaction::db::upsert(conn, &org, transaction).await?;
+            leg::db::delete_moved(conn, &org, &org_block.id, &transaction.id).await?;
+        }
+        if !legs.is_empty() {
+            legs.price(assets, candles)?;
+            leg::db::append(conn, &org, &mut legs, org_block.position).await?;
+        }
+        if matched > 0 || !legs.is_empty() || !found.is_empty() {
+            total_matched += matched;
+            total_legs += legs.len();
+            per_org.insert(org, OrgKept { legs, found });
+        }
     }
-    let assets =
-        network_asset::db::find_of_network(conn, org, &block.chain, &block.network).await?;
-    legs.price(&assets, candles)?;
-    leg::db::append(conn, org, &mut legs, block.position).await?;
     Ok(Kept {
         position: block.position,
         transactions,
-        matched: block.transactions.len(),
-        legs,
-        found,
+        matched: total_matched,
+        legs: total_legs,
+        per_org,
     })
 }
 
-/// Deletes `org`'s blocks of `network` from position `from` up (a reorg, design 088):
-/// rows first, each model its own, so a block holds only its rewards once
-/// it goes: others' transactions gone with their legs, adjustments gone (no
-/// block to go with), then ours (`broadcasted_at`) and their legs pending;
-/// the indexes back below `from`. In one transaction: all or none.
+/// Deletes blocks of `network` from position `from` up across all
+/// organizations (a reorg, design 088): rows first so a block holds only its
+/// rewards once it goes: others' transactions gone with their legs,
+/// adjustments gone, then our sends (`broadcasted_at`) and their legs back to
+/// pending (retaining funds reservations), the shared block rows deleted, and
+/// every organization's indexes capped below `from`. In one transaction: all
+/// or none.
 ///
 /// # Errors
 ///
 /// When a write fails.
 pub(crate) async fn delete_from(
     conn: &mut Conn,
-    org: &OrgId,
     network: &Network,
     from: i64,
 ) -> error::Result<()> {
     let to = from - 1;
     dsql::begin(conn, async |tx| {
-        transaction::db::delete_unbroadcast_from(tx, org, network, from).await?;
-        leg::db::delete_kind_from(tx, org, network, from, leg::ADJUSTMENT).await?;
-        leg::db::update_pending_from(tx, org, network, from).await?;
-        transaction::db::update_pending_from(tx, org, network, from).await?;
-        block::db::delete_from(tx, org, network, from).await?;
-        wallet_index::db::cap_indexed_at(tx, org, network, to).await?;
-        transaction_index::db::cap_indexed_at(tx, org, network, to).await?;
-        transaction_index::db::update_unfound_from(tx, org, network, from).await?;
+        // Lock index rows before transaction/leg/block rows to match
+        // `blocks::keep` and `wallets::reconcile` (avoiding AB-BA deadlocks).
+        wallet_index::db::cap_indexed_at_all(tx, network, to).await?;
+        transaction_index::db::cap_indexed_at_all(tx, network, to).await?;
+        transaction_index::db::update_unfound_from_all(tx, network, from).await?;
+        transaction::db::delete_unbroadcast_from_all(tx, network, from).await?;
+        leg::db::delete_adjustments_from_all(tx, network, from).await?;
+        leg::db::update_pending_from_all(tx, network, from).await?;
+        transaction::db::update_pending_from_all(tx, network, from).await?;
+        block::db::delete_from(tx, network, from).await?;
         Ok(())
     })
     .await

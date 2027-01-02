@@ -35,7 +35,7 @@ use tasks::{
 use super::{
     storage::{address, confirm, forget, look_for, looked_for, mined, record, rows, send, watch},
     support::{
-        db::seeded,
+        db::{TestStores, seeded},
         scripted::{Script, container, network, running},
     },
 };
@@ -47,7 +47,6 @@ use crate::{
         transaction_index::Why,
     },
     usecase::{
-        sdk::Stores,
         tasks::Queue,
         workers::broadcast::{Broadcast, SendIntent},
     },
@@ -58,7 +57,7 @@ use crate::{
 /// `expires`) read through 1, the confirmed block. Sent at Unix ms 0, older
 /// than any expiry there was; its broadcast job is due for a check.
 struct Fixture {
-    storage: Stores,
+    storage: TestStores,
     db: Db,
     queue: Queue,
     script: Arc<Script>,
@@ -494,7 +493,7 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
         amount: Decimal::from(5),
     };
     assert!(
-        base::WalletIndexStore::settle(&fixture.storage, &alice, &chain)
+        base::WalletIndexStore::settle(&fixture.storage, &alice, chain.position + 1, &chain)
             .await
             .unwrap()
     );

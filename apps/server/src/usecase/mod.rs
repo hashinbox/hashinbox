@@ -37,11 +37,17 @@ pub(crate) use networks::Chains;
 pub(crate) use nodes::Open;
 #[cfg(test)]
 pub(crate) use nodes::http;
-pub(crate) use transport::{NO_ENABLED_ENDPOINT, Served, Transport};
+pub(crate) use transport::{NO_ENABLED_ENDPOINT, OrgTransport, Served, Transport};
 
 /// `network` as events name it: `chain/name`.
 pub(crate) fn network_label(network: &base::Network) -> String {
     format!("{}/{}", network.chain, network.name)
+}
+
+/// The span a server network job runs in: names `network=chain/name` with no
+/// organization (`org_id = NULL`).
+pub(crate) fn server_network_span(network: &base::Network) -> tracing::Span {
+    tracing::info_span!("network", network = %network_label(network))
 }
 
 /// The span a network's work runs in: every event inside names it

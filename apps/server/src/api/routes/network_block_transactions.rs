@@ -81,7 +81,7 @@ async fn list(
     // In block order.
     let transactions = dsql::with_conn(&state.db, async |c| {
         dsql::read(c, async |tx| {
-            let Some(block) = block::db::get_by_position(tx, &org, &network, position)
+            let Some(block) = block::db::get_by_position(tx, &network, position)
                 .await
                 .optional()?
             else {

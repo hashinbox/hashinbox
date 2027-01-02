@@ -97,7 +97,7 @@ use crate::{
         wallet::WalletId,
     },
     usecase::{
-        Containers, NO_ENABLED_ENDPOINT, Served as _, containers::Container,
+        Containers, NO_ENABLED_ENDPOINT, Served as _, containers::OrgContainer,
         indexes::transaction as transaction_indexes,
     },
 };
@@ -154,7 +154,7 @@ pub(crate) struct Broadcast {
 /// One run of one payment: its organization, and that one's container.
 struct Payment {
     org: OrgId,
-    container: Arc<Container>,
+    container: Arc<OrgContainer>,
     db: Db,
 }
 
@@ -431,15 +431,13 @@ impl Payment {
                         .optional()?,
                 );
             }
-            let confirmed = network_index::db::get_confirmed(tx, &self.org, network)
+            let confirmed = network_index::db::get_confirmed(tx, network)
                 .await
                 .optional()?;
             let height = match confirmed {
-                Some(confirmed) => {
-                    block::db::get_height_at_or_below(tx, &self.org, network, confirmed)
-                        .await
-                        .optional()?
-                }
+                Some(confirmed) => block::db::get_height_at_or_below(tx, network, confirmed)
+                    .await
+                    .optional()?,
                 None => None,
             };
             Ok::<_, error::Error>((indexes, height))
@@ -1004,10 +1002,12 @@ impl Payment {
 /// with its legs (the `transaction` model; a mined one stays) and its
 /// index (the `transaction_index` model).
 async fn delete(conn: &mut Conn, org: &OrgId, ids: &[TransactionId]) -> error::Result<()> {
-    transaction::db::delete_pending(conn, org, ids).await?;
+    // Delete transaction indexes before pending transactions to match
+    // `blocks::keep` lock order (`transaction_index` -> `transaction`).
     for id in ids {
         transaction_index::db::delete(conn, org, id).await?;
     }
+    transaction::db::delete_pending(conn, org, ids).await?;
     Ok(())
 }
 

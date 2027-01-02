@@ -346,7 +346,7 @@ pub(crate) mod db {
     /// Marks transaction `id`, kept pending, mined at `position` with its
     /// outcome (state succeeded, or reverted without a reason), as the
     /// chain's `Confirmer` judged it: no block is kept for it. A reorg's
-    /// [`update_pending_from`] sets it pending again.
+    /// [`update_pending_from_all`] sets it pending again.
     ///
     /// # Errors
     ///
@@ -399,45 +399,40 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// `$org`'s transactions of `$network` mined at or above `$from`.
+    /// Every organization's transactions of `$network` mined at or above
+    /// `$from`.
     macro_rules! mined_from {
-        ($org:expr, $network:expr, $from:expr) => {
+        ($network:expr, $from:expr) => {
             transactions::table
-                .filter(transactions::org_id.eq($org))
                 .filter(transactions::chain.eq($network.chain.as_str()))
                 .filter(transactions::network.eq(&$network.name))
                 .filter(transactions::position.ge($from))
         };
     }
 
-    /// Deletes `network`'s transactions mined at or above `from` that this
-    /// server did not broadcast (`broadcasted_at` NULL): a reorg's, their
-    /// legs with them (the `leg.transaction` cascade); they come back when
-    /// the new fork is read. How many.
-    pub(crate) async fn delete_unbroadcast_from(
+    /// Deletes `network`'s transactions across all organizations mined at or
+    /// above `from` that this server did not broadcast (`broadcasted_at`
+    /// NULL): a reorg's, their legs with them (the `leg.transaction` cascade).
+    /// How many.
+    pub(crate) async fn delete_unbroadcast_from_all(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::delete(
-            mined_from!(org, network, from).filter(transactions::broadcasted_at.is_null()),
-        )
-        .execute(conn)
-        .await
+        diesel::delete(mined_from!(network, from).filter(transactions::broadcasted_at.is_null()))
+            .execute(conn)
+            .await
     }
 
-    /// Sets `network`'s transactions mined at or above `from` pending (no
-    /// block, position or order, state pending): a reorg's, once only this
-    /// server's sends are left there, so their spend stays counted while
-    /// they may land in the new fork. How many.
-    pub(crate) async fn update_pending_from(
+    /// Sets `network`'s transactions across all organizations mined at or
+    /// above `from` pending (a reorg's, once only this server's sends are left
+    /// there). How many.
+    pub(crate) async fn update_pending_from_all(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::update(mined_from!(org, network, from))
+        diesel::update(mined_from!(network, from))
             .set((
                 transactions::block.eq(None::<String>),
                 transactions::position.eq(None::<i64>),
@@ -517,11 +512,7 @@ pub(crate) mod db {
     ) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
         let read = transactions::table
-            .inner_join(
-                block::table.on(block::org_id
-                    .eq(transactions::org_id)
-                    .and(block::id.nullable().eq(transactions::block))),
-            )
+            .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
             .select((

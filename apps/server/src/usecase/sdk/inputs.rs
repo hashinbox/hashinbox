@@ -7,6 +7,17 @@ use base::{Address, InputStore, Inputs, Network};
 use super::Stores;
 use crate::models::leg;
 
+/// Placeholder [`InputStore`] for the server RX container, which never builds
+/// transactions.
+pub(super) struct NoInputs;
+
+#[async_trait::async_trait]
+impl InputStore for NoInputs {
+    async fn find_unspent(&self, _addresses: &[Address]) -> ::error::Result<Inputs> {
+        Ok(Inputs::default())
+    }
+}
+
 #[async_trait::async_trait]
 impl InputStore for Stores {
     async fn find_unspent(&self, addresses: &[Address]) -> ::error::Result<Inputs> {

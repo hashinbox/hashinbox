@@ -140,7 +140,7 @@ async fn create(
     let Json(request) = request?;
     request.validate()?;
     let new = request.wallet();
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let (created, wallet) = dsql::with_conn(&state.db, async |c| {
         wallets::create(&container, c, &org, new).await
     })
@@ -236,7 +236,7 @@ async fn read(
         id = path.id
     );
     // In its chain's canonical form; never its key.
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let id = WalletId::of(&container.parse(&WalletId::parse(&path.id)?)?)?;
     let found = dsql::with_conn(&state.db, async |c| {
         wallet::db::get(c, &org, &id).await.optional()

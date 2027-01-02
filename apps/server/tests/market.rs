@@ -12,7 +12,10 @@ use diesel::{sql_types::Nullable, sql_types::Text};
 
 use super::{
     storage::{address, conn, pending, record, watch},
-    support::{db::seeded, scripted::network},
+    support::{
+        db::{TestStores, seeded},
+        scripted::network,
+    },
 };
 use crate::{
     db::Db,
@@ -25,7 +28,6 @@ use crate::{
     },
     usecase::{
         market::{Market, tests::Fixed},
-        sdk::Stores,
         workers::market::Candles,
     },
 };
@@ -68,7 +70,7 @@ fn some(text: &str) -> Option<String> {
 }
 
 /// Alice watched, then block 0 mined at [`MINED`], paying her 1.5 BTC.
-async fn mined(storage: &Stores) {
+async fn mined(storage: &TestStores) {
     let network = network();
     watch(storage, &address(&network, "alice"), 0).await;
     let mut zero = block(
@@ -271,7 +273,7 @@ async fn a_leg_of_the_current_hour_is_valued_from_memory() {
         quote("binance", "64000", MINED - 5),
         quote("kraken", "64002", MINED - 5),
     ]);
-    mined(&Stores::new(db.clone(), OrgId::default_org(), latest)).await;
+    mined(&TestStores::new(db.clone(), OrgId::default_org(), latest)).await;
     assert!(kept(&db).await.is_empty(), "no candle kept");
     assert_eq!(
         usd(&directory).await,
@@ -287,7 +289,7 @@ async fn a_leg_is_valued_at_the_latest_price_whatever_its_hour() {
         quote("binance", "70000", HOUR + 7200),
         quote("kraken", "60000", HOUR),
     ]);
-    mined(&Stores::new(db.clone(), OrgId::default_org(), latest)).await;
+    mined(&TestStores::new(db.clone(), OrgId::default_org(), latest)).await;
     assert_eq!(
         usd(&directory).await,
         [[some("105000"), some("105000"), some("0")]],
@@ -306,7 +308,7 @@ async fn a_leg_with_no_price_has_none_and_counts_zero() {
 async fn a_reorg_resets_the_usd_totals() {
     let (_, db, directory) = seeded().await;
     let latest = cached(&[quote("binance", "2", MINED)]);
-    let storage = Stores::new(db.clone(), OrgId::default_org(), latest);
+    let storage = TestStores::new(db.clone(), OrgId::default_org(), latest);
     let network = network();
     watch(&storage, &address(&network, "alice"), 0).await;
     record(&db, &pending(&network, "s", "alice", 300_000_000)).await;

@@ -19,6 +19,9 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useState, type SubmitEvent } from 'react';
 import {
+  allEndpointsCreate,
+  allNetworkEndpointsCreate,
+  allNetworkEndpointTest,
   endpointsCreate,
   networkEndpointsCreate,
   networkEndpointTest,
@@ -60,6 +63,7 @@ function failed(setProblem: (problem: string) => void) {
 export function AddNodes({
   networks,
   chains,
+  global,
   open,
   onClose,
   onAdded,
@@ -68,6 +72,8 @@ export function AddNodes({
   networks: ConfiguredNetwork[];
   /** Every chain the server runs: what a new network may be. */
   chains: string[];
+  /** Whether the caller manages platform-wide networks (`/api/networks*`). */
+  global: boolean;
   open: boolean;
   onClose: () => void;
   onAdded: (changed: NetworkEndpoints[]) => void;
@@ -83,11 +89,12 @@ export function AddNodes({
         <Tab label="Own node" />
       </Tabs>
       {tab === 0 ? (
-        <FromProvider networks={networks} onClose={onClose} onAdded={onAdded} />
+        <FromProvider networks={networks} global={global} onClose={onClose} onAdded={onAdded} />
       ) : (
         <OwnNode
           networks={networks}
           chains={chains}
+          global={global}
           onClose={onClose}
           onAdded={onAdded}
           onCreated={onCreated}
@@ -104,10 +111,12 @@ export function AddNodes({
  */
 function FromProvider({
   networks,
+  global,
   onClose,
   onAdded,
 }: {
   networks: ConfiguredNetwork[];
+  global: boolean;
   onClose: () => void;
   onAdded: (changed: NetworkEndpoints[]) => void;
 }) {
@@ -151,7 +160,7 @@ function FromProvider({
     };
     setBusy(true);
     setProblem(null);
-    endpointsCreate(api, { body })
+    (global ? allEndpointsCreate : endpointsCreate)(api, { body })
       .then((answer) => onAdded(answer.networks))
       .catch(failed(setProblem))
       .finally(() => setBusy(false));
@@ -357,18 +366,21 @@ function httpUrl(text: string): URL | null {
 function OwnNode({
   networks,
   chains,
+  global,
   onClose,
   onAdded,
   onCreated,
 }: {
   networks: ConfiguredNetwork[];
   chains: string[];
+  global: boolean;
   onClose: () => void;
   onAdded: (changed: NetworkEndpoints[]) => void;
   onCreated: () => void;
 }) {
-  // A new network needs full `networks`, more than the nodes' `networks.endpoints`.
-  const creates = useCan(networksCreateOperation);
+  // A new network needs full global `networks`, more than `networks.endpoints`.
+  const canCreate = useCan(networksCreateOperation);
+  const creates = global && canCreate;
   const [picked, setPicked] = useState(networks[0] ? name(networks[0]) : creates ? NEW : '');
   const [url, setUrl] = useState('');
   const [headers, setHeaders] = useState<{ name: string; value: string }[]>([]);
@@ -427,7 +439,10 @@ function OwnNode({
     setBusy(true);
     setProblem(null);
     setTold(null);
-    networkEndpointTest(api, { ...path, body: { url: endpoint } })
+    (global ? allNetworkEndpointTest : networkEndpointTest)(api, {
+      ...path,
+      body: { url: endpoint },
+    })
       .then((info) => setTold(`Serves ${info.chain_id}, this network; tip #${String(info.tip)}.`))
       .catch(failed(setProblem))
       .finally(() => setBusy(false));
@@ -445,7 +460,10 @@ function OwnNode({
         setPicked(`${atChain}/${atNetwork}`);
         onCreated();
       }
-      const added = await networkEndpointsCreate(api, { ...path, body: { endpoints: [endpoint] } });
+      const added = await (global ? allNetworkEndpointsCreate : networkEndpointsCreate)(api, {
+        ...path,
+        body: { endpoints: [endpoint] },
+      });
       onAdded([added]);
     } catch (error) {
       failed(setProblem)(error);
@@ -655,11 +673,13 @@ function OwnNode({
  */
 export function AddNode({
   network,
+  global,
   open,
   onClose,
   onAdded,
 }: {
   network: ConfiguredNetwork;
+  global: boolean;
   open: boolean;
   onClose: () => void;
   onAdded: () => void;
@@ -680,7 +700,7 @@ export function AddNode({
     };
     setBusy(true);
     setProblem(null);
-    endpointsCreate(api, { body })
+    (global ? allEndpointsCreate : endpointsCreate)(api, { body })
       .then(() => {
         close();
         onAdded();

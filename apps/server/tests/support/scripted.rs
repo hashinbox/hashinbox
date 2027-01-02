@@ -2,7 +2,11 @@
 //! broadcasts, balances and chain answer as its [`Script`] says, composed
 //! from `base::testing` doubles.
 
-use std::{cell::RefCell, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
 
 use base::{
     Asset, AssetInfo, Assets, Chain, Indexer, Line, Network, NetworkConfig, Networked, Service,
@@ -13,7 +17,10 @@ use error::Context as _;
 
 use crate::{
     models::organization::OrgId,
-    usecase::{Containers, containers::Container},
+    usecase::{
+        Containers, OrgTransport, Transport,
+        containers::{Container, OrgContainer},
+    },
 };
 
 /// The scripted network.
@@ -261,51 +268,134 @@ fn config(max_depth: Option<u64>) -> NetworkConfig {
     }
 }
 
-/// The container of the scripted network over `db`.
+type ScriptEntry = (Weak<Container>, Arc<Script>, Option<u64>);
+
+/// Remembers the script and depth limit behind each live global test
+/// container so [`running`] can build matching per-organization containers
+/// without repeating arguments at every call site.
+fn scripts() -> &'static Mutex<Vec<ScriptEntry>> {
+    static SCRIPTS: OnceLock<Mutex<Vec<ScriptEntry>>> = OnceLock::new();
+    SCRIPTS.get_or_init(Mutex::default)
+}
+
+fn remember(container: &Arc<Container>, script: Arc<Script>, max_depth: Option<u64>) {
+    let mut table = scripts().lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|(weak, ..)| weak.strong_count() > 0);
+    table.push((Arc::downgrade(container), script, max_depth));
+}
+
+fn recall(container: &Arc<Container>) -> (Arc<Script>, Option<u64>) {
+    let target = Arc::downgrade(container);
+    let table = scripts().lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|(weak, ..)| Weak::ptr_eq(weak, &target))
+        .map(|(_, script, depth)| (script.clone(), *depth))
+        .unwrap_or_else(|| (Arc::default(), None))
+}
+
+/// The global container of the scripted network over `db`.
 pub(crate) fn container(db: &crate::db::Db, script: Arc<Script>) -> Arc<Container> {
     limited(db, &OrgId::default_org(), script, None)
 }
 
-/// `container` as organization `default`'s, the only one that runs here.
+/// `container` as the shared global container, with organization `default`'s
+/// container sharing its live fallback transport when the scripted network is
+/// registered on `container`.
 pub(crate) fn running(db: &crate::db::Db, container: &Arc<Container>) -> Arc<Containers> {
     let queue = crate::usecase::tasks::queue(db.clone());
-    let none = Containers::new(db.clone(), queue, Default::default(), Default::default());
-    Arc::new(none.with(OrgId::default_org(), container.clone()))
+    let containers = Containers::new(db.clone(), queue, Default::default(), Default::default())
+        .with_server(container.clone());
+    let containers = match container.transport(&network()) {
+        Ok(fallback) => {
+            let (script, max_depth) = recall(container);
+            let default = org_container(
+                db,
+                &OrgId::default_org(),
+                script,
+                max_depth,
+                (*fallback).clone(),
+            );
+            containers.with(OrgId::default_org(), default)
+        }
+        Err(_) => containers,
+    };
+    Arc::new(containers)
 }
 
-/// [`running`], and `script`'s network for each of `orgs` too.
+/// One shared global container and one per-organization container for each
+/// organization in `orgs`, all falling back to the shared global transport.
 pub(crate) fn running_each(
     db: &crate::db::Db,
     script: &Arc<Script>,
     orgs: &[&str],
 ) -> Arc<Containers> {
+    let global = container(db, script.clone());
+    let fallback = (*global.transport(&network()).expect("scripted network")).clone();
     let queue = crate::usecase::tasks::queue(db.clone());
-    let none = Containers::new(db.clone(), queue, Default::default(), Default::default());
-    let every = orgs.iter().fold(none, |containers, org| {
+    let base = Containers::new(db.clone(), queue, Default::default(), Default::default())
+        .with_server(global);
+    let every = orgs.iter().fold(base, |containers, org| {
         let org = OrgId::parse(org).expect("an id");
-        let container = limited(db, &org, script.clone(), None);
-        containers.with(org, container)
+        let built = org_container(db, &org, script.clone(), None, fallback.clone());
+        containers.with(org, built)
     });
     Arc::new(every)
 }
 
-/// [`container`] of `org`, with a depth limit of `max_depth` positions.
+/// Server [`container`], with a depth limit of `max_depth` positions.
 pub(crate) fn limited(
     db: &crate::db::Db,
-    org: &OrgId,
+    _org: &OrgId,
     script: Arc<Script>,
     max_depth: Option<u64>,
 ) -> Arc<Container> {
-    let container = Container::new(crate::usecase::sdk::Stores::storage(
+    let container = Container::new(crate::usecase::sdk::ServerStores::storage(
         db.clone(),
-        org.clone(),
         Default::default(),
     ));
     let config = config(max_depth);
     let node: Arc<dyn rpc::Client> = Arc::new(rpc::testing::Script::default());
 
-    let transport =
-        crate::usecase::Transport::from_clients::<Unasked>(&config, vec![node], Some(db.clone()));
+    let transport = Transport::from_clients::<Unasked>(&config, vec![node], Some(db.clone()));
+    SCRIPT.set(Some(script.clone()));
+    container.register::<Scripted>(config, transport);
+    let container = Arc::new(container);
+    remember(&container, script, max_depth);
+    container
+}
+
+/// Per-organization container of `org` with depth limit `max_depth` and a
+/// default fallback platform transport (for tests calling `wallets::create_index`
+/// directly).
+pub(crate) fn limited_org(
+    db: &crate::db::Db,
+    org: &OrgId,
+    script: Arc<Script>,
+    max_depth: Option<u64>,
+) -> Arc<OrgContainer> {
+    let global = limited(db, org, script.clone(), max_depth);
+    let fallback = (*global.transport(&network()).expect("scripted network")).clone();
+    org_container(db, org, script, max_depth, fallback)
+}
+
+/// Per-organization container for `org` backed by [`OrgTransport`] whose
+/// fallback is the global container's platform `Transport`.
+pub(crate) fn org_container(
+    db: &crate::db::Db,
+    org: &OrgId,
+    script: Arc<Script>,
+    max_depth: Option<u64>,
+    fallback: Transport,
+) -> Arc<OrgContainer> {
+    let container = OrgContainer::new(crate::usecase::sdk::Stores::storage(
+        db.clone(),
+        org.clone(),
+    ));
+    let config = config(max_depth);
+    let custom =
+        Transport::new::<Unasked>(&config, db.clone(), crate::usecase::http, rpc::Policy::Any);
+    let transport = OrgTransport::new(custom, fallback);
     SCRIPT.set(Some(script));
     container.register::<Scripted>(config, transport);
     Arc::new(container)

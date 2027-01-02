@@ -68,10 +68,13 @@ impl App {
     ) -> Self {
         let (db, directory) = db::fresh().await;
         clear(&db).await;
-        let container = Container::new(usecase::sdk::Stores::storage(
+        let server = Container::new(usecase::sdk::ServerStores::storage(
+            db.clone(),
+            Default::default(),
+        ));
+        let org = Container::new(usecase::sdk::Stores::storage(
             db.clone(),
             OrgId::default_org(),
-            Default::default(),
         ));
         for (network, nodes) in networks {
             let urls: Vec<String> = (0..nodes.len())
@@ -79,11 +82,30 @@ impl App {
                 .collect();
             seed(&db, network.clone(), urls).await;
             let transport = usecase::Transport::from_clients::<T::Info>(&network, nodes, None);
-            container.register::<T::Factory>(network, transport);
+            let custom = usecase::Transport::new::<T::Info>(
+                &network,
+                db.clone(),
+                usecase::http,
+                rpc::Policy::Any,
+            );
+            let org_transport = usecase::OrgTransport::new(custom, transport.clone());
+            server.register::<T::Factory>(network.clone(), transport);
+            org.register::<T::Factory>(network, org_transport);
         }
+        let queue = usecase::tasks::queue(db.clone());
+        let containers = Arc::new(
+            usecase::Containers::new(
+                db.clone(),
+                queue.clone(),
+                Default::default(),
+                Default::default(),
+            )
+            .with_server(Arc::new(server))
+            .with(OrgId::default_org(), Arc::new(org)),
+        );
         let state = Arc::new(AppState {
-            containers: scripted::running(&db, &Arc::new(container)),
-            queue: usecase::tasks::queue(db.clone()),
+            containers,
+            queue,
             logs: crate::usecase::logs::feed(),
             db: db.clone(),
             candles: Default::default(),
@@ -148,8 +170,8 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
     dsql::begin(&mut conn, async |tx| {
         let (chain, name) = (network.network.chain.to_string(), network.network.name);
         diesel::sql_query(
-            "INSERT INTO network (org_id, chain, network, chain_id, testnet, enabled, \
-             block_time_ms, confirmations, settings) VALUES ('default', $1, $2, $3, $4, TRUE, $5, $6, $7)",
+            "INSERT INTO network (chain, network, chain_id, testnet, enabled, \
+             block_time_ms, confirmations, settings) VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7)",
         )
         .bind::<Text, _>(&chain)
         .bind::<Text, _>(&name)
@@ -168,8 +190,8 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
                 base::AssetKind::Contract => "contract",
             };
             diesel::sql_query(
-                "INSERT INTO network_asset (org_id, chain, network, asset, kind, contract, \
-                 ticker, decimals) VALUES ('default', $1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO network_asset (chain, network, asset, kind, contract, \
+                 ticker, decimals) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)
@@ -184,7 +206,7 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
         for (position, url) in urls.iter().enumerate() {
             diesel::sql_query(
                 "INSERT INTO network_endpoint (org_id, chain, network, url, position) \
-                 VALUES ('default', $1, $2, $3, $4)",
+                 VALUES (NULL, $1, $2, $3, $4)",
             )
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)

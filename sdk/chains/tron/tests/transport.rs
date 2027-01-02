@@ -1,11 +1,14 @@
 //! `Rest` against a loopback node: each method's path and body, the URL's
 //! headers and query, how a refusal maps, an unknown method.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use base::TransactionErrorKind;
 use chain_tron::{Client, REFUSAL, Rest, testing::fixtures::config};
-use rpc::{Batch, Call, Client as _, Endpoint, Error, Request};
+use rpc::{Batch, Call, Client as _, Endpoint, Error, Policy, Request};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -220,4 +223,66 @@ async fn an_unknown_method_is_refused_locally() {
         .unwrap_err();
     assert!(error.to_string().contains("`nope`"), "{error}");
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// HTTP redirects are never followed: a 302 to an internal target returns
+/// `HttpStatus(302)` without contacting the redirect target.
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let seen = target_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok((mut stream, _)) = target.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_port = redirector.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = redirector.accept().await.unwrap();
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{target_port}/wallet/getblock\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let node = rest(&format!("http://127.0.0.1:{redirector_port}"));
+    let err = node
+        .request(Request::new("getblock", json!({})))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::HttpStatus(302, _)), "{err:?}");
+    assert_eq!(target_hits.load(Ordering::Relaxed), 0);
+}
+
+/// `Policy::Public` rejects loopback and private Tron endpoints before
+/// creating a client or dialing.
+#[test]
+fn public_policy_rejects_loopback_and_private_endpoints() {
+    for url in [
+        "http://127.0.0.1:8090",
+        "http://169.254.169.254",
+        "http://localhost:8090",
+        "http://postgres:5432",
+    ] {
+        let endpoint = Endpoint::new(url);
+        let err =
+            Rest::with_policy(&endpoint.parse().unwrap(), endpoint, Policy::Public).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfiguration(_)),
+            "{url}: {err:?}"
+        );
+    }
+    let endpoint = Endpoint::new("https://api.trongrid.io");
+    assert!(Rest::with_policy(&endpoint.parse().unwrap(), endpoint, Policy::Public).is_ok());
 }

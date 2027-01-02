@@ -7,7 +7,7 @@ use base::{
     TransactionIndexStore,
 };
 
-use super::Stores;
+use super::{ServerStores, Stores};
 
 use crate::models::{
     transaction::{self, Transaction, TransactionId},
@@ -21,19 +21,17 @@ fn id(index: &TransactionIndex) -> error::Result<TransactionId> {
 }
 
 #[async_trait::async_trait]
-impl TransactionIndexStore for Stores {
-    /// The index first (the chain's reads), then its write.
-    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
-        let index = index.index().await?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::insert(c, &self.org, &index).await
-        })
-        .await
+impl TransactionIndexStore for ServerStores {
+    async fn insert(&self, _index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes must be inserted through an organization store"
+        )
     }
 
     async fn find_all(&self, network: &Network) -> ::error::Result<Vec<TransactionIndex>> {
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::find_all(c, &self.org, network).await
+            transaction_index::db::find_all_orgs(c, network).await
         })
         .await
     }
@@ -41,7 +39,7 @@ impl TransactionIndexStore for Stores {
     async fn move_start(&self, index: &TransactionIndex, start: u64) -> ::error::Result<()> {
         let id = id(index)?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::move_start(c, &self.org, &id, start).await
+            transaction_index::db::move_start_all(c, &id, start).await
         })
         .await
     }
@@ -53,51 +51,114 @@ impl TransactionIndexStore for Stores {
         reason: Option<&str>,
     ) -> ::error::Result<()> {
         let id = id(index)?;
+        let at = index.progress.indexed_at.map(i64::try_from).transpose()?;
         dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::update_state(c, &self.org, &id, state, reason).await
+            transaction_index::db::update_state_all(c, &id, at, state, reason).await
         })
         .await?;
         Ok(())
     }
 
-    /// One write, no block kept.
     async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> ::error::Result<()> {
         let id = id(index)?;
         let mut conn = self.db.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            // Found: its outcome on its transaction row, as a block
-            // read would leave it.
-            if let Some(found) = confirmed.found {
-                transaction::db::update_mined(tx, &self.org, &id, found, confirmed.reverted)
-                    .await?;
+            let orgs = transaction_index::db::find_orgs_by_id(tx, &id).await?;
+            for org in orgs {
+                if let Some(found) = confirmed.found {
+                    transaction::db::update_mined(tx, &org, &id, found, confirmed.reverted).await?;
+                }
+                transaction_index::db::settle(tx, &org, &id, confirmed).await?;
             }
-            transaction_index::db::settle(tx, &self.org, &id, confirmed).await
-        })
-        .await
-    }
-
-    /// One write: `no_data`, and its transaction forgotten while pending
-    /// (`jump`).
-    async fn give_up(&self, index: &TransactionIndex) -> ::error::Result<()> {
-        let id = id(index)?;
-        let mut conn = self.db.conn().await?;
-        dsql::begin(&mut conn, async |tx| {
-            indexes::forget(tx, &self.org, &[&id], Why::Jump).await?;
-            // Given up whether or not its transaction is pending; after it, as
-            // a payment's own writes go, so the two never wait for each other.
-            transaction_index::db::give_up(tx, &self.org, &[&id], Why::Jump.as_str()).await?;
             Ok::<_, error::Error>(())
         })
         .await
     }
 
-    async fn delete(&self, index: &TransactionIndex) -> ::error::Result<()> {
+    async fn give_up(&self, index: &TransactionIndex) -> ::error::Result<()> {
         let id = id(index)?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::delete(c, &self.org, &id).await
+        let mut conn = self.db.conn().await?;
+        dsql::begin(&mut conn, async |tx| {
+            let orgs = transaction_index::db::find_orgs_by_id(tx, &id).await?;
+            for org in orgs {
+                indexes::forget(tx, &org, &[&id], Why::Jump).await?;
+                transaction_index::db::give_up(tx, &org, &[&id], Why::Jump.as_str()).await?;
+            }
+            Ok::<_, error::Error>(())
         })
-        .await?;
-        Ok(())
+        .await
+    }
+
+    async fn delete(&self, _index: &TransactionIndex) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes must be deleted through an organization store"
+        )
+    }
+
+    async fn find_sent(&self, _sender: &Address) -> ::error::Result<Vec<base::Transaction>> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionIndexStore for Stores {
+    async fn insert(&self, _index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are inserted directly through transaction_index::db::insert"
+        )
+    }
+
+    async fn find_all(&self, _network: &Network) -> ::error::Result<Vec<TransactionIndex>> {
+        error::bail!(
+            Internal,
+            "transaction indexes are read only through the server container"
+        )
+    }
+
+    async fn move_start(&self, _index: &TransactionIndex, _start: u64) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are updated only through the server container"
+        )
+    }
+
+    async fn set_state(
+        &self,
+        _index: &TransactionIndex,
+        _state: IndexState,
+        _reason: Option<&str>,
+    ) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are updated only through the server container"
+        )
+    }
+
+    async fn settle(
+        &self,
+        _index: &TransactionIndex,
+        _confirmed: &Confirmed,
+    ) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are settled only through the server container"
+        )
+    }
+
+    async fn give_up(&self, _index: &TransactionIndex) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are given up only through the server container"
+        )
+    }
+
+    async fn delete(&self, _index: &TransactionIndex) -> ::error::Result<()> {
+        error::bail!(
+            Internal,
+            "transaction indexes are deleted directly through transaction_index::db::delete"
+        )
     }
 
     async fn find_sent(&self, sender: &Address) -> ::error::Result<Vec<base::Transaction>> {

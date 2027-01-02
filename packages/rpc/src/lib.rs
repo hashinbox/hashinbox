@@ -9,6 +9,7 @@ mod error;
 pub mod events;
 mod http;
 mod node;
+mod policy;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod value;
@@ -26,6 +27,7 @@ pub use endpoint::{Endpoint, Params, Url};
 pub use error::{Error, Failure};
 pub use http::{Http, HttpParams};
 pub use node::{Node, node};
+pub use policy::{Policy, is_public_ip};
 pub use value::RawJson;
 
 /// One request of a [`Batch`].

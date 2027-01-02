@@ -131,22 +131,20 @@ pub(crate) async fn read(conn: &mut Conn, rows: &Rows) -> Result<Stats, Error> {
     let clock = i64::try_from(clock).wrap(Kind::Internal)?;
     let stats = dsql::read(conn, async |tx| {
         let count = |value: i64| u64::try_from(value).unwrap_or_default();
-        let blocks = block::db::count(tx, rows).await?;
+        let blocks = block::db::count(tx).await?;
         let (transactions, reverted, pending) = transaction::db::count(tx, rows).await?;
         let (triggers, enabled) = trigger::db::count(tx, rows).await?;
         let jobs = Jobs::of(task::db::count_by_status(tx, rows).await?);
 
         // Chain time ends at the newest kept block: a skewed clock or a lagging
         // indexer leaves no empty hours.
-        let newest = block::db::get_newest_stamp(tx, rows)
-            .await?
-            .unwrap_or(clock);
+        let newest = block::db::get_newest_stamp(tx).await?.unwrap_or(clock);
         let first = first_hour(newest);
         let mut chain = hours(first, |start| ChainHour {
             start,
             ..ChainHour::default()
         });
-        for (hour, n) in block::db::count_by_hour(tx, rows, first).await? {
+        for (hour, n) in block::db::count_by_hour(tx, first).await? {
             if let Some(one) = at(&mut chain, hour) {
                 one.blocks = count(n);
             }

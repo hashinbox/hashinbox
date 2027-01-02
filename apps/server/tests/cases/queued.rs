@@ -3,7 +3,7 @@
 
 use base::testing::{Caps, TestChain};
 
-use super::{App, accepted, at_tip, funded, indexed, stall, unfinished_rounds, until};
+use super::{App, accepted, at_tip, funded, indexed, payout, stall, unfinished_rounds, until};
 
 pub(super) const NEEDS: Caps = Caps::NONE;
 
@@ -12,6 +12,9 @@ pub(super) fn prepare<T: TestChain>(_chain: &T) {}
 pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     let payer = funded(app, chain).await;
     let payee = indexed(app, chain).await;
+    // Register an enabled trigger (watching unfunded `payee`, so it never fires)
+    // so the global indexer queues trigger rounds for this organization.
+    payout(app, chain, &["watch"], &payee, &payer).await;
     stall(chain);
     let stuck = app.api.send(&payer, "native", &payee.address, "0.25").await;
     until("one round waiting behind the send", || async {

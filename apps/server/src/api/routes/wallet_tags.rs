@@ -141,7 +141,7 @@ async fn add(
     );
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     dsql::with_conn(&state.db, async |c| {
         wallets::set_tag(&container, c, &org, &id, path.tag, true).await
     })
@@ -180,7 +180,7 @@ async fn remove(
     );
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     dsql::with_conn(&state.db, async |c| {
         wallets::set_tag(&container, c, &org, &id, path.tag, false).await
     })

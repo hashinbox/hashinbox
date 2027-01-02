@@ -10,8 +10,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    block (org_id, id) {
-        org_id -> Text,
+    block (id) {
         id -> Text,
         chain -> Text,
         network -> Text,
@@ -98,8 +97,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    network (org_id, chain, name) {
-        org_id -> Text,
+    network (chain, name) {
         chain -> Text,
         #[sql_name = "network"]
         name -> Text,
@@ -116,8 +114,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    network_asset (org_id, chain, network, asset) {
-        org_id -> Text,
+    network_asset (chain, network, asset) {
         chain -> Text,
         network -> Text,
         asset -> Text,
@@ -130,8 +127,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    network_index (org_id, chain, network) {
-        org_id -> Text,
+    network_index (chain, network) {
         chain -> Text,
         network -> Text,
         tip -> BigInt,
@@ -216,7 +212,7 @@ diesel::table! {
 diesel::table! {
     network_endpoint (id) {
         id -> BigInt,
-        org_id -> Text,
+        org_id -> Nullable<Text>,
         chain -> Text,
         network -> Text,
         url -> Text,
@@ -235,9 +231,8 @@ diesel::table! {
 
 diesel::table! {
     /// Read-only view `network_state`: a `network` row, and its assets,
-    /// routes, index and nodes as JSON.
-    network_state (org_id, chain, network) {
-        org_id -> Text,
+    /// server routes, index and server nodes (`org_id IS NULL`) as JSON.
+    network_state (chain, network) {
         chain -> Text,
         network -> Text,
         chain_id -> Nullable<Text>,

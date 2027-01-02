@@ -1,7 +1,7 @@
 //! `wallet_index`: one asset of one address being indexed, with its
 //! birthday and the position it is indexed through.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ::trigger::selection::{Index, Selector};
 use base::{Address, Addressed, Asset, Chain, Decimal, Network, Networked, Progress};
@@ -9,7 +9,7 @@ use diesel::{
     deserialize::FromSqlRow,
     expression::AsExpression,
     prelude::*,
-    sql_types::{BigInt, Nullable, Text},
+    sql_types::{BigInt, Integer, Nullable, Text},
 };
 use error::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -222,6 +222,7 @@ impl WalletIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::PgExpressionMethods;
     use dsql::{Conn, prelude::RunQueryDsl};
 
     /// One `wallet_index` row.
@@ -457,32 +458,6 @@ pub(crate) mod db {
             .await
     }
 
-    /// Every index of `network`.
-    ///
-    /// # Errors
-    ///
-    /// When the read fails or a stored value does not decode.
-    pub(crate) async fn find_all(
-        conn: &mut Conn,
-        org: &OrgId,
-        network: &Network,
-    ) -> error::Result<Vec<base::WalletIndex>> {
-        let rows: Vec<Row> = wallet_index::table
-            .inner_join(
-                wallet::table.on(wallet::org_id
-                    .eq(wallet_index::org_id)
-                    .and(wallet::id.eq(wallet_index::wallet_id))),
-            )
-            .filter(wallet_index::org_id.eq(org))
-            .filter(wallet::chain.eq(network.chain.as_str()))
-            .filter(wallet::network.eq(&network.name))
-            .select(Row::as_select())
-            .order((wallet::address, wallet_index::asset))
-            .load(conn)
-            .await?;
-        rows.into_iter().map(Row::progress).collect()
-    }
-
     /// An index's next position: the one after the position it is indexed
     /// through, or its birthday while it has not started.
     macro_rules! next {
@@ -491,56 +466,123 @@ pub(crate) mod db {
         };
     }
 
-    /// `network`'s indexing indexes whose next position is below `below`,
-    /// furthest behind first, at most `limit`.
+    /// Every `wallet_index` joined with its `wallet` on `$network`.
+    macro_rules! of_network {
+        ($network:expr) => {
+            wallet_index::table
+                .inner_join(
+                    wallet::table.on(wallet::org_id
+                        .eq(wallet_index::org_id)
+                        .and(wallet::id.eq(wallet_index::wallet_id))),
+                )
+                .filter(wallet::chain.eq($network.chain.as_str()))
+                .filter(wallet::network.eq(&$network.name))
+        };
+    }
+
+    /// Every index of `network` across all organizations.
     ///
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) async fn find_behind(
+    pub(crate) async fn find_all_orgs(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
-        below: i64,
-        limit: i64,
     ) -> error::Result<Vec<base::WalletIndex>> {
-        let rows: Vec<Row> = wallet_index::table
-            .inner_join(
-                wallet::table.on(wallet::org_id
-                    .eq(wallet_index::org_id)
-                    .and(wallet::id.eq(wallet_index::wallet_id))),
-            )
-            .filter(wallet_index::org_id.eq(org))
-            .filter(wallet::chain.eq(network.chain.as_str()))
-            .filter(wallet::network.eq(&network.name))
-            .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
-            .filter(next!().lt(below))
+        let rows: Vec<Row> = of_network!(network)
             .select(Row::as_select())
-            .order((next!(), wallet::address, wallet_index::asset))
-            .limit(limit)
+            .order((wallet::address, wallet_index::asset, wallet_index::org_id))
             .load(conn)
             .await?;
         rows.into_iter().map(Row::progress).collect()
     }
 
-    /// The lowest next position of `network`'s indexes at or above `from`
-    /// and at or below `through` (`None`: no upper bound), in one query.
-    pub(crate) async fn get_next(
+    /// Every index of `network` across all organizations whose next position
+    /// is below `below`, grouped by `(id, indexed_at)` so organizations
+    /// sharing an address at the same state settle with one balance read while
+    /// keeping started and unstarted states distinct for pruning skips.
+    ///
+    /// # Errors
+    ///
+    /// When the read fails or a stored value does not decode.
+    pub(crate) async fn find_behind_all(
         conn: &mut Conn,
-        org: &OrgId,
+        network: &Network,
+        below: i64,
+        limit: i64,
+    ) -> error::Result<Vec<base::WalletIndex>> {
+        #[derive(QueryableByName)]
+        struct Grouped {
+            #[diesel(sql_type = Text)]
+            id: WalletIndexId,
+            #[diesel(sql_type = Text)]
+            wallet_id: WalletId,
+            #[diesel(sql_type = Text)]
+            asset: String,
+            #[diesel(sql_type = BigInt)]
+            requested_from: i64,
+            #[diesel(sql_type = BigInt)]
+            birthday: i64,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            indexed_at: Option<i64>,
+            #[diesel(sql_type = Integer)]
+            state: i32,
+            #[diesel(sql_type = Nullable<Text>)]
+            reason: Option<String>,
+        }
+
+        let rows: Vec<Grouped> = diesel::sql_query(
+            "SELECT
+                wi.id,
+                wi.wallet_id,
+                wi.asset,
+                MIN(wi.requested_from) AS requested_from,
+                MIN(wi.birthday) AS birthday,
+                wi.indexed_at,
+                0 AS state,
+                NULL::text AS reason
+            FROM wallet_index wi
+            JOIN wallet w ON w.org_id = wi.org_id AND w.id = wi.wallet_id
+            WHERE w.chain = $1
+              AND w.network = $2
+              AND wi.state = 0
+              AND COALESCE(wi.indexed_at + 1, wi.birthday) < $3
+            GROUP BY wi.id, wi.wallet_id, wi.asset, wi.indexed_at, w.address
+            ORDER BY COALESCE(wi.indexed_at + 1, MIN(wi.birthday)), w.address, wi.asset
+            LIMIT $4",
+        )
+        .bind::<Text, _>(network.chain.as_str())
+        .bind::<Text, _>(&network.name)
+        .bind::<BigInt, _>(below)
+        .bind::<BigInt, _>(limit)
+        .load(conn)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Row {
+                    id: row.id,
+                    wallet_id: row.wallet_id,
+                    asset: row.asset,
+                    requested_from: row.requested_from,
+                    birthday: row.birthday,
+                    indexed_at: row.indexed_at,
+                    state: row.state,
+                    reason: row.reason,
+                }
+                .progress()
+            })
+            .collect()
+    }
+
+    /// The lowest next position of `network`'s indexing indexes across all
+    /// organizations at or above `from` and at or below `through`.
+    pub(crate) async fn get_next_all(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
         through: Option<i64>,
     ) -> QueryResult<Option<i64>> {
-        let mut query = wallet_index::table
-            .inner_join(
-                wallet::table.on(wallet::org_id
-                    .eq(wallet_index::org_id)
-                    .and(wallet::id.eq(wallet_index::wallet_id))),
-            )
-            .filter(wallet_index::org_id.eq(org))
-            .filter(wallet::chain.eq(network.chain.as_str()))
-            .filter(wallet::network.eq(&network.name))
+        let mut query = of_network!(network)
             .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
             .filter(next!().ge(from))
             .select(diesel::dsl::min(next!()))
@@ -551,47 +593,145 @@ pub(crate) mod db {
         query.get_result(conn).await
     }
 
-    /// Moves every index `block` (kept) applies to onto its position;
-    /// their ids.
-    pub(crate) async fn advance(
+    /// Moves every index of any organization `block` (kept) applies to onto
+    /// its position: birthday at or below it, and indexed through its parent's
+    /// position (any position from the parent's up to the block's: a skipped
+    /// slot, a settle or a reorg's cap no block sits at), or unset with its
+    /// parent below the birthday (none: the chain's first). Returns their ids
+    /// grouped by organization.
+    pub(crate) async fn advance_all(
         conn: &mut Conn,
-        org: &OrgId,
         block: &Block,
-    ) -> QueryResult<BTreeSet<String>> {
-        // Moves every indexing (state 0) index of network `$1`, `$2` that
-        // the block at position `$3` (its parent at position `$4`) applies
-        // to onto it, and answers their ids: birthday at or below it, and
-        // indexed through its parent's position (nothing lies between the
-        // two, so any position from the parent's up to the block's: a
-        // skipped slot, a settle or a reorg's cap no block sits at), or
-        // unset with its parent below the birthday (none: the chain's
-        // first). By the chain's links, not the kept blocks: an index never
-        // skips a block nobody kept.
-        use wallet_index::{birthday, indexed_at};
-
-        let wallets = wallet::table
-            .filter(wallet::org_id.eq(org))
+    ) -> QueryResult<BTreeMap<OrgId, BTreeSet<String>>> {
+        let in_network = wallet::table
+            .filter(wallet::org_id.eq(wallet_index::org_id))
+            .filter(wallet::id.eq(wallet_index::wallet_id))
             .filter(wallet::chain.eq(&block.chain))
-            .filter(wallet::network.eq(&block.network))
-            .select(wallet::id);
+            .filter(wallet::network.eq(&block.network));
         let parent = block.parent_position.into_sql::<Nullable<BigInt>>();
-        let from_parent = indexed_at.ge(parent).and(indexed_at.lt(block.position));
-        let unstarted = indexed_at
-            .is_null()
-            .and(parent.is_null().or(birthday.nullable().gt(parent)));
-        let ids: Vec<String> = diesel::update(
+        let from_parent = wallet_index::indexed_at
+            .ge(parent)
+            .and(wallet_index::indexed_at.lt(block.position));
+        let unstarted = wallet_index::indexed_at.is_null().and(
+            parent
+                .is_null()
+                .or(wallet_index::birthday.nullable().gt(parent)),
+        );
+        let rows: Vec<(OrgId, String)> = diesel::update(
             wallet_index::table
-                .filter(wallet_index::org_id.eq(org))
                 .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
-                .filter(birthday.le(block.position))
-                .filter(wallet_index::wallet_id.eq_any(wallets))
+                .filter(wallet_index::birthday.le(block.position))
+                .filter(diesel::dsl::exists(in_network))
                 .filter(from_parent.or(unstarted)),
         )
-        .set(indexed_at.eq(block.position))
-        .returning(wallet_index::id)
+        .set(wallet_index::indexed_at.eq(block.position))
+        .returning((wallet_index::org_id, wallet_index::id))
         .load(conn)
         .await?;
-        Ok(ids.into_iter().collect())
+        let mut by_org: BTreeMap<OrgId, BTreeSet<String>> = BTreeMap::new();
+        for (org, id) in rows {
+            by_org.entry(org).or_default().insert(id);
+        }
+        Ok(by_org)
+    }
+
+    /// Moves the birthday of every unstarted index matching `index` across all
+    /// organizations that is currently indexing (`state = Indexing`) and whose
+    /// birthday is below `start` to `start`.
+    ///
+    /// # Errors
+    ///
+    /// When a value is out of range or the write fails.
+    pub(crate) async fn move_start_all(
+        conn: &mut Conn,
+        index: &base::WalletIndex,
+        start: u64,
+    ) -> error::Result<()> {
+        let start = i64::try_from(start)?;
+        diesel::update(
+            wallet_index::table
+                .filter(wallet_index::id.eq(WalletIndexId::of(&index.address, &index.asset)?))
+                .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
+                .filter(wallet_index::indexed_at.is_null())
+                .filter(wallet_index::birthday.lt(start)),
+        )
+        .set(wallet_index::birthday.eq(start))
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Sets the state and reason of every indexing row matching `index` (and
+    /// its `indexed_at`) across all organizations.
+    ///
+    /// # Errors
+    ///
+    /// When a part of the address holds a dot or a position is out of range,
+    /// or the write fails.
+    pub(crate) async fn update_state_all(
+        conn: &mut Conn,
+        index: &base::WalletIndex,
+        state: base::IndexState,
+        reason: Option<&str>,
+    ) -> error::Result<usize> {
+        let id = WalletIndexId::of(&index.address, &index.asset)?;
+        let at = index.progress.indexed_at.map(i64::try_from).transpose()?;
+        let updated = diesel::update(
+            wallet_index::table
+                .filter(wallet_index::id.eq(id))
+                .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
+                .filter(wallet_index::indexed_at.is_not_distinct_from(at)),
+        )
+        .set((
+            wallet_index::state.eq(code(state)),
+            wallet_index::reason.eq(reason),
+        ))
+        .execute(conn)
+        .await?;
+        Ok(updated)
+    }
+
+    /// Every organization whose indexing row for `id` has its next position
+    /// below `below`, in deterministic `org_id` order, with its `indexed_at`.
+    pub(crate) async fn find_behind_orgs(
+        conn: &mut Conn,
+        id: impl AsRef<str>,
+        below: i64,
+    ) -> QueryResult<Vec<(OrgId, Option<i64>)>> {
+        wallet_index::table
+            .filter(wallet_index::id.eq(id.as_ref()))
+            .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
+            .filter(next!().lt(below))
+            .select((wallet_index::org_id, wallet_index::indexed_at))
+            .order(wallet_index::org_id)
+            .load(conn)
+            .await
+    }
+
+    /// Caps every index of `network` across all organizations indexed through
+    /// a position above `to` at `to`, or unsets it when `to` is below its
+    /// birthday. How many.
+    pub(crate) async fn cap_indexed_at_all(
+        conn: &mut Conn,
+        network: &Network,
+        to: i64,
+    ) -> QueryResult<usize> {
+        let in_network = wallet::table
+            .filter(wallet::org_id.eq(wallet_index::org_id))
+            .filter(wallet::id.eq(wallet_index::wallet_id))
+            .filter(wallet::chain.eq(network.chain.as_str()))
+            .filter(wallet::network.eq(&network.name));
+        diesel::update(
+            wallet_index::table
+                .filter(wallet_index::indexed_at.gt(to))
+                .filter(diesel::dsl::exists(in_network)),
+        )
+        .set(wallet_index::indexed_at.eq(diesel::dsl::case_when(
+            wallet_index::birthday.le(to),
+            to.into_sql::<BigInt>(),
+        )))
+        .execute(conn)
+        .await
     }
 
     /// Of `ids`, the indexes behind `mined`: indexed through a position
@@ -613,71 +753,6 @@ pub(crate) mod db {
             .load::<String>(conn)
             .await
             .map(|found| found.into_iter().collect())
-    }
-
-    /// Moves the birthday of `index` to `start` while it has not started.
-    ///
-    /// # Errors
-    ///
-    /// When a value is out of range or the write fails.
-    pub(crate) async fn move_start(
-        conn: &mut Conn,
-        org: &OrgId,
-        index: &base::WalletIndex,
-        start: u64,
-    ) -> error::Result<()> {
-        diesel::update(
-            wallet_index::table
-                .filter(wallet_index::org_id.eq(org))
-                .filter(wallet_index::id.eq(WalletIndexId::of(&index.address, &index.asset)?))
-                .filter(wallet_index::indexed_at.is_null()),
-        )
-        .set(wallet_index::birthday.eq(i64::try_from(start)?))
-        .execute(conn)
-        .await?;
-        Ok(())
-    }
-
-    /// Sets the state and reason of the index of `asset` of `address`, or
-    /// with `None`, of every index of `address`; how many there are.
-    ///
-    /// # Errors
-    ///
-    /// When a part of the address holds a dot, or the write fails.
-    pub(crate) async fn update_state(
-        conn: &mut Conn,
-        org: &OrgId,
-        address: &Address,
-        asset: Option<&str>,
-        state: base::IndexState,
-        reason: Option<&str>,
-    ) -> error::Result<usize> {
-        let changes = (
-            wallet_index::state.eq(code(state)),
-            wallet_index::reason.eq(reason),
-        );
-        let wallet_id = WalletId::of(address)?;
-        Ok(match asset {
-            Some(asset) => {
-                diesel::update(
-                    wallet_index::table
-                        .find((org, Id::child(wallet_id.id(), &[asset])?.to_string())),
-                )
-                .set(changes)
-                .execute(conn)
-                .await?
-            }
-            None => {
-                diesel::update(
-                    wallet_index::table
-                        .filter(wallet_index::org_id.eq(org))
-                        .filter(wallet_index::wallet_id.eq(wallet_id.as_ref())),
-                )
-                .set(changes)
-                .execute(conn)
-                .await?
-            }
-        })
     }
 
     /// Resumes index `id` of a wallet of `org`, indexing, clearing its
@@ -789,36 +864,6 @@ pub(crate) mod db {
         diesel::delete(wallet_index::table.find((org, id.as_ref())))
             .execute(conn)
             .await
-    }
-
-    /// Caps every index of `network` indexed through a position above `to`
-    /// at `to` (a reorg's: `MIN(indexed_at, to)`), or unsets it when `to` is
-    /// below its birthday; it reads on from the next block kept above `to`
-    /// ([`advance`]). How many.
-    pub(crate) async fn cap_indexed_at(
-        conn: &mut Conn,
-        org: &OrgId,
-        network: &Network,
-        to: i64,
-    ) -> QueryResult<usize> {
-        let wallets = wallet::table
-            .filter(wallet::org_id.eq(org))
-            .filter(wallet::chain.eq(network.chain.as_str()))
-            .filter(wallet::network.eq(&network.name))
-            .select(wallet::id);
-        diesel::update(
-            wallet_index::table
-                .filter(wallet_index::org_id.eq(org))
-                .filter(wallet_index::indexed_at.gt(to))
-                .filter(wallet_index::wallet_id.eq_any(wallets)),
-        )
-        // `to`, or NULL when it is below the birthday.
-        .set(wallet_index::indexed_at.eq(diesel::dsl::case_when(
-            wallet_index::birthday.le(to),
-            to.into_sql::<BigInt>(),
-        )))
-        .execute(conn)
-        .await
     }
 
     /// The fully indexed indexes of `network` that `selector` picks among

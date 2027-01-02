@@ -5,7 +5,9 @@
 
 use std::{fmt, time::Duration};
 
-use ::rpc::{Answer, Batch, Client, Endpoint, Error, Failure, HttpParams, RawJson, Request, Url};
+use ::rpc::{
+    Answer, Batch, Client, Endpoint, Error, Failure, HttpParams, Policy, RawJson, Request, Url,
+};
 use error::{bail, ensure};
 use serde_json::Value;
 
@@ -54,21 +56,27 @@ impl fmt::Debug for Rest {
 }
 
 impl Rest {
-    /// The transport of `endpoint`, parsed as `url`; does no I/O.
+    /// The transport of `endpoint`, parsed as `url`, under [`Policy::Any`];
+    /// does no I/O.
     ///
     /// # Errors
     ///
     /// An invalid param ([`Error::InvalidConfiguration`]).
     pub fn new(url: &Url, endpoint: Endpoint) -> Result<Self, Error> {
+        Self::with_policy(url, endpoint, Policy::Any)
+    }
+
+    /// The transport of `endpoint`, parsed as `url`, enforcing `policy`; does
+    /// no I/O.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfiguration`] for an invalid param or a disallowed
+    /// address under `policy`.
+    pub fn with_policy(url: &Url, endpoint: Endpoint, policy: Policy) -> Result<Self, Error> {
         let params = HttpParams::try_from(url)?;
         let timeout = Duration::from_millis(params.timeout_ms);
-        let client = reqwest::Client::builder()
-            .default_headers(params.headers)
-            .timeout(timeout)
-            .build()
-            .map_err(|_| {
-                Error::InvalidConfiguration("Tron HTTP client could not be built".into())
-            })?;
+        let client = policy.client(url, params.headers, timeout)?;
         let size = |bytes: u32| usize::try_from(bytes).unwrap_or(usize::MAX);
         Ok(Self {
             client,
@@ -116,13 +124,25 @@ impl Rest {
             status.is_success(),
             Error::HttpStatus(status.as_u16(), "Tron node rejected the request".into())
         );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
-            bytes.extend_from_slice(&chunk);
+        if let Some(length) = response.content_length() {
             ensure!(
-                bytes.len() <= self.max_response_bytes,
+                length <= self.max_response_bytes as u64,
                 Error::TooLarge("Tron response exceeded its configured limit".into())
             );
+        }
+        let capacity = response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .map_or(0, |length| {
+                length.min(self.max_response_bytes).min(64 * 1024)
+            });
+        let mut bytes = Vec::with_capacity(capacity);
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            ensure!(
+                bytes.len().saturating_add(chunk.len()) <= self.max_response_bytes,
+                Error::TooLarge("Tron response exceeded its configured limit".into())
+            );
+            bytes.extend_from_slice(&chunk);
         }
         answer(bytes)
     }
@@ -180,8 +200,14 @@ fn answer(bytes: Vec<u8>) -> Result<RawJson, Error> {
 }
 
 /// What reqwest reports, as a transport [`Error`].
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "used directly in Result::map_err"
+)]
 fn failed(error: reqwest::Error) -> Error {
-    if error.is_timeout() {
+    if Policy::is_blocked_error(&error) {
+        Error::InvalidConfiguration("Tron endpoint address is not allowed".into())
+    } else if error.is_timeout() {
         Error::Timeout("Tron request timed out".into())
     } else if error.is_decode() || error.is_body() {
         Error::InvalidResponse("Tron node returned an invalid response".into())

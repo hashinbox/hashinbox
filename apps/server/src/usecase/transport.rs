@@ -43,6 +43,7 @@ use base::{InfoClient, NetworkConfig, NodeInfo};
 use error::ensure;
 use futures_util::future::join_all;
 use rpc::{Answer, Batch, BoxFuture, Error, RawJson, Repetition, Request, Retry};
+use tracing::Instrument as _;
 
 use super::nodes::{Node, NodeFactory, Nodes, Open, reader};
 use crate::{
@@ -85,17 +86,39 @@ struct Rotation {
 }
 
 impl Transport {
-    /// No nodes yet. `I` is used only to make each node's reader, `open`
-    /// each node's transport. `config` gives the chain ID every node must
-    /// serve and the block time the tips are cached for; each stored node is
-    /// turned off and counted in `db`.
-    pub(crate) fn new<I: InfoClient + 'static>(config: &NetworkConfig, db: Db, open: Open) -> Self {
-        Self::with::<I>(config, Some(db), open)
+    /// No nodes yet, for an organization's optional custom nodes (`org_id =
+    /// <org>`). `served` starts `false` so loading an empty override list
+    /// emits no `network.unserved` error.
+    pub(crate) fn new<I: InfoClient + 'static>(
+        config: &NetworkConfig,
+        db: Db,
+        open: Open,
+        policy: rpc::Policy,
+    ) -> Self {
+        Self::with::<I>(config, Some(db), open, false, policy)
+    }
+
+    /// No nodes yet, for the server's shared RPC nodes (`org_id IS NULL`):
+    /// every span clears `org` so tenant TX fallbacks never leak server
+    /// RPC/node logs into `/api/org/logs`.
+    pub(crate) fn new_server<I: InfoClient + 'static>(
+        config: &NetworkConfig,
+        db: Db,
+        open: Open,
+        policy: rpc::Policy,
+    ) -> Self {
+        Self::with::<I>(config, Some(db), open, true, policy)
     }
 
     /// [`Self::new`], its stored nodes neither turned off nor counted when
     /// `db` is `None`.
-    fn with<I: InfoClient + 'static>(config: &NetworkConfig, db: Option<Db>, open: Open) -> Self {
+    fn with<I: InfoClient + 'static>(
+        config: &NetworkConfig,
+        db: Option<Db>,
+        open: Open,
+        server: bool,
+        policy: rpc::Policy,
+    ) -> Self {
         let network = &config.network;
         Self(Arc::new(Shared {
             table: RwLock::default(),
@@ -109,9 +132,11 @@ impl Transport {
                 block_time: config.block_time,
                 db,
                 label: super::network_label(network),
+                server,
+                policy,
             },
             lag: config.confirmations,
-            served: AtomicBool::new(true),
+            served: AtomicBool::new(server),
         }))
     }
 
@@ -124,7 +149,7 @@ impl Transport {
         clients: Vec<Arc<dyn rpc::Client>>,
         db: Option<Db>,
     ) -> Self {
-        let transport = Self::with::<I>(config, db, super::nodes::http);
+        let transport = Self::with::<I>(config, db, super::nodes::http, true, rpc::Policy::Any);
         let url = rpc::Endpoint::new("http://test.invalid/").parse();
         let url = url.expect("a test URL");
         let nodes = clients.into_iter().map(|client| {
@@ -133,6 +158,16 @@ impl Transport {
         });
         write(&transport.0.table).nodes = nodes.collect();
         transport
+    }
+
+    /// The `network` span for this transport: clears `org` when `server`.
+    fn network_span(&self) -> tracing::Span {
+        let label = &self.0.factory.label;
+        if self.0.factory.server {
+            tracing::info_span!("network", network = %label, org = "")
+        } else {
+            tracing::info_span!("network", network = %label)
+        }
     }
 
     /// The stored enabled nodes and routes: a node whose URL stays keeps
@@ -222,7 +257,12 @@ impl Transport {
     ///
     /// An invalid endpoint, a node failure, or a node of another chain.
     pub(crate) async fn verify(&self, endpoint: &rpc::Endpoint) -> error::Result<NodeInfo> {
-        let info = self.0.factory.open(endpoint, None)?.info().await?;
+        let node = self.0.factory.open(endpoint, None)?;
+        let info = if self.0.factory.server {
+            node.info().instrument(self.network_span()).await?
+        } else {
+            node.info().await?
+        };
         let expected = &self.0.factory.chain_id;
         ensure!(
             info.chain_id == *expected,
@@ -242,23 +282,32 @@ impl Transport {
     }
 
     /// Whether it has no node to call: every stored one disabled or off.
+    /// Checks in place under the read lock without cloning nodes or bumping
+    /// `Arc` reference counts.
     pub(crate) fn has_no_node(&self) -> bool {
-        self.clients().is_empty()
+        read(&self.0.table).nodes.iter().all(|node| node.is_off())
     }
 
-    /// Logs the network losing its last node (`network.unserved`, error) or
-    /// getting one back (`network.served`, info), once per change.
+    /// Logs a server network losing its last node (`network.unserved`, error)
+    /// or getting one back (`network.served`, info), once per change.
+    /// Organization custom transports skip this because having zero custom
+    /// nodes cleanly falls back to the server's shared transport.
     fn check_served(&self) {
+        if !self.0.factory.server {
+            return;
+        }
         let served = !self.has_no_node();
         if self.0.served.swap(served, Ordering::Relaxed) == served {
             return;
         }
         let network = &self.0.factory.label;
-        if served {
-            tracing::info!(target: crate::events::NETWORK_SERVED, network);
-        } else {
-            tracing::error!(target: crate::events::NETWORK_UNSERVED, network);
-        }
+        self.network_span().in_scope(|| {
+            if served {
+                tracing::info!(target: crate::events::NETWORK_SERVED, network);
+            } else {
+                tracing::error!(target: crate::events::NETWORK_UNSERVED, network);
+            }
+        });
     }
 
     /// The current nodes, in stored order, without those turned off since
@@ -360,6 +409,47 @@ impl Transport {
     }
 }
 
+/// An organization's transport for one network: uses its optional custom nodes
+/// (`org_id = <org>`) when any are enabled, otherwise falls back to the live
+/// server transport (`org_id IS NULL`).
+#[derive(Clone)]
+pub(crate) struct OrgTransport {
+    custom: Transport,
+    fallback: Transport,
+}
+
+impl OrgTransport {
+    /// Routes to `custom` while it has an enabled node, else `fallback`.
+    pub(crate) const fn new(custom: Transport, fallback: Transport) -> Self {
+        Self { custom, fallback }
+    }
+
+    /// Loads the organization's custom nodes and routes; server fallback is
+    /// untouched.
+    pub(crate) fn load(&self, endpoints: &Endpoints, routes: &[Route]) -> error::Result<()> {
+        self.custom.load(endpoints, routes)
+    }
+
+    /// Asks the node at `endpoint` what it serves using the org's own node
+    /// factory (so verification logs stay in the org's span).
+    pub(crate) async fn verify(&self, endpoint: &rpc::Endpoint) -> error::Result<NodeInfo> {
+        self.custom.verify(endpoint).await
+    }
+
+    /// Highest tip known across custom nodes and the server fallback.
+    pub(crate) async fn known_tip(&self) -> Option<u64> {
+        let custom = self.custom.known_tip().await;
+        let fallback = self.fallback.known_tip().await;
+        custom.into_iter().chain(fallback).max()
+    }
+
+    /// Whether neither the custom override nor the server fallback has a
+    /// node to call.
+    pub(crate) fn has_no_node(&self) -> bool {
+        self.custom.has_no_node() && self.fallback.has_no_node()
+    }
+}
+
 /// What a container of server transports answers about a network's nodes.
 pub(crate) trait Served {
     /// Whether `network` has a node to call: registered, with at least one
@@ -374,14 +464,77 @@ impl Served for base::Container<Transport> {
     }
 }
 
+impl Served for base::Container<OrgTransport> {
+    fn has_node(&self, network: &base::Network) -> bool {
+        self.transport(network)
+            .is_ok_and(|transport| !transport.has_no_node())
+    }
+}
+
 impl base::Transport for Transport {
     /// Retry over the selection, in the network's span: the same nodes for
     /// the transport's whole life, a node chosen on every call.
     fn client(&self) -> Arc<dyn rpc::Client> {
         let retry = Retry::new(self.clone());
         let label = self.0.factory.label.clone();
-        let span = Arc::new(move || tracing::info_span!("network", network = %label));
+        let server = self.0.factory.server;
+        let span = Arc::new(move || {
+            if server {
+                tracing::info_span!("network", network = %label, org = "")
+            } else {
+                tracing::info_span!("network", network = %label)
+            }
+        });
         Arc::new(rpc::Spanned::new(retry, span))
+    }
+}
+
+/// Dynamic per-call dispatcher for [`OrgTransport`]'s [`base::Transport::client`]
+/// that routes to the custom client (preserving the caller's `org` span) when
+/// the organization has enabled custom nodes, or to the server fallback
+/// client (clearing `org` outside [`Retry`] so even `rpc.retry` never leaks
+/// into `/api/org/logs`).
+struct OrgClient {
+    custom: Transport,
+    custom_client: Arc<dyn rpc::Client>,
+    fallback_client: Arc<dyn rpc::Client>,
+}
+
+impl OrgClient {
+    fn active(&self) -> &Arc<dyn rpc::Client> {
+        if !self.custom.has_no_node() {
+            &self.custom_client
+        } else {
+            &self.fallback_client
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl rpc::Client for OrgClient {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.active().request(request).await
+    }
+
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.active().batch(batch).await
+    }
+
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.active().broadcast(request).await
+    }
+}
+
+impl base::Transport for OrgTransport {
+    /// Delegates dynamically to custom or server fallback's own
+    /// `Spanned(Retry(...))` client so server fallback clears `org` even
+    /// around [`Retry`] events (`rpc.retry`).
+    fn client(&self) -> Arc<dyn rpc::Client> {
+        Arc::new(OrgClient {
+            custom: self.custom.clone(),
+            custom_client: self.custom.client(),
+            fallback_client: self.fallback.client(),
+        })
     }
 }
 
@@ -389,18 +542,31 @@ impl base::Transport for Transport {
 impl rpc::Client for Transport {
     async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let (method, repetition) = (Some(request.method()), request.repetition());
-        self.walk(method, repetition, |client| client.request(request.clone()))
-            .await
+        let fut = self.walk(method, repetition, |client| client.request(request.clone()));
+        if self.0.factory.server {
+            fut.instrument(self.network_span()).await
+        } else {
+            fut.await
+        }
     }
 
     async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let (method, repetition) = (batch.method(), batch.repetition());
-        self.walk(method, repetition, |client| client.batch(batch.clone()))
-            .await
+        let fut = self.walk(method, repetition, |client| client.batch(batch.clone()));
+        if self.0.factory.server {
+            fut.instrument(self.network_span()).await
+        } else {
+            fut.await
+        }
     }
 
     async fn broadcast(&self, request: Request) -> Result<(), Error> {
-        self.fan_out(request).await
+        let fut = self.fan_out(request);
+        if self.0.factory.server {
+            fut.instrument(self.network_span()).await
+        } else {
+            fut.await
+        }
     }
 }
 
