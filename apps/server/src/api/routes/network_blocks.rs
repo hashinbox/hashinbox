@@ -62,7 +62,7 @@ struct ListResponse {
     tag = "networks"
 )]
 async fn list(
-    org: OrgId,
+    _org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
@@ -74,10 +74,10 @@ async fn list(
     let limit = page.limit;
     let network = path.network();
     // Not configured here: 404 (`unsupported`), not an empty page.
-    state.containers.get(&org).await?.service(&network)?;
+    state.containers.server().await?.service(&network)?;
     // Live, latest first.
     let blocks = dsql::with_conn(&state.db, async |c| {
-        block::db::find_page(c, &org, &network, page).await
+        block::db::find_page(c, &network, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -126,7 +126,7 @@ impl BlockPath {
     tag = "networks"
 )]
 async fn read(
-    org: OrgId,
+    _org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<BlockPath>,
@@ -134,7 +134,7 @@ async fn read(
     scope::require!(session, "com.hashinbox.org.networks:read");
     let (network, position) = path.at()?;
     let found = dsql::with_conn(&state.db, async |c| {
-        block::db::get_by_position(c, &org, &network, position)
+        block::db::get_by_position(c, &network, position)
             .await
             .optional()
     });

@@ -1,17 +1,13 @@
-# `hashinbox serve --multitenant hashinbox.com` behind Caddy (design 110):
-# the website and the server's `/api` on the domain itself, an organization's
-# dashboard and API on each subdomain. Only Caddy may reach the server: it
-# believes the X-Org it is sent.
+# `hashinbox serve --multitenant hashinbox.com` behind Caddy on EC2 (design 110):
+# the website (`hashinbox.com`) runs on Vercel and forwards `/api/*` (stripping
+# `X-Org`) to `api.hashinbox.com` on EC2; each organization's dashboard and API
+# runs at its own subdomain. Only Caddy may reach the server: it believes the
+# X-Org it is sent.
 
-hashinbox.com {
+api.hashinbox.com {
 	# No organization here: a client's own X-Org is dropped.
-	handle /api/* {
-		reverse_proxy server:8080 {
-			header_up -X-Org
-		}
-	}
-	handle {
-		reverse_proxy node:3000
+	reverse_proxy server:8080 {
+		header_up -X-Org
 	}
 }
 

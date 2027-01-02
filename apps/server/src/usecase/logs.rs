@@ -267,6 +267,12 @@ impl Fields {
                 absent.or_insert_with(|| value.clone());
             }
         }
+        // An inner span with `org = ""` (the server's shared transport)
+        // explicitly clears an outer organization span so server events stay
+        // server-owned (`org_id = NULL`).
+        if fields.fields.get("org").is_some_and(String::is_empty) {
+            fields.fields.remove("org");
+        }
         fields
     }
 

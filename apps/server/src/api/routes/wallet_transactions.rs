@@ -142,7 +142,7 @@ async fn send(
         amount: request.amount,
         fee: request.fee.into(),
     };
-    let (container, queue) = (&*state.containers.get(&org).await?, &state.queue);
+    let (container, queue) = (&*state.containers.server().await?, &state.queue);
     let job = dsql::with_conn(&state.db, async |c| {
         wallets::send(container, c, queue, &org, &id, &request.asset, transfer).await
     })

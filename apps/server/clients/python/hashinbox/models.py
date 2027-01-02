@@ -207,7 +207,7 @@ class ChainHour:
 
 @dataclass(frozen=True, kw_only=True)
 class ConfiguredNetwork:
-    """One stored network, and its tip as its nodes last told it."""
+    """One stored network, whether an enabled node can serve it, and its live tip."""
 
     # Its native currency and tokens.
     assets: list[NetworkAsset]
@@ -222,8 +222,10 @@ class ConfiguredNetwork:
     confirmations: int
     # Whether the server starts indexing it.
     enabled: bool
-    # Its nodes as stored, in failover order; none enabled: no call can go
-    # out, its index job idles and its payments wait.
+    # Its nodes as stored, in failover order: the server's shared nodes on
+    # `/api/networks` (none enabled idles indexing) or the organization's
+    # optional custom nodes on `/api/org/networks` (empty falls back to the
+    # server's shared nodes).
     endpoints: list[RpcNode]
     # An address's explorer page, `{address}` filled in; always present,
     # null: none.
@@ -241,6 +243,9 @@ class ConfiguredNetwork:
     # Its routed methods, each over its own nodes; every other method goes
     # to all of them.
     routes: list[RpcRoute]
+    # Whether the network currently has at least one enabled RPC node
+    # serving it (the server's or the organization's own).
+    served: bool
     # The chain's own knobs; an absent key is the chain's default.
     settings: Any
     # Whether its coins are test coins.
@@ -263,6 +268,7 @@ class ConfiguredNetwork:
             max_depth=data["max_depth"],
             network=data["network"],
             routes=array(RpcRoute.from_json, data["routes"]),
+            served=data["served"],
             settings=data["settings"],
             testnet=data["testnet"],
             tip=LiveTip.from_json(data["tip"]),
@@ -283,6 +289,7 @@ class ConfiguredNetwork:
             "max_depth": self.max_depth,
             "network": self.network,
             "routes": encode(self.routes),
+            "served": self.served,
             "settings": self.settings,
             "testnet": self.testnet,
             "tip": encode(self.tip),
@@ -1628,7 +1635,7 @@ class NetworkIndexing:
 class NetworkList:
     """Every stored network."""
 
-    # Every chain this server runs, which `POST /api/org/networks` takes.
+    # Every chain this server runs, which `POST /api/networks` takes.
     chains: list[str]
     # Networks in chain, then name, order.
     networks: list[ConfiguredNetwork]
@@ -1710,11 +1717,11 @@ class NetworkTransactions:
 
 @dataclass(frozen=True, kw_only=True)
 class NewNetwork:
-    """`POST /api/org/networks` body."""
+    """`POST /api/networks` body."""
 
     # The chain's block (slot) time, in milliseconds.
     block_time_ms: int
-    # A chain of `GET /api/org/networks`' `chains`.
+    # A chain of `GET /api/networks`' `chains`.
     chain: str
     # The chain's own id of the network, as its nodes report it: the EVM
     # chain id, the Solana or Tron genesis hash; null or empty for
@@ -2459,8 +2466,10 @@ class StoredNetwork:
     confirmations: int
     # Whether the server starts indexing it.
     enabled: bool
-    # Its nodes as stored, in failover order; none enabled: no call can go
-    # out, its index job idles and its payments wait.
+    # Its nodes as stored, in failover order: the server's shared nodes on
+    # `/api/networks` (none enabled idles indexing) or the organization's
+    # optional custom nodes on `/api/org/networks` (empty falls back to the
+    # server's shared nodes).
     endpoints: list[RpcNode]
     # An address's explorer page, `{address}` filled in; always present,
     # null: none.
@@ -2900,16 +2909,24 @@ class TwoFactorStarted:
 class UpdateOwnUserRequest:
     """`PUT /api/user` body: what changes."""
 
-    # The new password, 8 characters at least; the current one is not
-    # asked.
+    # The current password; only a session opened with the recovery
+    # passphrase may leave it out.
+    current_password: str | None = None
+    # The new password, 8 characters at least.
     password: str
 
     @classmethod
     def from_json(cls, data: Any) -> UpdateOwnUserRequest:
-        return cls(password=data["password"])
+        return cls(
+            current_password=data.get("current_password"),
+            password=data["password"],
+        )
 
     def to_json(self) -> dict[str, Any]:
-        return {"password": self.password}
+        data: dict[str, Any] = {"password": self.password}
+        if self.current_password is not None:
+            data["current_password"] = self.current_password
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)

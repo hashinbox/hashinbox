@@ -23,7 +23,7 @@ use tasks::{Ack, Context, Policy, Store, StoreError, Topic, Worker, millis};
 use super::{FOREVER, TIMEOUT, trigger};
 use crate::{
     db::Db,
-    models::{Network, block, log, network, organization, task},
+    models::{Network, block, log, network, task},
     usecase::{Containers, containers::Container},
 };
 
@@ -66,43 +66,45 @@ impl Prune {
         Self { db, containers }
     }
 
-    /// Prunes the blocks of each organization's networks below their line
-    /// ([`line`]), one write per network.
+    /// Prunes the shared blocks of each network below its line ([`line()`]),
+    /// one write per network.
     ///
     /// # Errors
     ///
     /// When a read or a write fails.
     pub(crate) async fn blocks(&self) -> error::Result<()> {
-        let orgs = dsql::with_conn(&self.db, organization::db::find_ids).await?;
-        for org in &orgs {
-            let container = self.containers.get(org).await?;
-            dsql::with_conn(&self.db, async |c| {
-                for network in network::db::find_all(c, org).await? {
-                    let Some(line) = line(&container, &network) else {
-                        continue;
-                    };
-                    let (network, line) = (network.key(), i64::try_from(line)?);
-                    block::db::delete_unused_below(c, org, &network, line).await?;
-                }
-                Ok::<_, error::Error>(())
-            })
-            .await?;
-        }
-        Ok(())
+        let container = self.containers.server().await?;
+        dsql::with_conn(&self.db, async |c| {
+            for network in network::db::find_all(c).await? {
+                let Some(line) = line(&container, &self.containers, &network) else {
+                    continue;
+                };
+                let (network, line) = (network.key(), i64::try_from(line)?);
+                block::db::delete_unused_below(c, &network, line).await?;
+            }
+            Ok::<_, error::Error>(())
+        })
+        .await
     }
 }
 
-/// Below what `network`'s blocks may go: on a chain that reads balances
-/// its indexer's last final block (nothing below it is read again); else
-/// its stored tip less its `max_depth`. `None`: not yet, or never.
-fn line(container: &Container, network: &Network) -> Option<u64> {
+/// Below what `network`'s blocks may go: on a chain that reads balances the
+/// lower of its indexer's read line and last confirmed block (nothing below
+/// it is read or backfilled again — `confirmed` on Ethereum/BNB, `tip -
+/// read_depth` on Solana); else its stored tip less its effective `max_depth`.
+/// `None`: not yet, or never.
+fn line(container: &Container, containers: &Containers, network: &Network) -> Option<u64> {
     if let Ok(service) = container.service(&network.key())
         && service.balances.is_some()
     {
-        return service.indexer.stats().confirmed;
+        let stats = service.indexer.stats();
+        return stats
+            .line
+            .zip(stats.confirmed)
+            .map(|(read_line, confirmed)| read_line.min(confirmed));
     }
     let tip = network.index.as_ref()?.tip?;
-    Some(tip.saturating_sub(network.max_depth?))
+    Some(tip.saturating_sub(containers.max_depth(network)?))
 }
 
 impl Worker for Prune {

@@ -59,11 +59,11 @@ struct ListResponse {
     tag = "assets"
 )]
 async fn list(
-    org: OrgId,
+    _org: OrgId,
     _session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
-    let assets = state.containers.get(&org).await?.assets().into_iter();
+    let assets = state.containers.server().await?.assets().into_iter();
     Ok(Json(ListResponse {
         assets: assets.map(Listing::from).collect(),
     }))

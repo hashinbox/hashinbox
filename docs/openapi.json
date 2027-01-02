@@ -964,6 +964,1192 @@
         ]
       }
     },
+    "/api/networks": {
+      "get": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "List every network and the server's RPC nodes",
+        "description": "Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.",
+        "operationId": "all_networks_list",
+        "responses": {
+          "200": {
+            "description": "Every network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The networks could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks:read"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Add a network",
+        "description": "Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
+        "operationId": "networks_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewNetwork"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Stored and registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfiguredNetwork"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, a name that is not a slug, an unknown chain, or a network its chain refuses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The network exists already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The network could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/endpoints": {
+      "post": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Add server RPC nodes to one or more networks",
+        "description": "Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.",
+        "operationId": "all_endpoints_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcAdditions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nodes stored and in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpointsChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed node, a list above 16 nodes, or a node that fails or serves another chain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The nodes could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/endpoints": {
+      "get": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "List the server's RPC nodes of a network",
+        "description": "The server's shared RPC nodes in failover order.",
+        "operationId": "all_network_endpoints_list",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's RPC nodes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpoints"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The nodes could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Replace the server's RPC nodes of a network",
+        "description": "Replaces the server's shared RPC nodes for the network and reloads its transport.",
+        "operationId": "all_network_endpoints_replace",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcNodes"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nodes stored and in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpoints"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed node list, or a node that fails or serves another chain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The nodes could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Add server RPC nodes to a network",
+        "description": "Appends nodes to the server's shared RPC list for the network and reloads its transport.",
+        "operationId": "all_network_endpoints_create",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcNodes"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nodes stored and in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpoints"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed node, a list above 16 nodes, or a node that fails or serves another chain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The nodes could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/endpoints/test": {
+      "post": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Test a server RPC node against a network, without adding it",
+        "description": "Asks the node its chain and tip once, as adding a server node would; nothing is stored.",
+        "operationId": "all_network_endpoint_test",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcNodeTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The node serves this network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcNodeInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed URL, or a node that fails or serves another chain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/endpoints/{id}": {
+      "delete": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Remove one server RPC node of a network",
+        "description": "Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.",
+        "operationId": "all_network_endpoint_delete",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The node's `id`, as `endpoints` lists it.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Node removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpoints"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node, or network not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "It is the network's last node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The nodes could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/endpoints/{id}/failures": {
+      "get": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "List what disabled or enabled one server RPC node",
+        "description": "Every unrecoverable failure and manual state change of a server RPC node, newest first.",
+        "operationId": "all_network_endpoint_failures_list",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The node's `id`, as `endpoints` lists it.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page; absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node's records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcNodeFailureList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed query, cursor, or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node, or network not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/endpoints/{id}/state": {
+      "put": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Enable or disable one server RPC node of a network",
+        "description": "Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.",
+        "operationId": "all_network_endpoint_state_update",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The node's `id`, as `endpoints` lists it.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRpcNodeState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored and in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkEndpoints"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such node, or network not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The state could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.endpoints"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/networks/{chain}/{network}/routes": {
+      "get": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "List the server's routed methods of a network",
+        "description": "Each routed method over the server's shared RPC nodes.",
+        "operationId": "all_network_routes_list",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's routes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkRoutes"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The routes could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.routes:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "networks"
+        ],
+        "summary": "Replace the server's routed methods of a network",
+        "description": "Replaces the routed methods over the server's shared RPC nodes and reloads its transport.",
+        "operationId": "all_network_routes_replace",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "path",
+            "description": "Chain name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Network name, as `GET /api/org/networks` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcRoutes"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Routes stored and in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkRoutes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An empty method, a method routed twice, or a node that is missing, repeated or of another network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The routes could not be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "com.hashinbox.networks.routes"
+            ]
+          }
+        ]
+      }
+    },
     "/api/org": {
       "get": {
         "tags": [
@@ -2025,8 +3211,8 @@
         "tags": [
           "networks"
         ],
-        "summary": "List every network, its assets, its RPC nodes, its indexing and its tip",
-        "description": "Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.",
+        "summary": "List every network as seen by the organization",
+        "description": "Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).",
         "operationId": "networks_list",
         "responses": {
           "200": {
@@ -2074,93 +3260,6 @@
           {
             "bearer": [
               "com.hashinbox.org.networks:read"
-            ]
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "networks"
-        ],
-        "summary": "Add a network",
-        "description": "Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
-        "operationId": "networks_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewNetwork"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Stored and registered",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConfiguredNetwork"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed body, a name that is not a slug, an unknown chain, or a network its chain refuses",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The network exists already",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The network could not be stored",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.org.networks"
             ]
           }
         ]
@@ -2698,8 +3797,8 @@
         "tags": [
           "networks"
         ],
-        "summary": "Replace a network's RPC nodes",
-        "description": "Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.",
+        "summary": "Replace an organization's custom RPC nodes",
+        "description": "Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.",
         "operationId": "network_endpoints_replace",
         "parameters": [
           {
@@ -3013,8 +4112,8 @@
         "tags": [
           "networks"
         ],
-        "summary": "Remove one RPC node of a network",
-        "description": "Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.",
+        "summary": "Remove one RPC node of an organization",
+        "description": "Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.",
         "operationId": "network_endpoint_delete",
         "parameters": [
           {
@@ -3077,16 +4176,6 @@
           },
           "404": {
             "description": "No such node, or network not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "It is the network's last node",
             "content": {
               "application/json": {
                 "schema": {
@@ -3249,8 +4338,8 @@
         "tags": [
           "networks"
         ],
-        "summary": "Enable or disable one RPC node of a network",
-        "description": "Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.",
+        "summary": "Enable or disable one custom RPC node of an organization",
+        "description": "Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.",
         "operationId": "network_endpoint_state_update",
         "parameters": [
           {
@@ -6221,7 +7310,7 @@
           "auth"
         ],
         "summary": "Change the logged-in user's password",
-        "description": "Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.",
+        "description": "Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.",
         "operationId": "own_user_update",
         "requestBody": {
           "content": {
@@ -6245,7 +7334,7 @@
             }
           },
           "400": {
-            "description": "Malformed body, or a password too short",
+            "description": "Malformed body, a password too short, or the current password missing",
             "content": {
               "application/json": {
                 "schema": {
@@ -6255,7 +7344,7 @@
             }
           },
           "401": {
-            "description": "Missing or invalid bearer token",
+            "description": "Missing or invalid bearer token; the current password wrong (`wrong_credentials`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6693,7 +7782,7 @@
           "health"
         ],
         "summary": "Read readiness and every indexed network's indexing",
-        "description": "Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.",
+        "description": "Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.",
         "operationId": "health_get",
         "responses": {
           "200": {
@@ -6975,16 +8064,21 @@
           {
             "type": "object",
             "required": [
+              "served",
               "tip"
             ],
             "properties": {
+              "served": {
+                "type": "boolean",
+                "description": "Whether the network currently has at least one enabled RPC node\nserving it (the server's or the organization's own)."
+              },
               "tip": {
                 "$ref": "#/components/schemas/LiveTip"
               }
             }
           }
         ],
-        "description": "One stored network, and its tip as its nodes last told it."
+        "description": "One stored network, whether an enabled node can serve it, and its live tip."
       },
       "CreateKeyRequest": {
         "type": "object",
@@ -8327,7 +9421,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Every chain this server runs, which `POST /api/org/networks` takes."
+            "description": "Every chain this server runs, which `POST /api/networks` takes."
           },
           "networks": {
             "type": "array",
@@ -8406,7 +9500,7 @@
       },
       "NewNetwork": {
         "type": "object",
-        "description": "`POST /api/org/networks` body.",
+        "description": "`POST /api/networks` body.",
         "required": [
           "chain",
           "network",
@@ -8424,7 +9518,7 @@
           },
           "chain": {
             "type": "string",
-            "description": "A chain of `GET /api/org/networks`' `chains`."
+            "description": "A chain of `GET /api/networks`' `chains`."
           },
           "chain_id": {
             "type": [
@@ -9263,7 +10357,7 @@
             "items": {
               "$ref": "#/components/schemas/RpcNode"
             },
-            "description": "Its nodes as stored, in failover order; none enabled: no call can go\nout, its index job idles and its payments wait."
+            "description": "Its nodes as stored, in failover order: the server's shared nodes on\n`/api/networks` (none enabled idles indexing) or the organization's\noptional custom nodes on `/api/org/networks` (empty falls back to the\nserver's shared nodes)."
           },
           "explorer_address": {
             "type": [
@@ -9743,9 +10837,13 @@
           "password"
         ],
         "properties": {
+          "current_password": {
+            "type": "string",
+            "description": "The current password; only a session opened with the recovery\npassphrase may leave it out."
+          },
           "password": {
             "type": "string",
-            "description": "The new password, 8 characters at least; the current one is not\nasked.",
+            "description": "The new password, 8 characters at least.",
             "minLength": 8
           }
         },
@@ -10331,6 +11429,12 @@
     }
   ],
   "x-hashinbox-depends": {
+    "com.hashinbox.networks.endpoints": [
+      "com.hashinbox.networks:read"
+    ],
+    "com.hashinbox.networks.routes": [
+      "com.hashinbox.networks.endpoints:read"
+    ],
     "com.hashinbox.org.networks.endpoints": [
       "com.hashinbox.org.networks:read"
     ],

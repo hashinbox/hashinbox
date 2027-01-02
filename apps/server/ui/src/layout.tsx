@@ -29,6 +29,8 @@ import useMediaQuery from '@mui/material/useMediaQuery';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   ApiError,
+  allNetworksList,
+  allNetworksListOperation,
   assetsList,
   jobsListOperation,
   logsListOperation,
@@ -66,6 +68,7 @@ import { Me } from '@/pages/users/me';
 import { Users } from '@/pages/users/page';
 import { Wallets } from '@/pages/wallets/page';
 import { go, segments } from '@/route';
+import { settings } from '@/settings';
 import { fail, notify, useApp, type Root } from '@/store/app';
 import { useCan, useSession } from '@/store/session';
 import { brand, display } from '@/theme';
@@ -222,11 +225,13 @@ export function Layout() {
   }, [root, meRead, signOut]);
 
   const open = root === 'present' && signedIn;
+  const canGlobalNetworks = useCan(allNetworksListOperation);
+  const globalNetworks = !settings.multitenant && canGlobalNetworks;
   const may: Record<View, boolean> = {
     dashboard: true,
     wallets: useCan(READS.wallets),
     triggers: useCan(READS.triggers),
-    networks: useCan(READS.networks),
+    networks: useCan(READS.networks) || globalNetworks,
     markets: true,
     jobs: useCan(READS.jobs),
     logs: useCan(READS.logs),
@@ -255,7 +260,7 @@ export function Layout() {
     Promise.all([
       assetsList(api),
       listsWallets ? allWallets() : [],
-      networks ? networksList(api) : { networks: [] },
+      networks ? (globalNetworks ? allNetworksList(api) : networksList(api)) : { networks: [] },
     ])
       .then(([listed, list, configured]) => {
         if (!live) return;
@@ -277,7 +282,7 @@ export function Layout() {
     return () => {
       live = false;
     };
-  }, [open, view, tagged, listsWallets, networks]);
+  }, [open, view, tagged, listsWallets, networks, globalNetworks]);
 
   useEffect(() => {
     const navigate = () => setView(linked());

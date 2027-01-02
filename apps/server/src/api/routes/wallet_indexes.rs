@@ -192,7 +192,7 @@ async fn update(
     );
     let Json(request) = request?;
     let index_state = request.index_state()?;
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     // On a chain that reads balances a resumed index left behind the final
     // block settles there (the indexer's).
@@ -246,7 +246,7 @@ async fn remove(
         id = path.id
     );
     // The index and its progress.
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     let removed = dsql::with_conn(&state.db, async |c| {
         wallet_index::db::delete(c, &org, &index).await
@@ -292,7 +292,7 @@ async fn reconcile(
         id = path.id
     );
     let id = path.wallet()?;
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let index = dsql::with_conn(&state.db, async |c| {
         wallets::reconcile(&container, c, &org, &id, &path.asset).await
     })

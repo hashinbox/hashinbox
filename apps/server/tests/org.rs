@@ -21,6 +21,7 @@ use error::ResultExt as _;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
+use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 use super::support::{
     ROOT_EMAIL, ROOT_PASSWORD,
@@ -74,17 +75,14 @@ async fn app() -> (Router, Arc<AppState>, tempfile::TempDir) {
     app_of(Some("hashinbox.example")).await
 }
 
-/// Organization `id` with the scripted network, inserted: no route does it.
+/// Organization `id` inserted: no route does it.
 async fn insert_org(db: &crate::db::Db, id: &str) -> OrgId {
     let org = Organization {
         id: OrgId::parse(id).expect("an id"),
         name: format!("The {id}"),
         created_at: 1_700_000_000_000,
     };
-    let inserted = dsql::with_conn(db, async |c| {
-        organization::db::insert(c, &org).await?;
-        c.batch_execute(&super::support::db::scripted(id)).await
-    });
+    let inserted = dsql::with_conn(db, async |c| organization::db::insert(c, &org).await);
     inserted.await.expect("an organization");
     org.id
 }
@@ -1012,6 +1010,68 @@ async fn a_browsers_cookie_is_its_session_in_every_organization() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_password_login_changes_its_password_with_the_current_one() {
+    let (router, state, _directory) = app().await;
+    let (a, _b) = two_orgs(&state.db).await;
+    org_user(&state.db, &a, "alice@example.com", OWNER).await;
+    let token = session(&router, "alice@example.com").await;
+    let other = session(&router, "alice@example.com").await;
+    let update = (Method::PUT, "/api/user");
+    let read = async |token: &str| {
+        let user = (Method::GET, "/api/user");
+        call(&router, user, None, Some(token), None).await.0
+    };
+
+    // Left out: only a login with the recovery words may.
+    let new = Some(json!({"password": "another password"}));
+    let (status, body) = call(&router, update.clone(), None, Some(&token), new).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["details"]["fields"][0]["field"],
+        json!("current_password")
+    );
+
+    // Wrong, as a browser sends it: nothing changes, no session ends, the
+    // cookie stays.
+    let wrong = json!({"password": "another password", "current_password": "not the password"});
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/user")
+        .header("content-type", "application/json")
+        .header("cookie", format!("hashinbox_session={token}"))
+        .body(Body::from(wrong.to_string()))
+        .expect("a request");
+    let (status, headers, body) = sent(&router, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["reason"], json!(reason::WRONG_CREDENTIALS));
+    assert!(headers.get("set-cookie").is_none(), "{headers:?}");
+    for kept in [&token, &other] {
+        assert_eq!(read(kept).await, StatusCode::OK);
+    }
+    session(&router, "alice@example.com").await;
+
+    // Right: changed, a fresh session, every other one ended.
+    let right = json!({"password": "another password", "current_password": PASSWORD});
+    let (status, fresh) = call(&router, update, None, Some(&token), Some(right)).await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    for ended in [&token, &other] {
+        assert_eq!(read(ended).await, StatusCode::UNAUTHORIZED);
+    }
+    let fresh = fresh["token"].as_str().expect("a token");
+    assert_eq!(read(fresh).await, StatusCode::OK);
+    // The new password logs in, the old one no more.
+    let at = (Method::POST, "/api/session");
+    let login = async |password: &str| {
+        let body = json!({"email": "alice@example.com", "password": password});
+        call(&router, at.clone(), None, None, Some(body)).await
+    };
+    assert_eq!(login("another password").await.0, StatusCode::CREATED);
+    let (status, body) = login(PASSWORD).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["reason"], json!(reason::WRONG_CREDENTIALS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_password_or_two_factor_off_ends_the_sessions_everywhere() {
     let (router, state, _directory) = app().await;
     let (a, b) = two_orgs(&state.db).await;
@@ -1027,7 +1087,7 @@ async fn a_new_password_or_two_factor_off_ends_the_sessions_everywhere() {
         }
     };
     let update = (Method::PUT, "/api/user");
-    let new = Some(json!({"password": PASSWORD}));
+    let new = Some(json!({"password": PASSWORD, "current_password": PASSWORD}));
     let (status, fresh) = call(&router, update, None, Some(&token), new).await;
     assert_eq!(status, StatusCode::OK, "{fresh}");
     ended(&token).await;
@@ -1265,7 +1325,8 @@ async fn payers(db: &crate::db::Db, org: &str, wallets: &[(&str, bool, &str)]) {
     });
     let kept: String = kept.collect();
     let confirmed = "INSERT INTO network_index (chain, network, tip, confirmed)
-           VALUES ('bitcoin','regtest',0,0)";
+           VALUES ('bitcoin','regtest',0,0)
+           ON CONFLICT (chain, network) DO NOTHING";
     let mut conn = db.conn().await.expect("a connection");
     let rows = super::support::db::rows(org, &format!("{kept}{confirmed}"));
     conn.batch_execute(&rows).await.expect("seeded");
@@ -1274,7 +1335,7 @@ async fn payers(db: &crate::db::Db, org: &str, wallets: &[(&str, bool, &str)]) {
 /// One trigger round of the scripted network of `org`, run to its end: its
 /// job after.
 async fn round(state: &Arc<AppState>, org: &str) -> tasks::Job {
-    use crate::usecase::workers::{index::Target, trigger::Round};
+    use crate::usecase::workers::trigger::{Round, Target};
     let target = Target::new(OrgId::parse(org).expect("an id"), &network());
     let (containers, queue) = (state.containers.clone(), state.queue.clone());
     let worker = Round::new(containers, state.db.clone(), queue);
@@ -1450,28 +1511,38 @@ async fn one_address_on_one_network_is_indexed_apart_for_two_organizations() {
         testing::fixtures::{block, payment, run},
     };
 
-    use crate::{models::leg, usecase::sdk::Stores};
+    use crate::{models::leg, usecase::sdk::ServerStores};
 
     let (_router, state, _directory) = app().await;
     let db = &state.db;
     let (a, b) = two_orgs(db).await;
     let regtest = network();
     let alice = super::storage::address(&regtest, "alice");
-    let stores = |org: &OrgId| Stores::new(db.clone(), org.clone(), Default::default());
-    // a's chain pays alice 5 in block 0; b has indexed one block more, which
-    // pays it 7.
+    let stores = |org: &OrgId| {
+        super::support::db::TestStores::new(db.clone(), org.clone(), Default::default())
+    };
+    let server = ServerStores::new(db.clone(), Default::default());
+    // Both organizations watch `alice` on the shared chain; `a` pauses after
+    // block 0 (+5), while `b` continues through block 1 (+7).
     let paid = |position: u64, txid: &str, amount: u64| {
         let paid = payment(&regtest, txid, "alice", amount, None);
         block(&regtest, position, 0, vec![paid])
     };
-    for (org, blocks) in [
-        (&a, vec![paid(0, "t0", 5)]),
-        (&b, vec![paid(0, "t0", 5), paid(1, "t1", 7)]),
-    ] {
-        super::storage::watch(&stores(org), &alice, 0).await;
-        let kept = stores(org).insert(&run(&regtest, blocks)).await;
-        kept.expect("kept");
-    }
+    super::storage::watch(&stores(&a), &alice, 0).await;
+    super::storage::watch(&stores(&b), &alice, 0).await;
+    server
+        .insert(&run(&regtest, vec![paid(0, "t0", 5)]))
+        .await
+        .expect("block 0");
+    dsql::with_conn(db, async |c| {
+        wallet_index::db::pause(c, &a, "bitcoin.regtest.alice.native").await
+    })
+    .await
+    .expect("paused a");
+    server
+        .insert(&run(&regtest, vec![paid(1, "t1", 7)]))
+        .await
+        .expect("block 1");
     let held = async |org: &OrgId| {
         let read = dsql::with_conn(db, async |c| {
             let index =
@@ -1483,7 +1554,7 @@ async fn one_address_on_one_network_is_indexed_apart_for_two_organizations() {
             let legs = leg::db::find_page(c, org, "bitcoin.regtest.alice.native", page).await?;
             let coins = leg::db::find_unspent(c, org, &regtest, &["alice"]).await?;
             let shown = serde_json::to_value((&index, &legs)).expect("JSON");
-            let blocks = crate::models::block::db::count(c, &Rows::Of(org.clone())).await?;
+            let blocks = crate::models::block::db::count(c).await?;
             Ok::<_, error::Error>((
                 shown[1][0]["total"].clone(),
                 legs.len(),
@@ -1494,20 +1565,20 @@ async fn one_address_on_one_network_is_indexed_apart_for_two_organizations() {
         read.await.expect("a read")
     };
     let (of_a, of_b) = (held(&a).await, held(&b).await);
-    assert_eq!((of_a.1, of_a.2, of_a.3), (1, 1, 1), "a's: {of_a:?}");
+    assert_eq!((of_a.1, of_a.2, of_a.3), (1, 1, 2), "a's: {of_a:?}");
     assert_eq!((of_b.1, of_b.2, of_b.3), (2, 2, 2), "b's: {of_b:?}");
     assert_ne!(of_a.0, of_b.0, "each its own balance");
-    // b's chain reorganizes from block 0: a's rows stay.
+    // Shared chain reorganizes from block 0: both organizations unwind atomically.
     let deleted = dsql::with_conn(db, async |c| {
         dsql::begin(c, async |tx| {
-            crate::usecase::blocks::delete_from(tx, &b, &regtest, 0).await
+            crate::usecase::blocks::delete_from(tx, &regtest, 0).await
         })
         .await
     });
     deleted.await.expect("deleted");
-    assert_eq!(held(&a).await, of_a);
-    let left = held(&b).await;
-    assert_eq!((left.1, left.2, left.3), (0, 0, 0), "b's: {left:?}");
+    let (left_a, left_b) = (held(&a).await, held(&b).await);
+    assert_eq!((left_a.1, left_a.2, left_a.3), (0, 0, 0), "a's: {left_a:?}");
+    assert_eq!((left_b.1, left_b.2, left_b.3), (0, 0, 0), "b's: {left_b:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1718,10 +1789,13 @@ async fn a_transaction_shows_an_organization_its_own_legs_only() {
           ('bitcoin.regtest.t2.1',NULL,'bitcoin.regtest.t2',1,0,'bob','native',
             '2','bitcoin.regtest.bob.native',NULL,NULL,NULL,NULL,NULL)";
     let mut conn = state.db.conn().await.expect("a connection");
-    for (org, own) in [(A, of_a), (B, of_b), ("default", "")] {
-        let block = "INSERT INTO block (id, chain, network, position, height, hash) VALUES
-          ('bitcoin.regtest.00','bitcoin','regtest',0,0,x'00');";
-        let rows = super::support::db::rows(org, &format!("{block}{own}"));
+    let block = "INSERT INTO block (id, chain, network, position, height, hash) VALUES
+      ('bitcoin.regtest.00','bitcoin','regtest',0,0,x'00');";
+    conn.batch_execute(&super::support::db::blobs(block))
+        .await
+        .expect("block");
+    for (org, own) in [(A, of_a), (B, of_b)] {
+        let rows = super::support::db::rows(org, own);
         conn.batch_execute(&rows).await.expect("seeded");
     }
     drop(conn);
@@ -2464,7 +2538,7 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
     use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
     use crate::usecase::{
-        sdk::Stores,
+        sdk::ServerStores,
         workers::broadcast::{self, Broadcast},
     };
 
@@ -2492,7 +2566,7 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
     // asked).
     let stores = |org: &str| {
         let org = OrgId::parse(org).expect("an id");
-        Stores::new(db.clone(), org, Default::default())
+        super::support::db::TestStores::new(db.clone(), org, Default::default())
     };
     for (org, payer, payee) in [(A, "pa", "qa"), (B, "pb", "qb")] {
         let id = OrgId::parse(org).expect("an id");
@@ -2530,32 +2604,40 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
+    let server = ServerStores::new(db.clone(), Default::default());
     let dispatch = super::routes::subscriber(&db, feed);
     let worked = async {
-        for (org, payer, txid, paid, held) in [(A, "pa", "ta", 50, 55_u64), (B, "pb", "tb", 70, 70)]
-        {
-            let (id, stores) = (OrgId::parse(org).expect("an id"), stores(org));
-            // The indexer, in its network's span as its job runs it, keeps a
-            // block paying the payer, then settles its index: the chain holds
-            // 5 more than a's legs say, and what b's say.
-            let indexed = async {
-                let paid = vec![payment(&regtest, txid, payer, paid, None)];
-                let blocks = vec![block(&regtest, 0, 0, vec![]), block(&regtest, 1, 0, paid)];
-                let kept = BlockStore::insert(&stores, &run(&regtest, blocks)).await;
-                kept.expect("kept");
-                super::storage::confirm_in(&db, &id, 1).await;
-                let indexes = WalletIndexStore::find_all(&stores, &regtest).await;
-                let indexes = indexes.expect("the indexes");
-                let index = indexes.iter().find(|index| index.address.value == payer);
+        // The shared indexer, in its server network span, keeps one block
+        // paying both payers, then settles each index at position 2: the chain
+        // holds 5 more than a's legs say, and what b's say.
+        let indexed = async {
+            let paid = vec![
+                payment(&regtest, "ta", "pa", 50, None),
+                payment(&regtest, "tb", "pb", 70, None),
+            ];
+            let blocks = vec![block(&regtest, 0, 0, vec![]), block(&regtest, 1, 0, paid)];
+            let kept = BlockStore::insert(&server, &run(&regtest, blocks)).await;
+            kept.expect("kept");
+            super::storage::confirm(&db, 1).await;
+            let indexes = WalletIndexStore::find_all(&server, &regtest)
+                .await
+                .expect("the indexes");
+            for (payer, held) in [("pa", 55_u64), ("pb", 70)] {
+                let index = indexes
+                    .iter()
+                    .find(|index| index.address.value == payer)
+                    .expect("its index");
                 let held = Holding {
-                    position: 1,
+                    position: 2,
                     amount: Decimal::from(held),
                 };
-                let settled = WalletIndexStore::settle(&stores, index.expect("its index"), &held);
+                let settled = WalletIndexStore::settle(&server, index, held.position + 1, &held);
                 assert!(settled.await.expect("settled"), "{payer}");
-            };
-            let span = crate::usecase::network_span(&id, &regtest);
-            indexed.instrument(span).await;
+            }
+        };
+        let span = crate::usecase::server_network_span(&regtest);
+        indexed.instrument(span).await;
+        for org in [A, B] {
             // Its round fires its trigger, queuing its payment.
             let round = round(&state, org).await;
             assert_eq!(round.status, tasks::Status::Done, "{:?}", round.reason);
@@ -2601,7 +2683,6 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
         let kinds = events(logs);
         for event in [
             "index.leg",
-            "index.block.matched",
             "trigger.round.acted",
             "trigger.fired",
             "send.sign.signed",
@@ -2609,6 +2690,10 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
         ] {
             assert!(kinds.contains(event), "{org} reads its {event}: {kinds:?}");
         }
+        assert!(
+            !kinds.contains("index.block.matched") && !kinds.contains("index.block.unmatched"),
+            "{org} must not see server block logs: {kinds:?}"
+        );
         for log in logs {
             assert_eq!(log["fields"]["org"], org, "{log}");
             assert_ne!(log["wallet_id"], other, "{log}");
@@ -2640,8 +2725,14 @@ async fn what_the_workers_do_for_an_organization_is_logged_as_its_own() {
     let theirs = |event: &String| theirs.iter().any(|kind| event.starts_with(kind));
     assert!(!kinds.iter().any(theirs), "{kinds:?}");
     let all = support(&router, &db).await;
-    let kinds = events(&listed("/api/logs?org=none&limit=500", None, &all).await);
-    assert!(!kinds.iter().any(theirs), "{kinds:?}");
+    let server_only = events(&listed("/api/logs?org=none&limit=500", None, &all).await);
+    assert!(
+        server_only.contains("index.block.matched"),
+        "shared block log is server-owned: {server_only:?}"
+    );
+    let org_only = ["index.leg", "index.settle.", "trigger.", "send.", "job."];
+    let org_only = |event: &String| org_only.iter().any(|kind| event.starts_with(kind));
+    assert!(!server_only.iter().any(org_only), "{server_only:?}");
 
     // One slug, two triggers: each reads its own trigger's entry, which
     // names its own payment's job; that job's entries are its own too.
@@ -2763,12 +2854,15 @@ async fn the_stats_count_what_an_organization_keeps() {
           ('bitcoin.regtest.t5.0','bitcoin.regtest.03','bitcoin.regtest.t5',0,0,'wd','native',
             '4','bitcoin.regtest.wd.native',3,1,'4','4','0')";
     let mut conn = state.db.conn().await.expect("a connection");
+    let block_sql = format!(
+        "INSERT INTO block (id, chain, network, position, height, hash, timestamp) VALUES
+          {blocks};"
+    );
+    conn.batch_execute(&super::support::db::blobs(&block_sql))
+        .await
+        .expect("blocks");
     for (org, own) in [(A, of_a), (B, of_b), ("default", of_default)] {
-        let blocks = format!(
-            "INSERT INTO block (id, chain, network, position, height, hash, timestamp) VALUES
-              {blocks};"
-        );
-        let rows = super::support::db::rows(org, &format!("{blocks}{own}"));
+        let rows = super::support::db::rows(org, own);
         conn.batch_execute(&rows).await.expect("seeded");
     }
     drop(conn);
@@ -2875,11 +2969,15 @@ async fn the_stats_count_what_an_organization_keeps() {
         body
     };
     let every = above("/api/stats").await;
-    assert_eq!(counts(&every), [3, 4, 4, 15, 7, 1, 1, 10, 3, 2], "{every}");
+    assert_eq!(counts(&every), [3, 4, 4, 5, 7, 1, 1, 10, 3, 2], "{every}");
     assert_eq!(runs(&every), 3, "{every}");
     assert_eq!(above("/api/stats?org=b").await, of_b);
     let servers = above("/api/stats?org=none").await;
-    assert_eq!(counts(&servers), [0; 10], "{servers}");
+    assert_eq!(
+        counts(&servers),
+        [0, 0, 0, 5, 0, 0, 0, 0, 0, 0],
+        "{servers}"
+    );
 }
 
 #[tokio::test]
@@ -3055,7 +3153,8 @@ async fn an_organizations_stats_view_counts_its_own() {
         .first(&mut conn)
         .await
         .expect("a's counts");
-    assert_eq!(stats, (1, 1, 0, 0));
+    // 9 seeded global networks (including bitcoin/mainnet) + 1 scripted bitcoin/regtest = 10.
+    assert_eq!(stats, (1, 10, 0, 0));
 }
 
 diesel::table! {
@@ -3067,4 +3166,1844 @@ diesel::table! {
         wallets -> BigInt,
         triggers -> BigInt,
     }
+}
+
+/// A loopback JSON-RPC server answering every call with `answer` and counting
+/// how many HTTP requests it received.
+async fn counting_rpc(answer: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let reply = move |axum::Json(call): axum::Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::Relaxed);
+            axum::Json(json!({ "jsonrpc": "2.0", "id": call["id"], "result": answer }))
+        }
+    };
+    let node = Router::new().route("/", axum::routing::post(reply));
+    tokio::spawn(async move { axum::serve(listener, node).await });
+    (url, hits)
+}
+
+/// Test #1 (D24): Built-in networks (including `bitcoin/mainnet`), assets, and
+/// platform endpoints (`org_id IS NULL`) are seeded once globally and never
+/// duplicated when new organizations are created.
+#[tokio::test]
+async fn global_networks_are_seeded_once_and_not_replicated_per_org() {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    use dsql::prelude::RunQueryDsl as _;
+
+    let (db, _directory) = fresh().await;
+    insert_org(&db, "acme").await;
+    insert_org(&db, "beta").await;
+
+    let mut conn = db.conn().await.expect("a connection");
+    let networks = crate::models::network::db::find_all(&mut conn)
+        .await
+        .expect("networks");
+    assert_eq!(networks.len(), 9, "9 built-in global networks");
+    assert!(networks.iter().all(|n| n.enabled), "all seeded enabled");
+
+    let btc = networks
+        .iter()
+        .find(|n| n.chain == "bitcoin" && n.network == "mainnet")
+        .expect("bitcoin/mainnet seeded");
+    assert_eq!(btc.confirmations, 5);
+    assert_eq!(btc.max_depth, None, "init.sql keeps max_depth NULL");
+    assert_eq!(btc.settings, json!({"batch": 1}));
+    assert_eq!(btc.assets.len(), 1);
+    assert_eq!(btc.assets[0].ticker, "BTC");
+    assert_eq!(btc.assets[0].decimals, 8);
+    assert_eq!(btc.endpoints.len(), 1);
+    assert_eq!(
+        btc.endpoints[0].url.url,
+        "https://api.zan.top/public/btc-mainnet"
+    );
+
+    let asset_count: usize = networks.iter().map(|n| n.assets.len()).sum();
+    assert_eq!(asset_count, 21, "21 built-in global assets");
+
+    let platform_endpoints: usize = networks.iter().map(|n| n.endpoints.len()).sum();
+    assert_eq!(
+        platform_endpoints, 10,
+        "10 platform endpoints (org_id IS NULL)"
+    );
+
+    for org in ["default", "acme", "beta"] {
+        let org_id = OrgId::parse(org).expect("org id");
+        let custom = crate::models::endpoint::db::find_all_of_org(&mut conn, &org_id)
+            .await
+            .expect("org endpoints");
+        assert!(custom.is_empty(), "{org} must have 0 replicated endpoints");
+
+        let count: i64 = organization_stats::table
+            .filter(organization_stats::org_id.eq(org))
+            .select(organization_stats::networks)
+            .first(&mut conn)
+            .await
+            .expect("org stats");
+        assert_eq!(count, 9, "{org} organization_stats.networks");
+    }
+}
+
+/// Test #2 (D24): Booting with multiple organizations seeds exactly one global
+/// `index` job per enabled network (`org_id IS NULL`, topic `index:{c}:{n}`).
+#[tokio::test]
+async fn one_global_index_job_is_seeded_per_enabled_network() {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    use dsql::prelude::RunQueryDsl as _;
+    use tasks::Worker as _;
+
+    use crate::{
+        models::schema::q,
+        usecase::{Containers, workers::index::Index},
+    };
+
+    let (db, _directory) = fresh().await;
+    insert_org(&db, "acme").await;
+    insert_org(&db, "beta").await;
+
+    let queue = crate::usecase::tasks::queue(db.clone());
+    let containers = Arc::new(Containers::new(
+        db.clone(),
+        queue.clone(),
+        Default::default(),
+        Default::default(),
+    ));
+    let worker = Index::new(containers, db.clone(), queue.clone());
+    worker.before(&queue).await.expect("seeded index jobs");
+
+    let mut conn = db.conn().await.expect("a connection");
+    let rows: Vec<(Option<String>, String)> = q::table
+        .filter(q::kind.eq(Index::KIND))
+        .select((q::org_id, q::topic))
+        .order(q::topic.asc())
+        .load(&mut conn)
+        .await
+        .expect("jobs");
+    assert_eq!(
+        rows.len(),
+        9,
+        "one global index job per enabled network: {rows:?}"
+    );
+    for (org_id, topic) in &rows {
+        assert_eq!(org_id, &None, "index job must have org_id = NULL: {topic}");
+        assert!(topic.starts_with("index:"), "global topic format: {topic}");
+    }
+}
+
+/// Test #3 (D24): One global indexer step stores one shared `block` row and
+/// demuxes matching transactions, legs, balances, seqs, and `index.leg` logs
+/// cleanly across two organizations watching the same address (`shared`) plus
+/// an org-exclusive address (`only-acme`).
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_global_indexer_demuxes_same_address_across_orgs_and_isolates_private_addresses() {
+    use base::{
+        Indexer, Line, WalletIndexer,
+        testing::{
+            Served,
+            fixtures::{block, payment},
+        },
+    };
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::{
+        models::{block as block_model, leg, transaction},
+        usecase::sdk::ServerStores,
+    };
+
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let regtest = network();
+    let shared = super::storage::address(&regtest, "shared");
+    let only_acme = super::storage::address(&regtest, "only-acme");
+
+    let acme_stores =
+        super::support::db::TestStores::new(db.clone(), acme.clone(), Default::default());
+    let beta_stores =
+        super::support::db::TestStores::new(db.clone(), beta.clone(), Default::default());
+    super::storage::watch(&acme_stores, &shared, 0).await;
+    super::storage::watch(&acme_stores, &only_acme, 0).await;
+    super::storage::watch(&beta_stores, &shared, 0).await;
+
+    let b0 = block(
+        &regtest,
+        0,
+        0,
+        vec![
+            payment(&regtest, "tx-shared", "shared", 10, None),
+            payment(&regtest, "tx-acme", "only-acme", 25, None),
+        ],
+    );
+    let chain = Arc::new(Served::new(vec![b0], 0).with_line(Line::Depth(100)));
+    let server = ServerStores::storage(db.clone(), Default::default());
+    let wallets = WalletIndexer::new(server.indexes.clone(), chain.clone(), None);
+    let indexer = Indexer::new(
+        chain,
+        server.blocks.clone(),
+        vec![Arc::new(wallets)],
+        Duration::from_secs(1),
+    );
+
+    let feed = crate::usecase::logs::feed();
+    let dispatch = super::routes::subscriber(&db, feed);
+    indexer
+        .next()
+        .with_subscriber(dispatch)
+        .await
+        .expect("indexed");
+    super::storage::confirm(&db, 0).await;
+
+    let mut conn = db.conn().await.expect("a connection");
+    assert_eq!(
+        block_model::db::count(&mut conn).await.expect("count"),
+        1,
+        "only one global block row"
+    );
+
+    // Acme sees both `shared` (10) and `only-acme` (25).
+    let acme_shared =
+        wallet_index::db::get_at_tip(&mut conn, &acme, "bitcoin.regtest.shared.native")
+            .await
+            .expect("acme shared");
+    let acme_only =
+        wallet_index::db::get_at_tip(&mut conn, &acme, "bitcoin.regtest.only-acme.native")
+            .await
+            .expect("acme only");
+    assert_eq!(acme_shared.balance_confirmed.as_deref(), Some("10"));
+    assert_eq!(acme_only.balance_confirmed.as_deref(), Some("25"));
+    assert!(
+        transaction::db::get(&mut conn, &acme, "bitcoin.regtest.tx-acme")
+            .await
+            .is_ok()
+    );
+
+    // Beta sees `shared` (10) and zero trace of `tx-acme` or `only-acme`.
+    let beta_shared =
+        wallet_index::db::get_at_tip(&mut conn, &beta, "bitcoin.regtest.shared.native")
+            .await
+            .expect("beta shared");
+    assert_eq!(beta_shared.balance_confirmed.as_deref(), Some("10"));
+    assert!(
+        transaction::db::get(&mut conn, &beta, "bitcoin.regtest.tx-acme")
+            .await
+            .is_err(),
+        "beta must not see acme's transaction"
+    );
+    let beta_legs = leg::db::find_page(
+        &mut conn,
+        &beta,
+        "bitcoin.regtest.shared.native",
+        dsql::Page {
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    .expect("beta legs");
+    assert_eq!(beta_legs.len(), 1);
+    assert_eq!(beta_legs[0].leg.seq, Some(1));
+
+    // Logs: `index.block.matched` is server-owned (`org_id IS NULL`), while
+    // `index.leg` is scoped per org so beta never sees acme's legs.
+    super::support::until("index logs flushed", || {
+        let db = db.clone();
+        let acme = acme.clone();
+        let beta = beta.clone();
+        async move {
+            let mut c = db.conn().await.expect("conn");
+            let server_logs = log::db::find_page(
+                &mut c,
+                &LogFilter::of(Rows::Server),
+                dsql::Page {
+                    after: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("server logs");
+            let acme_logs = log::db::find_page(
+                &mut c,
+                &LogFilter::of(Rows::Of(acme)),
+                dsql::Page {
+                    after: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("acme logs");
+            let beta_logs = log::db::find_page(
+                &mut c,
+                &LogFilter::of(Rows::Of(beta)),
+                dsql::Page {
+                    after: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("beta logs");
+            if !server_logs
+                .iter()
+                .any(|l| l.target == "index.block.matched")
+                || acme_logs.len() < 2
+                || beta_logs.is_empty()
+            {
+                return Err("waiting for logs".to_owned());
+            }
+            assert!(
+                acme_logs.iter().all(|l| l.target == "index.leg"),
+                "acme only gets business index.leg logs: {acme_logs:?}"
+            );
+            assert!(
+                beta_logs.iter().all(|l| l.target == "index.leg"),
+                "beta only gets business index.leg logs: {beta_logs:?}"
+            );
+            assert_eq!(acme_logs.len(), 2, "acme has 2 legs");
+            assert_eq!(beta_logs.len(), 1, "beta has 1 leg");
+            Ok(())
+        }
+    })
+    .await;
+}
+
+/// Test #4 (D24): A global reorg unwinds both organizations atomically in one
+/// SQL transaction, deleting unbroadcast transactions while returning an org's
+/// own broadcast send to `pending` so its spendable balance reservation holds.
+#[tokio::test]
+async fn multi_org_atomic_reorg_rewinds_all_orgs_and_preserves_sent_reservation() {
+    use base::{
+        BlockStore as _, Decimal, Leg, Transaction, TransactionId, TransactionState,
+        testing::fixtures::{block, payment, run},
+    };
+
+    use crate::{
+        models::{block as block_model, transaction},
+        usecase::sdk::ServerStores,
+    };
+
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let regtest = network();
+    let shared = super::storage::address(&regtest, "shared");
+    let sender = super::storage::address(&regtest, "sender");
+
+    let acme_stores =
+        super::support::db::TestStores::new(db.clone(), acme.clone(), Default::default());
+    let beta_stores =
+        super::support::db::TestStores::new(db.clone(), beta.clone(), Default::default());
+    super::storage::watch(&acme_stores, &shared, 0).await;
+    super::storage::watch(&acme_stores, &sender, 0).await;
+    super::storage::watch(&beta_stores, &shared, 0).await;
+
+    let server = ServerStores::new(db.clone(), Default::default());
+    // Block 0 funds acme's sender with 10 and shared with 5.
+    let b0 = block(
+        &regtest,
+        0,
+        0,
+        vec![
+            payment(&regtest, "fund-sender", "sender", 10, None),
+            payment(&regtest, "fund-shared", "shared", 5, None),
+        ],
+    );
+    server.insert(&run(&regtest, vec![b0])).await.expect("b0");
+    super::storage::confirm(&db, 0).await;
+
+    // Acme records a broadcast send of 4 from sender (broadcasted_at != NULL).
+    let asset = base::Asset::native(regtest.clone());
+    let sent_tx = Transaction {
+        id: TransactionId::new(regtest.clone(), "tx-sent"),
+        order: Some(1),
+        state: TransactionState::Succeeded,
+        legs: vec![Leg::Spent {
+            address: sender.clone(),
+            asset,
+            amount: Decimal::from(4),
+            coin: None,
+        }],
+        bytes: vec![0x01],
+        expires_height: None,
+    };
+    {
+        let mut conn = db.conn().await.expect("conn");
+        let mut pending = transaction::Transaction::try_from(&sent_tx).expect("tx");
+        dsql::begin(&mut conn, async |tx| {
+            transaction::db::insert_pending(tx, &acme, &mut pending, 1).await
+        })
+        .await
+        .expect("recorded pending");
+    }
+
+    // Block 1 mines an external payment to shared AND acme's broadcast send.
+    let b1 = block(
+        &regtest,
+        1,
+        0,
+        vec![payment(&regtest, "tx-ext", "shared", 9, None), sent_tx],
+    );
+    server.insert(&run(&regtest, vec![b1])).await.expect("b1");
+
+    // Confirm block 0 is behind reorg point 1; reorg deletes block 1 across both orgs.
+    server.delete(&regtest, 1).await.expect("reorg from 1");
+
+    let mut conn = db.conn().await.expect("conn");
+    assert_eq!(block_model::db::count(&mut conn).await.expect("count"), 1);
+
+    // Both orgs rewound `indexed_at` back to 0.
+    for (org, label) in [(&acme, "acme"), (&beta, "beta")] {
+        let idx = wallet_index::db::get_at_tip(&mut conn, org, "bitcoin.regtest.shared.native")
+            .await
+            .expect("shared index");
+        assert_eq!(idx.indexed_at, Some(0), "{label} rewound to 0");
+        assert_eq!(
+            idx.balance_confirmed.as_deref(),
+            Some("5"),
+            "{label} balance"
+        );
+        assert!(
+            transaction::db::get(&mut conn, org, "bitcoin.regtest.tx-ext")
+                .await
+                .is_err(),
+            "{label} external tx deleted"
+        );
+    }
+
+    // Acme's broadcast send returned to pending (block = NULL, state = 0),
+    // keeping its 4-unit reservation out of `balance_pending`.
+    let kept = transaction::db::get(&mut conn, &acme, "bitcoin.regtest.tx-sent")
+        .await
+        .expect("acme sent tx preserved");
+    assert_eq!(kept.block, None, "back to pending");
+    assert_eq!(kept.state, 0, "state pending");
+    let sender_idx =
+        wallet_index::db::get_at_tip(&mut conn, &acme, "bitcoin.regtest.sender.native")
+            .await
+            .expect("sender index");
+    assert_eq!(sender_idx.indexed_at, Some(0));
+    assert_eq!(sender_idx.balance_confirmed.as_deref(), Some("10"));
+    assert_eq!(
+        sender_idx.balance_pending.as_deref(),
+        Some("6"),
+        "pending spend reservation preserved across reorg"
+    );
+}
+
+/// Test #5 (D24): Settling an address shared by two lagging organizations
+/// with different stored totals issues a single RPC `balance` read and writes
+/// distinct per-org `adjustment` legs and `index.settle.adjusted` logs.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_org_settle_uses_one_rpc_balance_read_for_divergent_org_ledgers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use base::{
+        Balances, Decimal, Holding, Indexer, Line, WalletIndexer,
+        testing::{
+            Served,
+            fixtures::{block, payment},
+        },
+    };
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::usecase::sdk::ServerStores;
+
+    struct CountingBalances {
+        network: base::Network,
+        amount: u64,
+        calls: AtomicUsize,
+    }
+
+    impl base::Networked for CountingBalances {
+        fn network(&self) -> &base::Network {
+            &self.network
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Balances for CountingBalances {
+        async fn balance(
+            &self,
+            _address: &base::Address,
+            _asset: &base::Asset,
+            position: u64,
+        ) -> error::Result<Option<Holding>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Holding {
+                position,
+                amount: Decimal::from(self.amount),
+            }))
+        }
+    }
+
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let regtest = network();
+    let shared = super::storage::address(&regtest, "shared");
+
+    let acme_stores =
+        super::support::db::TestStores::new(db.clone(), acme.clone(), Default::default());
+    let beta_stores =
+        super::support::db::TestStores::new(db.clone(), beta.clone(), Default::default());
+    super::storage::watch(&acme_stores, &shared, 0).await;
+    super::storage::watch(&beta_stores, &shared, 0).await;
+
+    let blocks: Vec<_> = (0..=10)
+        .map(|p| {
+            let txs = if p == 0 {
+                vec![payment(&regtest, "t0", "shared", 1, None)]
+            } else {
+                vec![]
+            };
+            block(&regtest, p, 0, txs)
+        })
+        .collect();
+    // Insert real block 0 through ServerStores so its stored hash matches
+    // `Served`, then add divergent adjustment legs so acme = 3 and beta = 7.
+    let server_store = ServerStores::new(db.clone(), Default::default());
+    base::BlockStore::insert(
+        &server_store,
+        &base::testing::fixtures::run(&regtest, vec![blocks[0].clone()]),
+    )
+    .await
+    .expect("b0");
+    let mut conn = db.conn().await.expect("conn");
+    for (org, delta, total) in [("acme", 2, 3), ("beta", 6, 7)] {
+        conn.batch_execute(&super::support::db::rows(
+            org,
+            &format!(
+                "INSERT INTO leg (id, leg_index, kind, address, asset, amount, wallet_index_id,
+                   position, seq, total, total_received, total_sent)
+                 VALUES ('bitcoin.regtest.shared.native.adjustment.0.0', 0, 6, 'shared', 'native',
+                   '{delta}', 'bitcoin.regtest.shared.native', 0, 2, '{total}', '1', '0');"
+            ),
+        ))
+        .await
+        .expect("seeded leg");
+    }
+    drop(conn);
+
+    // Chain tip is at 10 (`Line::Final` -> final = 10); both orgs are behind (next = 1 < 10).
+    let chain = Arc::new(Served::new(blocks, 0).with_line(Line::Final));
+    let balances = Arc::new(CountingBalances {
+        network: regtest.clone(),
+        amount: 20,
+        calls: AtomicUsize::new(0),
+    });
+    let server = ServerStores::storage(db.clone(), Default::default());
+    let wallets = WalletIndexer::new(
+        server.indexes.clone(),
+        chain.clone(),
+        Some(balances.clone()),
+    );
+    let indexer = Indexer::new(
+        chain,
+        server.blocks.clone(),
+        vec![Arc::new(wallets)],
+        Duration::from_secs(1),
+    );
+
+    let feed = crate::usecase::logs::feed();
+    let dispatch = super::routes::subscriber(&db, feed);
+    indexer
+        .next()
+        .with_subscriber(dispatch)
+        .await
+        .expect("settled");
+    super::storage::confirm(&db, 10).await;
+
+    assert_eq!(
+        balances.calls.load(Ordering::Relaxed),
+        1,
+        "one RPC balance call must settle both orgs"
+    );
+
+    let mut conn = db.conn().await.expect("conn");
+    for (org, expected_delta) in [(&acme, "17"), (&beta, "13")] {
+        let idx = wallet_index::db::get_at_tip(&mut conn, org, "bitcoin.regtest.shared.native")
+            .await
+            .expect("index");
+        assert_eq!(idx.indexed_at, Some(10));
+        assert_eq!(idx.balance_confirmed.as_deref(), Some("20"));
+        let legs = crate::models::leg::db::find_page(
+            &mut conn,
+            org,
+            "bitcoin.regtest.shared.native",
+            dsql::Page {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("legs");
+        assert_eq!(legs[0].leg.amount.to_string(), expected_delta, "{org}");
+        assert_eq!(
+            legs[0]
+                .leg
+                .total
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("20")
+        );
+    }
+
+    super::support::until("per-org settle logs written", || {
+        let db = db.clone();
+        let acme = acme.clone();
+        let beta = beta.clone();
+        async move {
+            let mut c = db.conn().await.expect("conn");
+            for org in [acme, beta] {
+                let logs = log::db::find_page(
+                    &mut c,
+                    &LogFilter::of(Rows::Of(org.clone())),
+                    dsql::Page {
+                        after: None,
+                        limit: 20,
+                    },
+                )
+                .await
+                .expect("org logs");
+                if !logs.iter().any(|l| l.target == "index.settle.adjusted") {
+                    return Err(format!("waiting for {org} settle log"));
+                }
+            }
+            Ok(())
+        }
+    })
+    .await;
+}
+
+/// Test #6 (D24): Platform endpoints (`org_id IS NULL`) never leak secrets to
+/// `/api/org/networks`, deduplicate via `UNIQUE NULLS NOT DISTINCT`, allow
+/// per-org custom TX overrides isolated from global indexing and other orgs,
+/// reject cross-tenant/platform route hijacks, and revert to platform fallback
+/// when an org removes its last custom node.
+#[tokio::test(flavor = "multi_thread")]
+async fn nullable_network_endpoints_hide_platform_secrets_and_route_org_tx_overrides() {
+    use std::sync::atomic::Ordering;
+
+    let (_router, state, _directory) = app().await;
+    let acme = insert_org(&state.db, "acme").await;
+    let beta = insert_org(&state.db, "beta").await;
+    let containers = running_each(&state.db, &Arc::default(), &["default", "acme", "beta"]);
+    let state = Arc::new(AppState {
+        containers,
+        db: state.db.clone(),
+        queue: state.queue.clone(),
+        logs: state.logs.clone(),
+        candles: Default::default(),
+        multitenant: Some("hashinbox.example".to_owned()),
+        root_exists: Default::default(),
+        stream: Default::default(),
+    });
+    let router = api::router(state.clone());
+
+    person(&state.db, "super@example.com", "com.hashinbox").await;
+    org_user(&state.db, &acme, "acme@example.com", OWNER).await;
+    org_user(&state.db, &beta, "beta@example.com", OWNER).await;
+    let super_tok = session(&router, "super@example.com").await;
+    let acme_tok = session(&router, "acme@example.com").await;
+    let beta_tok = session(&router, "beta@example.com").await;
+
+    let (plat_base, plat_hits) = counting_rpc(100).await;
+    let (acme_base, acme_hits) = counting_rpc(200).await;
+    let plat_url = format!("{plat_base}?key=PLATFORM_SECRET");
+
+    // Superadmin adds paid platform node (`org_id IS NULL`), then PUTs it again:
+    // `UNIQUE NULLS NOT DISTINCT` updates in place (same id, still 1 row), and a
+    // raw duplicate INSERT is refused by Postgres.
+    let global_ep = "/api/networks/bitcoin/regtest/endpoints";
+    let (status, added) = call(
+        &router,
+        (Method::POST, global_ep),
+        None,
+        Some(&super_tok),
+        Some(json!({ "endpoints": [plat_url] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let platform_id = added["endpoints"][0]["id"].as_i64().expect("platform id");
+    let (status, added_again) = call(
+        &router,
+        (Method::PUT, global_ep),
+        None,
+        Some(&super_tok),
+        Some(json!({ "endpoints": [plat_url] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added_again}");
+    assert_eq!(
+        added_again["endpoints"].as_array().unwrap().len(),
+        1,
+        "UNIQUE NULLS NOT DISTINCT prevents duplicate org_id IS NULL rows"
+    );
+    assert_eq!(added_again["endpoints"][0]["id"], json!(platform_id));
+    let mut dup_conn = state.db.conn().await.expect("conn");
+    let dup = dup_conn
+        .batch_execute(&format!(
+            "INSERT INTO network_endpoint (org_id, chain, network, url, position) \
+             VALUES (NULL, 'bitcoin', 'regtest', '{plat_url}', 1)"
+        ))
+        .await;
+    assert!(dup.is_err(), "duplicate NULL org_id URL rejected by UNIQUE");
+    drop(dup_conn);
+
+    // Tenant sees `served: true`, `endpoints: []`, zero secret leak.
+    let (status, acme_nets) = call(
+        &router,
+        (Method::GET, "/api/org/networks"),
+        Some("acme"),
+        Some(&acme_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acme_nets}");
+    assert!(
+        !acme_nets.to_string().contains("PLATFORM_SECRET"),
+        "platform secret must never leak to tenant"
+    );
+    let regtest_view = acme_nets["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["chain"] == "bitcoin" && n["network"] == "regtest")
+        .expect("regtest");
+    assert_eq!(regtest_view["endpoints"], json!([]));
+    assert_eq!(regtest_view["served"], json!(true));
+
+    // Acme adds its own custom node (`org_id = 'acme'`).
+    let org_ep = "/api/org/networks/bitcoin/regtest/endpoints";
+    let (status, acme_added) = call(
+        &router,
+        (Method::POST, org_ep),
+        Some("acme"),
+        Some(&acme_tok),
+        Some(json!({ "endpoints": [acme_base] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acme_added}");
+    let acme_node_id = acme_added["endpoints"][0]["id"].as_i64().expect("acme id");
+    assert_ne!(acme_node_id, platform_id);
+
+    // Beta still sees no custom endpoints.
+    let (_, beta_eps) = call(
+        &router,
+        (Method::GET, org_ep),
+        Some("beta"),
+        Some(&beta_tok),
+        None,
+    )
+    .await;
+    assert_eq!(beta_eps["endpoints"], json!([]));
+
+    // Cross-tenant / platform route hijack refused.
+    let org_routes = "/api/org/networks/bitcoin/regtest/routes";
+    let (status, body) = call(
+        &router,
+        (Method::PUT, org_routes),
+        Some("acme"),
+        Some(&acme_tok),
+        Some(json!({ "routes": [{ "method": "m", "endpoint_ids": [platform_id] }] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "cannot hijack platform node: {body}"
+    );
+    let (status, body) = call(
+        &router,
+        (Method::PUT, org_routes),
+        Some("beta"),
+        Some(&beta_tok),
+        Some(json!({ "routes": [{ "method": "m", "endpoint_ids": [acme_node_id] }] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "cannot hijack acme node: {body}"
+    );
+
+    // Routing check: acme hits acme_node (200), beta and global indexer hit platform_node (100).
+    let ask_org = async |org: &OrgId| {
+        let c = state.containers.get(org).await.expect("org container");
+        let client = base::Transport::client(&*c.transport(&network()).expect("transport"));
+        client
+            .request(rpc::Request::new("m", json!([])))
+            .await
+            .expect("rpc")
+            .deserialize::<u64>()
+            .expect("u64")
+    };
+    let ask_global = async || {
+        let c = state.containers.server().await.expect("server container");
+        let client = base::Transport::client(&*c.transport(&network()).expect("transport"));
+        client
+            .request(rpc::Request::new("m", json!([])))
+            .await
+            .expect("rpc")
+            .deserialize::<u64>()
+            .expect("u64")
+    };
+    assert_eq!(ask_org(&acme).await, 200, "acme uses its custom override");
+    assert_eq!(ask_org(&beta).await, 100, "beta falls back to platform");
+    assert_eq!(ask_global().await, 100, "global indexer stays on platform");
+    assert!(acme_hits.load(Ordering::Relaxed) >= 1);
+    assert!(plat_hits.load(Ordering::Relaxed) >= 2);
+
+    // Acme deletes its last custom node -> 200 OK and falls back to platform!
+    let (status, deleted) = call(
+        &router,
+        (Method::DELETE, &format!("{org_ep}/{acme_node_id}")),
+        Some("acme"),
+        Some(&acme_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["endpoints"], json!([]));
+    assert_eq!(
+        ask_org(&acme).await,
+        100,
+        "acme reverted to platform fallback"
+    );
+
+    // Platform cannot delete its last node -> 422 Unprocessable Entity.
+    let (status, body) = call(
+        &router,
+        (Method::DELETE, &format!("{global_ep}/{platform_id}")),
+        None,
+        Some(&super_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// Test #7 (D24): Enforces Cloud role matrix (Superadmin, Platform Ops,
+/// Support, Network Reader without endpoints, Tenant Admin), blocks API-key
+/// scope escalation, and verifies zero platform RPC/node/index logs or jobs
+/// leak into `/api/org/logs` or `/api/org/jobs` even during TX fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_roles_enforce_platform_vs_tenant_boundaries_and_log_job_isolation() {
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::usecase::workers::index::{Index, Target};
+
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let feed = crate::usecase::logs::feed();
+    let containers = running_each(&db, &Arc::default(), &["default", "acme"]);
+    let queue = crate::usecase::tasks::queue(db.clone());
+    let state = Arc::new(AppState {
+        containers: containers.clone(),
+        db: db.clone(),
+        queue: queue.clone(),
+        logs: feed.clone(),
+        candles: Default::default(),
+        multitenant: Some("hashinbox.example".to_owned()),
+        root_exists: Default::default(),
+        stream: Default::default(),
+    });
+    let router = api::router(state.clone());
+
+    // 1. Superadmin (`com.hashinbox`)
+    person(&db, "super@example.com", "com.hashinbox").await;
+    let super_tok = session(&router, "super@example.com").await;
+
+    // 2. Cloud Platform Ops (no `org` scope -> `enters_all() == false`)
+    let ops_scopes = "com.hashinbox.networks com.hashinbox.markets com.hashinbox.logs:read com.hashinbox.jobs:read com.hashinbox.stats:read com.hashinbox.users:read";
+    person(&db, "ops@example.com", ops_scopes).await;
+    let ops_tok = session(&router, "ops@example.com").await;
+
+    // 3. Cloud Support (no `networks` scope, no `org` scope)
+    let support_scopes = "com.hashinbox.logs:read com.hashinbox.jobs:read com.hashinbox.stats:read com.hashinbox.users:read";
+    person(&db, "sup@example.com", support_scopes).await;
+    let sup_tok = session(&router, "sup@example.com").await;
+
+    // 4. Read-only platform network reader (`com.hashinbox.networks:read`
+    // covers `networks.endpoints:read` by subtree inheritance, but cannot
+    // mutate endpoints or enter tenant organizations).
+    person(&db, "netread@example.com", "com.hashinbox.networks:read").await;
+    let netread_tok = session(&router, "netread@example.com").await;
+
+    // 5. Cloud Tenant Admin (explicit org scopes, NO `org.networks.endpoints`)
+    let tenant_admin_scopes = "com.hashinbox.org.wallets com.hashinbox.org.triggers com.hashinbox.org.users:read com.hashinbox.org.keys com.hashinbox.org.settings com.hashinbox.org.stats:read com.hashinbox.org.networks:read com.hashinbox.org.networks.transactions:read com.hashinbox.org.jobs:read com.hashinbox.org.logs:read";
+    org_user(&db, &acme, "tenant@example.com", tenant_admin_scopes).await;
+    let tenant_tok = session(&router, "tenant@example.com").await;
+
+    let (plat_base, _) = counting_rpc(42).await;
+    let plat_url = format!("{plat_base}?key=TOP_SECRET");
+
+    // Superadmin & Platform Ops manage platform networks.
+    let (status, _) = call(
+        &router,
+        (Method::POST, "/api/networks/bitcoin/regtest/endpoints"),
+        None,
+        Some(&ops_tok),
+        Some(json!({ "endpoints": [plat_url] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for tok in [&super_tok, &ops_tok] {
+        for uri in ["/api/networks", "/api/logs", "/api/jobs"] {
+            let (status, _) = call(&router, (Method::GET, uri), None, Some(tok), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+    }
+    // Platform Ops cannot enter tenant org routes (`enters_all() == false` -> 404).
+    let (status, _) = call(
+        &router,
+        (Method::GET, "/api/org/wallets"),
+        Some("acme"),
+        Some(&ops_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Cloud Support cannot read `/api/networks` (403) or enter orgs (404).
+    let (status, _) = call(
+        &router,
+        (Method::GET, "/api/networks"),
+        None,
+        Some(&sup_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &router,
+        (Method::GET, "/api/org/wallets"),
+        Some("acme"),
+        Some(&sup_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // `com.hashinbox.networks:read` covers reading `/api/networks`, but cannot
+    // mutate platform endpoints (`POST` -> 403) or enter tenant orgs (`404`).
+    let (status, body) = call(
+        &router,
+        (Method::GET, "/api/networks"),
+        None,
+        Some(&netread_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &router,
+        (Method::POST, "/api/networks/bitcoin/regtest/endpoints"),
+        None,
+        Some(&netread_tok),
+        Some(json!({ "endpoints": [plat_url] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &router,
+        (Method::GET, "/api/org/wallets"),
+        Some("acme"),
+        Some(&netread_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Tenant Admin sees global networks via `/api/org/networks` with ZERO platform URLs/secrets.
+    let (status, body) = call(
+        &router,
+        (Method::GET, "/api/org/networks"),
+        Some("acme"),
+        Some(&tenant_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("TOP_SECRET"), "{body}");
+
+    // Tenant Admin is blocked from all platform routes.
+    for (method, uri) in [
+        (Method::GET, "/api/networks"),
+        (Method::POST, "/api/networks"),
+        (Method::GET, "/api/logs"),
+        (Method::GET, "/api/jobs"),
+        (Method::GET, "/api/users"),
+    ] {
+        let (status, _) = call(&router, (method, uri), None, Some(&tenant_tok), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    // Tenant Admin cannot escalate via `POST /api/org/keys`.
+    let (status, body) = call(
+        &router,
+        (Method::POST, "/api/org/keys"),
+        Some("acme"),
+        Some(&tenant_tok),
+        Some(json!({
+            "name": "escalate",
+            "scopes": packed("com.hashinbox.org.networks.endpoints"),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Run global `Index` job AND a tenant RPC call falling back to platform transport
+    // inside `org = acme` span; verify ZERO system/RPC/node/index logs or jobs leak to acme!
+    let dispatch = super::routes::subscriber(&db, feed);
+    let worker = Index::new(containers.clone(), db.clone(), queue.clone());
+    let target = Target::new(&network());
+    super::routes::run_once(&queue, worker, &target)
+        .with_subscriber(dispatch.clone())
+        .await;
+
+    let acme_container = containers.get(&acme).await.expect("acme container");
+    let client = base::Transport::client(&*acme_container.transport(&network()).expect("t"));
+    let _ = tracing::Instrument::instrument(
+        client.request(rpc::Request::new("m", json!([]))),
+        tracing::info_span!("request", org = %acme),
+    )
+    .with_subscriber(dispatch)
+    .await
+    .expect("fallback rpc ok");
+
+    // Wait until server logs contain `index.step` and `rpc.http.ok`.
+    super::support::until("server logs flushed", || {
+        let router = router.clone();
+        let ops_tok = ops_tok.clone();
+        async move {
+            let (_, body) = call(
+                &router,
+                (Method::GET, "/api/logs?limit=100"),
+                None,
+                Some(&ops_tok),
+                None,
+            )
+            .await;
+            let logs = body["logs"].as_array().cloned().unwrap_or_default();
+            let has_step = logs.iter().any(|l| l["target"] == "index.step");
+            let has_rpc = logs
+                .iter()
+                .any(|l| l["target"].as_str().is_some_and(|t| t.starts_with("rpc.")));
+            (has_step && has_rpc)
+                .then_some(())
+                .ok_or_else(|| body.to_string())
+        }
+    })
+    .await;
+
+    // Tenant's `/api/org/logs` and `/api/org/jobs` must have ZERO platform entries.
+    let (_, org_logs) = call(
+        &router,
+        (Method::GET, "/api/org/logs?limit=100"),
+        Some("acme"),
+        Some(&tenant_tok),
+        None,
+    )
+    .await;
+    for entry in org_logs["logs"].as_array().expect("logs") {
+        let target = entry["target"].as_str().unwrap_or_default();
+        assert!(
+            !target.starts_with("rpc.")
+                && !target.starts_with("node.")
+                && !target.starts_with("endpoint.")
+                && !target.starts_with("index.block.")
+                && target != "index.step",
+            "platform log leaked into /api/org/logs: {entry}"
+        );
+    }
+    let (_, org_jobs) = call(
+        &router,
+        (Method::GET, "/api/org/jobs?limit=100"),
+        Some("acme"),
+        Some(&tenant_tok),
+        None,
+    )
+    .await;
+    assert!(
+        org_jobs["jobs"]
+            .as_array()
+            .expect("jobs")
+            .iter()
+            .all(|j| j["kind"] != "index"),
+        "global index job leaked into /api/org/jobs: {org_jobs}"
+    );
+}
+
+/// Test #8 (D24 / Q1 Option B): Under `--multitenant`, `Chains::config` applies
+/// default `max_depth` backfill caps (`bitcoin = 1008`, `tron = 28800`) when
+/// DB `max_depth` is `NULL`, while single-org (self-hosted) keeps `None`.
+#[tokio::test]
+async fn multitenant_caps_bitcoin_and_tron_max_depth_when_db_null() {
+    let (db, _directory) = fresh().await;
+    let mut conn = db.conn().await.expect("conn");
+    let btc = crate::models::network::db::get(
+        &mut conn,
+        &base::Network::new(base::Chain::new("bitcoin"), "mainnet"),
+    )
+    .await
+    .expect("bitcoin/mainnet");
+    let tron = crate::models::network::db::get(
+        &mut conn,
+        &base::Network::new(base::Chain::new("tron"), "mainnet"),
+    )
+    .await
+    .expect("tron/mainnet");
+    let eth = crate::models::network::db::get(
+        &mut conn,
+        &base::Network::new(base::Chain::new("ethereum"), "mainnet"),
+    )
+    .await
+    .expect("ethereum/mainnet");
+    assert_eq!(btc.max_depth, None);
+    assert_eq!(tron.max_depth, None);
+
+    let single = crate::usecase::Chains::default().with_multitenant(false);
+    assert_eq!(single.config(&btc).max_depth, None);
+    assert_eq!(single.config(&tron).max_depth, None);
+
+    let multi = crate::usecase::Chains::default().with_multitenant(true);
+    assert_eq!(multi.config(&btc).max_depth, Some(1_008));
+    assert_eq!(multi.config(&tron).max_depth, Some(28_800));
+    assert_eq!(multi.config(&eth).max_depth, None);
+
+    // End-to-end check on `wallets::create_index`: with tip = 2000 and
+    // multitenant cap 1008, `start = 500` is rejected (`< 992`) while single
+    // mode (`max_depth = None`) accepts it.
+    let (_, sdb, _sdir) = seeded().await;
+    let chain_blocks: Vec<_> = (0..=1_100)
+        .map(|p| base::testing::fixtures::block(&network(), p, 0, vec![]))
+        .collect();
+    let served = base::testing::Served::new(chain_blocks, 0);
+    let script = Arc::new(Script {
+        chain: Some(served),
+        ..Script::default()
+    });
+    let capped = super::support::scripted::limited_org(
+        &sdb,
+        &OrgId::default_org(),
+        script.clone(),
+        Some(1_008),
+    );
+    let uncapped = super::support::scripted::limited_org(&sdb, &OrgId::default_org(), script, None);
+    let org = OrgId::default_org();
+    let alice = super::storage::address(&network(), "alice");
+    let wallet_id = crate::models::wallet::WalletId::of(&alice).expect("id");
+    let wallet = crate::models::Wallet::from_address(&alice).expect("wallet");
+    dsql::with_conn(&sdb, async |c| {
+        crate::models::wallet::db::insert(c, &org, &wallet).await
+    })
+    .await
+    .expect("wallet");
+
+    let refused =
+        crate::usecase::wallets::create_index(&capped, &sdb, &org, &wallet_id, "native", Some(50))
+            .await;
+    assert!(refused.is_err(), "deep start refused under multitenant cap");
+    assert!(
+        refused.unwrap_err().message.contains("start at 92"),
+        "expected floor 1100 - 1008 = 92"
+    );
+    let allowed = crate::usecase::wallets::create_index(
+        &uncapped,
+        &sdb,
+        &org,
+        &wallet_id,
+        "native",
+        Some(50),
+    )
+    .await;
+    assert!(
+        allowed.is_ok(),
+        "deep start allowed in single-org mode: {allowed:?}"
+    );
+}
+
+/// Phase 5 (PR B / TD-01) E2E SSRF verification:
+/// - Self-hosted (`Policy::Any`) allows loopback EVM and Tron nodes.
+/// - Multitenant (`Policy::Public`) blocks loopback, IMDS, RFC 1918, IPv6,
+///   obfuscated literals, `localhost`, and dotless hostnames on all 4 endpoint
+///   routes for both EVM (`rpc::Http`) and Tron (`chain_tron::Rest`) with zero
+///   TCP hits and zero DB writes.
+/// - `Transport::load` under `Policy::Public` refuses stored private URLs.
+/// - `Guard` + `Transport::walk` disables a node on `InvalidConfiguration`
+///   (DNS rebinding) and fails over to the next healthy node.
+#[tokio::test(flavor = "multi_thread")]
+async fn multitenant_blocks_ssrf_urls_on_all_endpoint_routes_for_evm_and_tron_while_self_hosted_allows_loopback()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Trap listener (must receive 0 TCP connections in multitenant tests).
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_port = trap.local_addr().unwrap().port();
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let seen = trap_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok((mut stream, _)) = trap.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                )
+                .await;
+            }
+        }
+    });
+
+    // 2. Mock loopback EVM mainnet node (`chain_id = 0x1`, tip = 16).
+    let evm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evm_url = format!("http://{}/", evm_listener.local_addr().unwrap());
+    let evm_app = Router::new().route(
+        "/",
+        axum::routing::post(|axum::Json(call): axum::Json<Value>| async move {
+            let result = if call["method"] == "eth_chainId" {
+                "0x1"
+            } else {
+                "0x10"
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(evm_listener, evm_app).await });
+
+    // 3. Mock loopback Tron mainnet node (genesis block ID + tip = 10).
+    const TRON_GENESIS: &str = "00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc";
+    let tron_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tron_url = format!("http://{}", tron_listener.local_addr().unwrap());
+    let tron_app = Router::new()
+        .route(
+            "/wallet/getblockbynum",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "blockID": TRON_GENESIS,
+                    "block_header": { "raw_data": { "number": 0, "timestamp": 1_700_000_000_000_i64 } }
+                }))
+            }),
+        )
+        .route(
+            "/wallet/getblock",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                if body.get("id_or_num").and_then(Value::as_str) == Some("0") {
+                    axum::Json(json!({
+                        "blockID": TRON_GENESIS,
+                        "block_header": { "raw_data": { "number": 0, "timestamp": 1_700_000_000_000_i64 } }
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "blockID": "000000000000000a",
+                        "block_header": { "raw_data": { "number": 10, "timestamp": 1_700_000_000_000_i64 } }
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(tron_listener, tron_app).await });
+
+    let build_app = async |multitenant: Option<&str>| {
+        let (db, dir) = fresh().await;
+        let policy = if multitenant.is_some() {
+            rpc::Policy::Public
+        } else {
+            rpc::Policy::Any
+        };
+        let chains = crate::usecase::Chains::default()
+            .with_multitenant(multitenant.is_some())
+            .with_policy(policy)
+            .with::<chain_ethereum::Info, chain_ethereum::Factory>()
+            .over::<chain_tron::Info, chain_tron::Factory>(|url, endpoint, policy| {
+                Ok(Arc::new(chain_tron::Rest::with_policy(
+                    url, endpoint, policy,
+                )?))
+            });
+        let queue = crate::usecase::tasks::queue(db.clone());
+        let containers = Arc::new(crate::usecase::Containers::new(
+            db.clone(),
+            queue.clone(),
+            chains,
+            Default::default(),
+        ));
+        let state = Arc::new(AppState {
+            containers,
+            db: db.clone(),
+            queue,
+            logs: crate::usecase::logs::feed(),
+            candles: Default::default(),
+            multitenant: multitenant.map(str::to_owned),
+            root_exists: Default::default(),
+            stream: Default::default(),
+        });
+        let router = api::router(state.clone());
+        person(&db, "root@example.com", "com.hashinbox").await;
+        let tok = session(&router, "root@example.com").await;
+        (router, state, tok, dir)
+    };
+
+    // Part A: Self-hosted (`Policy::Any`) accepts local 127.0.0.1 EVM & Tron nodes.
+    let (sh_router, _sh_state, sh_tok, _sh_dir) = build_app(None).await;
+    for (path, url) in [
+        ("/api/networks/ethereum/mainnet/endpoints/test", &evm_url),
+        (
+            "/api/org/networks/ethereum/mainnet/endpoints/test",
+            &evm_url,
+        ),
+        ("/api/networks/tron/mainnet/endpoints/test", &tron_url),
+    ] {
+        let (status, body) = call(
+            &sh_router,
+            (Method::POST, path),
+            None,
+            Some(&sh_tok),
+            Some(json!({ "url": url })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "self-hosted {path}: {body}");
+    }
+
+    // Part B: Multitenant (`Policy::Public`) blocks every SSRF vector across all 4 routes.
+    let (mt_router, mt_state, mt_tok, _mt_dir) = build_app(Some("hashinbox.example")).await;
+    let acme = insert_org(&mt_state.db, "acme").await;
+    org_user(&mt_state.db, &acme, "acme@example.com", OWNER).await;
+    let acme_tok = session(&mt_router, "acme@example.com").await;
+
+    let trap_url = format!("http://127.0.0.1:{trap_port}/");
+    let blocked_urls = [
+        trap_url.as_str(),
+        "http://169.254.169.254/",
+        "http://10.0.0.1:8545/",
+        "http://[::1]:8545/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://2130706433/",
+        "http://localhost:8545/",
+        "http://server:3000/",
+    ];
+    for (chain, net) in [("ethereum", "mainnet"), ("tron", "mainnet")] {
+        let base = format!("/api/org/networks/{chain}/{net}/endpoints");
+        for bad in blocked_urls {
+            for (method, uri, body) in [
+                (Method::POST, format!("{base}/test"), json!({ "url": bad })),
+                (Method::POST, base.clone(), json!({ "endpoints": [bad] })),
+                (Method::PUT, base.clone(), json!({ "endpoints": [bad] })),
+                (
+                    Method::POST,
+                    "/api/org/networks/endpoints".to_owned(),
+                    json!({ "nodes": [{ "chain": chain, "network": net, "endpoint": bad }] }),
+                ),
+            ] {
+                let (status, resp) = call(
+                    &mt_router,
+                    (method, &uri),
+                    Some("acme"),
+                    Some(&acme_tok),
+                    Some(body),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{chain} {uri} {bad}: {resp}"
+                );
+                assert_eq!(resp["kind"], "invalid_argument", "{resp}");
+                assert!(
+                    !resp.to_string().contains("169.254.169.254"),
+                    "must not echo blocked IP: {resp}"
+                );
+            }
+        }
+        // Platform route under `--multitenant` also enforces `Policy::Public`.
+        let (status, resp) = call(
+            &mt_router,
+            (
+                Method::POST,
+                &format!("/api/networks/{chain}/{net}/endpoints/test"),
+            ),
+            None,
+            Some(&mt_tok),
+            Some(json!({ "url": trap_url })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "platform {chain}: {resp}");
+    }
+    assert_eq!(trap_hits.load(Ordering::Relaxed), 0, "0 TCP hits to trap");
+    let custom_rows = dsql::with_conn(&mt_state.db, async |c| {
+        crate::models::endpoint::db::find_all_of_org(c, &acme).await
+    })
+    .await
+    .expect("read");
+    assert!(custom_rows.is_empty(), "nothing persisted on SSRF refusal");
+
+    // Part C: `Transport::load` under `Policy::Public` skips a stored private URL.
+    let eth = base::Network::new(base::Chain::new("ethereum"), "mainnet");
+    let stored_eth = dsql::with_conn(&mt_state.db, async |c| {
+        crate::models::network::db::get(c, &eth).await
+    })
+    .await
+    .expect("eth");
+    let config = base::NetworkConfig::from(&stored_eth);
+    let private_ep = crate::models::Endpoints::from(vec![crate::models::Endpoint {
+        id: 999,
+        url: rpc::Endpoint::new("http://127.0.0.1:8545/"),
+        position: 0,
+        stats: crate::models::EndpointStats {
+            endpoint_id: 999,
+            calls: 0,
+            failed_calls: 0,
+            updated_at: 0,
+        },
+        disabled: None,
+    }]);
+    let transport = crate::usecase::Transport::new::<chain_ethereum::Info>(
+        &config,
+        mt_state.db.clone(),
+        crate::usecase::http,
+        rpc::Policy::Public,
+    );
+    assert!(transport.load(&private_ep, &[]).is_err());
+    assert!(
+        transport.has_no_node(),
+        "private stored row skipped on load"
+    );
+
+    // Part D (Q3): `Guard` + `Transport::walk` disables a stored node on
+    // `InvalidConfiguration` (e.g., DNS rebind) and fails over to node #2.
+    struct BlockedClient;
+    #[async_trait::async_trait]
+    impl rpc::Client for BlockedClient {
+        async fn request(&self, _: rpc::Request) -> Result<rpc::RawJson, rpc::Error> {
+            Err(rpc::Error::InvalidConfiguration(
+                "JSON-RPC endpoint address is not allowed".into(),
+            ))
+        }
+        async fn batch(&self, _: rpc::Batch) -> Result<Vec<rpc::Answer>, rpc::Error> {
+            Err(rpc::Error::InvalidConfiguration(
+                "JSON-RPC endpoint address is not allowed".into(),
+            ))
+        }
+    }
+    struct HealthyClient;
+    #[async_trait::async_trait]
+    impl rpc::Client for HealthyClient {
+        async fn request(&self, _: rpc::Request) -> Result<rpc::RawJson, rpc::Error> {
+            Ok(rpc::RawJson::new(b"7".to_vec()).unwrap())
+        }
+        async fn batch(&self, _: rpc::Batch) -> Result<Vec<rpc::Answer>, rpc::Error> {
+            Ok(vec![Ok(rpc::RawJson::new(b"7".to_vec()).unwrap())])
+        }
+    }
+    fn open_rebind_then_healthy(
+        url: &rpc::Url,
+        _endpoint: rpc::Endpoint,
+        _policy: rpc::Policy,
+    ) -> Result<Arc<dyn rpc::Client>, rpc::Error> {
+        if url.node.host_str() == Some("rebind.invalid") {
+            Ok(Arc::new(BlockedClient))
+        } else {
+            Ok(Arc::new(HealthyClient))
+        }
+    }
+
+    let (_, db2, _dir2) = seeded().await;
+    let regtest = network();
+    let stored_reg = dsql::with_conn(&db2, async |c| {
+        let nodes = crate::models::RpcEndpoints::new(vec![
+            rpc::Endpoint::new("http://rebind.invalid/"),
+            rpc::Endpoint::new("http://healthy.invalid/"),
+        ]);
+        crate::models::endpoint::db::upsert(c, None, &regtest, &nodes).await?;
+        crate::models::network::db::get(c, &regtest).await
+    })
+    .await
+    .expect("stored");
+    let mut reg_cfg = base::NetworkConfig::from(&stored_reg);
+    reg_cfg.chain_id = Some(base::testing::Unasked::CHAIN_ID.to_owned());
+    let transport = crate::usecase::Transport::new_server::<base::testing::Unasked>(
+        &reg_cfg,
+        db2.clone(),
+        open_rebind_then_healthy,
+        rpc::Policy::Public,
+    );
+    transport
+        .load(&stored_reg.endpoints, &[])
+        .expect("both loaded");
+    let answer = rpc::Client::request(&transport, rpc::Request::new("m", json!([])))
+        .await
+        .expect("failed over to healthy node");
+    assert_eq!(answer.deserialize::<u64>().unwrap(), 7);
+    let reloaded = dsql::with_conn(&db2, async |c| {
+        crate::models::network::db::get(c, &regtest).await
+    })
+    .await
+    .expect("reloaded");
+    assert_eq!(
+        reloaded.endpoints[0]
+            .disabled
+            .as_ref()
+            .map(|d| d.kind.as_str()),
+        Some("invalid_configuration"),
+        "rebound node auto-disabled in DB"
+    );
+    assert!(reloaded.endpoints[1].disabled.is_none());
+}
+
+/// Deleting or disabling an organization's last custom RPC node must not emit
+/// `network.unserved` while server fallback nodes serve the network (H3), and
+/// manual enable/disable logs carry the `network` context (`chain`/`network`
+/// columns in `log`, L3).
+#[tokio::test(flavor = "multi_thread")]
+async fn org_custom_node_lifecycle_emits_no_network_unserved_and_manual_state_logs_network() {
+    let evm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evm_url = format!("http://{}/", evm_listener.local_addr().unwrap());
+    let evm_app = Router::new().route(
+        "/",
+        axum::routing::post(|axum::Json(call): axum::Json<Value>| async move {
+            let result = if call["method"] == "eth_chainId" {
+                "0x1"
+            } else {
+                "0x10"
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(evm_listener, evm_app).await });
+
+    let (db, _dir) = fresh().await;
+    let org = OrgId::default_org();
+    let chains =
+        crate::usecase::Chains::default().with::<chain_ethereum::Info, chain_ethereum::Factory>();
+    let queue = crate::usecase::tasks::queue(db.clone());
+    let containers = crate::usecase::Containers::new(db.clone(), queue, chains, Default::default());
+    // Boot server container first so its initial `network.served` logs happen
+    // outside the assertion window.
+    containers.server().await.expect("server container");
+    let eth = base::Network::new(base::Chain::new("ethereum"), "mainnet");
+
+    let feed = crate::usecase::logs::feed();
+    let mut heard = feed.subscribe();
+    let dispatch = super::routes::subscriber(&db, feed);
+
+    async {
+        let span = tracing::info_span!("request", org = %org);
+        async {
+            // Prime server transport and add one org custom node.
+            let added = crate::usecase::networks::add_endpoints(
+                &containers,
+                Some(&org),
+                &eth,
+                vec![rpc::Endpoint::new(evm_url)],
+            )
+            .await
+            .expect("add custom node");
+            let id = added.endpoints[0].id;
+
+            // Manual disable then enable must carry chain/network on logs.
+            crate::usecase::networks::set_endpoint_state(
+                &containers,
+                Some(&org),
+                &eth,
+                id,
+                false,
+                Some("maintenance".to_owned()),
+            )
+            .await
+            .expect("disable custom node");
+            crate::usecase::networks::set_endpoint_state(
+                &containers,
+                Some(&org),
+                &eth,
+                id,
+                true,
+                Some("back".to_owned()),
+            )
+            .await
+            .expect("enable custom node");
+
+            // Removing the last custom node falls back cleanly to server nodes.
+            let after =
+                crate::usecase::networks::remove_endpoint(&containers, Some(&org), &eth, id)
+                    .await
+                    .expect("remove last custom node");
+            assert!(after.endpoints.is_empty());
+
+            // Overview still reports `served == true` via server fallback.
+            let overview = crate::usecase::networks::overview_org(&containers, &org)
+                .await
+                .expect("overview_org");
+            let eth_row = overview
+                .iter()
+                .find(|row| row.network.key() == eth)
+                .expect("ethereum/mainnet row");
+            assert!(eth_row.served, "server fallback still serves the network");
+        }
+        .instrument(span)
+        .await;
+    }
+    .with_subscriber(dispatch)
+    .await;
+
+    let mut logs = Vec::new();
+    while let Ok(log) = heard.try_recv() {
+        logs.push(log);
+    }
+    assert!(
+        !logs
+            .iter()
+            .any(|log| log.target == crate::events::NETWORK_UNSERVED
+                || log.target == crate::events::NETWORK_SERVED),
+        "org custom node changes must not emit network.(un)served: {logs:?}"
+    );
+    let disabled = logs
+        .iter()
+        .find(|log| log.target == crate::events::ENDPOINT_DISABLED)
+        .expect("endpoint.disabled log");
+    assert_eq!(disabled.chain.as_deref(), Some("ethereum"));
+    assert_eq!(disabled.network.as_deref(), Some("mainnet"));
+    assert_eq!(disabled.org_id.as_ref(), Some(&org));
+    let enabled = logs
+        .iter()
+        .find(|log| log.target == crate::events::ENDPOINT_ENABLED)
+        .expect("endpoint.enabled log");
+    assert_eq!(enabled.chain.as_deref(), Some("ethereum"));
+    assert_eq!(enabled.network.as_deref(), Some("mainnet"));
+    assert_eq!(enabled.org_id.as_ref(), Some(&org));
+}
+
+/// `ServerStores::settle` must only settle organizations whose next position
+/// is strictly below the chain's read line `below` (H1): on Solana (`line =
+/// tip - read_depth`, `confirmed = tip - 32`), settling a lagging or newly
+/// added org must never pull in another org actively indexing (or unstarted)
+/// at or above `line`.
+#[tokio::test]
+async fn settle_respects_read_line_and_never_pulls_in_healthy_org() {
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let gamma = insert_org(&db, "gamma").await;
+    let regtest = network();
+    let shared = super::storage::address(&regtest, "shared");
+    let asset = base::Asset::native(regtest.clone());
+    let index_id = crate::models::wallet_index::WalletIndexId::of(&shared, &asset).unwrap();
+
+    let acme_stores =
+        super::support::db::TestStores::new(db.clone(), acme.clone(), Default::default());
+    let beta_stores =
+        super::support::db::TestStores::new(db.clone(), beta.clone(), Default::default());
+    let gamma_stores =
+        super::support::db::TestStores::new(db.clone(), gamma.clone(), Default::default());
+
+    // Simulated Solana window: tip = 1000, line = 850, confirmed = 968.
+    // - acme: unstarted at birthday 0 (< line 850) -> MUST settle at 968.
+    // - beta: actively indexing at indexed_at = 900 (next 901 >= line 850) -> MUST stay untouched.
+    // - gamma: unstarted at birthday 900 (>= line 850) -> MUST stay untouched.
+    super::storage::watch(&acme_stores, &shared, 0).await;
+    super::storage::watch(&beta_stores, &shared, 850).await;
+    super::storage::watch(&gamma_stores, &shared, 900).await;
+    let mut conn = db.conn().await.expect("conn");
+    conn.batch_execute(
+        "UPDATE wallet_index SET indexed_at = 900 \
+         WHERE org_id = 'beta' AND id = 'bitcoin.regtest.shared.native';",
+    )
+    .await
+    .expect("advance beta");
+
+    let server = crate::usecase::sdk::ServerStores::new(db.clone(), Default::default());
+    let target = base::WalletIndex {
+        address: shared,
+        asset,
+        requested_from: 0,
+        birthday: 0,
+        progress: base::Progress::default(),
+    };
+    let holding = base::Holding {
+        position: 968,
+        amount: base::Decimal::from(100_u64),
+    };
+    let settled = base::WalletIndexStore::settle(&server, &target, 850, &holding)
+        .await
+        .expect("settle");
+    assert!(settled);
+
+    let acme_row = crate::models::wallet_index::db::get_at_tip(&mut conn, &acme, &index_id)
+        .await
+        .expect("acme row");
+    let beta_row = crate::models::wallet_index::db::get_at_tip(&mut conn, &beta, &index_id)
+        .await
+        .expect("beta row");
+    let gamma_row = crate::models::wallet_index::db::get_at_tip(&mut conn, &gamma, &index_id)
+        .await
+        .expect("gamma row");
+
+    assert_eq!(acme_row.indexed_at, Some(968));
+    assert_eq!(
+        acme_row
+            .balance_pending
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("100")
+    );
+    assert_eq!(
+        beta_row.indexed_at,
+        Some(900),
+        "beta must not be dragged into settle"
+    );
+    assert_eq!(
+        beta_row
+            .balance_pending
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("0"),
+        "beta must get no adjustment leg"
+    );
+    assert_eq!(
+        gamma_row.indexed_at, None,
+        "gamma unstarted above line must not settle"
+    );
+    assert_eq!(gamma_row.birthday, 900);
+    assert_eq!(
+        gamma_row.balance_pending, None,
+        "gamma must get no adjustment leg"
+    );
+}
+
+/// `log::db::delete_beyond_per_job` must partition by `(job_id, org_id)` (H3):
+/// high-volume server logs (`org_id = NULL`) on the shared `index` job must
+/// never evict a tenant's `index.leg` / `index.settle.*` entries.
+#[tokio::test]
+async fn prune_per_job_logs_keeps_each_org_independent_on_shared_index_job() {
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let mut conn = db.conn().await.expect("conn");
+
+    conn.batch_execute(
+        "INSERT INTO q (id, org_id, topic, kind, status, run_at, attempts, input, created_at, updated_at) \
+         VALUES (777, NULL, 'index:bitcoin:regtest', 'index', 0, 0, 0, '{}', 0, 0);",
+    )
+    .await
+    .expect("seed index job");
+
+    let mut batch = Vec::new();
+    // Old tenant accounting entries (lowest ids) followed by 10 noisy server entries.
+    for (at, org, target) in [
+        (1, Some(acme.as_str()), "index.leg"),
+        (2, Some(beta.as_str()), "index.settle.adjusted"),
+    ] {
+        let mut fields = BTreeMap::from([("job_id".to_owned(), "777".to_owned())]);
+        if let Some(org) = org {
+            fields.insert("org".to_owned(), org.to_owned());
+        }
+        let mut entry = Log::new(at, tracing::Level::INFO, target.to_owned(), None, fields);
+        entry.id = at;
+        batch.push(entry);
+    }
+    for i in 3..=12 {
+        let fields = BTreeMap::from([("job_id".to_owned(), "777".to_owned())]);
+        let mut entry = Log::new(
+            i,
+            tracing::Level::INFO,
+            "index.block.unmatched".to_owned(),
+            None,
+            fields,
+        );
+        entry.id = i;
+        batch.push(entry);
+    }
+    log::db::insert_all(&mut conn, batch)
+        .await
+        .expect("insert logs");
+
+    let deleted = log::db::delete_beyond_per_job(&mut conn, 3)
+        .await
+        .expect("prune");
+    assert_eq!(deleted, 7, "only server group (10 -> 3) should be trimmed");
+
+    let acme_logs = log::db::find_page(
+        &mut conn,
+        &LogFilter::of(Rows::Of(acme)),
+        dsql::Page {
+            after: None,
+            limit: 20,
+        },
+    )
+    .await
+    .expect("acme logs");
+    assert_eq!(acme_logs.len(), 1);
+    assert_eq!(acme_logs[0].target, "index.leg");
+
+    let beta_logs = log::db::find_page(
+        &mut conn,
+        &LogFilter::of(Rows::Of(beta)),
+        dsql::Page {
+            after: None,
+            limit: 20,
+        },
+    )
+    .await
+    .expect("beta logs");
+    assert_eq!(beta_logs.len(), 1);
+    assert_eq!(beta_logs[0].target, "index.settle.adjusted");
+
+    let server_logs = log::db::find_page(
+        &mut conn,
+        &LogFilter::of(Rows::Server),
+        dsql::Page {
+            after: None,
+            limit: 20,
+        },
+    )
+    .await
+    .expect("server logs");
+    assert_eq!(server_logs.len(), 3);
+}
+
+/// `move_start_all` must skip `Paused` indexes across organizations (M3).
+#[tokio::test]
+async fn move_start_all_skips_paused_org_indexes() {
+    let (_, db, _directory) = seeded().await;
+    let acme = insert_org(&db, "acme").await;
+    let beta = insert_org(&db, "beta").await;
+    let regtest = network();
+    let shared = super::storage::address(&regtest, "shared");
+    let asset = base::Asset::native(regtest.clone());
+    let index_id = crate::models::wallet_index::WalletIndexId::of(&shared, &asset).unwrap();
+
+    let acme_stores =
+        super::support::db::TestStores::new(db.clone(), acme.clone(), Default::default());
+    let beta_stores =
+        super::support::db::TestStores::new(db.clone(), beta.clone(), Default::default());
+    super::storage::watch(&acme_stores, &shared, 10).await;
+    super::storage::watch(&beta_stores, &shared, 10).await;
+
+    let mut conn = db.conn().await.expect("conn");
+    crate::models::wallet_index::db::pause(&mut conn, &beta, &index_id)
+        .await
+        .expect("pause beta");
+
+    let target = base::WalletIndex {
+        address: shared,
+        asset,
+        requested_from: 10,
+        birthday: 10,
+        progress: base::Progress::default(),
+    };
+    crate::models::wallet_index::db::move_start_all(&mut conn, &target, 50)
+        .await
+        .expect("move_start_all");
+
+    let acme_row = crate::models::wallet_index::db::get_at_tip(&mut conn, &acme, &index_id)
+        .await
+        .expect("acme row");
+    let beta_row = crate::models::wallet_index::db::get_at_tip(&mut conn, &beta, &index_id)
+        .await
+        .expect("beta row");
+    assert_eq!(acme_row.birthday, 50, "active indexing org moves forward");
+    assert_eq!(beta_row.birthday, 10, "paused org must not be moved");
 }

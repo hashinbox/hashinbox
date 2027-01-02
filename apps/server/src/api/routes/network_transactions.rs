@@ -88,7 +88,7 @@ async fn list(
     let limit = page.limit;
     let network = path.network();
     // Not configured here: 404 (`unsupported`), not an empty page.
-    state.containers.get(&org).await?.service(&network)?;
+    state.containers.server().await?.service(&network)?;
     // Only the pending ones, oldest sent first; else pending and mined in
     // live blocks, newest first. One read: the page and whose its legs are
     // agree.

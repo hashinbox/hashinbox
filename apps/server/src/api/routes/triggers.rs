@@ -273,7 +273,7 @@ async fn create(
     let now = now();
     // One group for the whole batch, so it can be found (and removed) together.
     let group = uuid::Uuid::now_v7().to_string();
-    let (container, actions) = (state.containers.get(&org).await?, registry(org.clone()));
+    let (container, actions) = (state.containers.server().await?, registry(org.clone()));
     let mut rows: Vec<Trigger> = Vec::with_capacity(request.triggers.len());
     for definition in request.triggers {
         // A missing id is the request's to refuse; an empty one fails the
@@ -373,7 +373,7 @@ async fn replace(
     scope::require!(session, "com.hashinbox.org.triggers");
     let Json(definition) = request?;
     definition.validate()?;
-    let (container, actions) = (state.containers.get(&org).await?, registry(org.clone()));
+    let (container, actions) = (state.containers.server().await?, registry(org.clone()));
     // Its id, creation time and group kept, which never change; `enabled`
     // too when not given: not written, so a pause meanwhile stays.
     let row = dsql::with_conn(&state.db, async |c| {

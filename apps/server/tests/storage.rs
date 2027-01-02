@@ -23,13 +23,13 @@ use base::{
 use dsql::Page;
 
 use super::support::{
-    db::seeded,
-    scripted::{Script, limited, network},
+    db::{TestStores, seeded},
+    scripted::{Script, network},
 };
 use crate::{
     db::Db,
     models::{organization::OrgId, transaction_index::Why},
-    usecase::sdk::Stores,
+    usecase::sdk::ServerStores,
 };
 
 /// The signed balance of `address` in `asset` over every live block, as the
@@ -83,7 +83,7 @@ fn empty(network: &Network, from: u64, to: u64, fork: u8) -> Blocks {
 /// Keeps the watch-only wallet of `address` in the default organization, as
 /// creating a wallet does before its first index: the store keeps an index
 /// only for a kept wallet.
-async fn keep_watched(storage: &Stores, address: &Address) {
+async fn keep_watched(storage: &TestStores, address: &Address) {
     let row = crate::models::Wallet::from_address(address).expect("a wallet row");
     let mut conn = storage.db().conn().await.expect("a connection");
     crate::models::wallet::db::insert(&mut conn, storage.org(), &row)
@@ -91,7 +91,7 @@ async fn keep_watched(storage: &Stores, address: &Address) {
         .expect("the wallet kept");
 }
 
-pub(super) async fn watch(storage: &Stores, address: &Address, birthday: u64) {
+pub(super) async fn watch(storage: &TestStores, address: &Address, birthday: u64) {
     keep_watched(storage, address).await;
     let index = WalletIndex {
         address: address.clone(),
@@ -103,7 +103,7 @@ pub(super) async fn watch(storage: &Stores, address: &Address, birthday: u64) {
     WalletIndexStore::insert(storage, &index).await.unwrap();
 }
 
-async fn indexed_at(storage: &Stores, address: &Address) -> Option<u64> {
+async fn indexed_at(storage: &TestStores, address: &Address) -> Option<u64> {
     let all = WalletIndexStore::find_all(storage, &address.network)
         .await
         .unwrap();
@@ -608,15 +608,15 @@ async fn network_state_of_a_network_with_no_index_and_no_node() {
     use dsql::prelude::RunQueryDsl as _;
     let (_, db, directory) = seeded().await;
     diesel::sql_query(
-        "INSERT INTO network (org_id, chain, network, testnet, enabled, block_time_ms, confirmations)
-         VALUES ('default', 'bare', 'net', TRUE, TRUE, 1000, 1)",
+        "INSERT INTO network (chain, network, testnet, enabled, block_time_ms, confirmations)
+         VALUES ('bare', 'net', TRUE, TRUE, 1000, 1)",
     )
     .execute(&mut conn(&directory).await)
     .await
     .unwrap();
     let bare = Network::new(Chain::new("bare"), "net");
     let mut conn = db.conn().await.unwrap();
-    let found = crate::models::network::db::get(&mut conn, &OrgId::default_org(), &bare).await;
+    let found = crate::models::network::db::get(&mut conn, &bare).await;
     let network = found.expect("its row");
     assert!(network.enabled);
     assert!(network.index.is_none());
@@ -672,10 +672,10 @@ pub(super) async fn confirm(db: &Db, tip: u64) {
     confirm_in(db, &OrgId::default_org(), tip).await;
 }
 
-/// [`confirm`] of `org`'s network.
-pub(super) async fn confirm_in(db: &Db, org: &OrgId, tip: u64) {
+/// [`confirm`] of the global network (`org` ignored, kept for callers).
+pub(super) async fn confirm_in(db: &Db, _org: &OrgId, tip: u64) {
     let mut conn = db.conn().await.unwrap();
-    crate::models::network_index::db::upsert(&mut conn, org, &network(), &step(tip, tip))
+    crate::models::network_index::db::upsert(&mut conn, &network(), &step(tip, tip))
         .await
         .unwrap();
 }
@@ -706,7 +706,7 @@ async fn a_pending_spend_holds_its_coin_until_it_is_forgotten() {
     .await
     .unwrap();
     confirm(&db, 0).await;
-    let unspent = |storage: Stores| {
+    let unspent = |storage: TestStores| {
         let alice = alice.clone();
         async move {
             storage
@@ -876,7 +876,7 @@ async fn a_reorg_keeps_ours_pending_and_deletes_the_rest() {
         amount: Decimal::from(58_u64),
     };
     assert!(
-        WalletIndexStore::settle(&storage, &index, &held)
+        WalletIndexStore::settle(&storage, &index, held.position + 1, &held)
             .await
             .unwrap()
     );
@@ -1319,8 +1319,8 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
             // Set as read at `through`, not stepped: a step never moves
             // the confirmed position back.
             let set = diesel::sql_query(
-                "INSERT INTO network_index (org_id, chain, network, tip, confirmed) VALUES ('default', $1, $2, $3, $4) \
-                 ON CONFLICT (org_id, chain, network) DO UPDATE \
+                "INSERT INTO network_index (chain, network, tip, confirmed) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (chain, network) DO UPDATE \
                  SET tip = excluded.tip, confirmed = excluded.confirmed",
             )
             .bind::<diesel::sql_types::Text, _>(network.chain.as_str())
@@ -1882,11 +1882,11 @@ async fn blocks_and_transactions_read_with_their_children() {
         fn first<K>(limit: i64) -> Page<K> {
             Page { after: None, limit }
         }
-        let block = block::db::find_page(tx, &OrgId::default_org(), &network, first(10)).await?;
+        let block = block::db::find_page(tx, &network, first(10)).await?;
         let id = block[0].id.clone();
         Ok::<_, error::Error>((
             block.clone(),
-            block::db::get_by_position(tx, &OrgId::default_org(), &network, 0)
+            block::db::get_by_position(tx, &network, 0)
                 .await
                 .optional()?,
             transaction::db::find_by_block_page(
@@ -1970,14 +1970,12 @@ async fn blocks_and_transactions_read_with_their_children() {
     let (all, mempool, mined, below) = dsql::read(&mut conn, async |tx| {
         use crate::models::block;
         let network = super::support::scripted::network();
-        let id = block::db::get_by_position(tx, &OrgId::default_org(), &network, 0)
-            .await?
-            .id;
+        let id = block::db::get_by_position(tx, &network, 0).await?.id;
         let after = Page {
             after: Some(0),
             limit: 10,
         };
-        let below = block::db::find_page(tx, &OrgId::default_org(), &network, after).await?;
+        let below = block::db::find_page(tx, &network, after).await?;
         Ok::<_, error::Error>((
             walk(tx, &network, &id, "all").await?,
             walk(tx, &network, &id, "pending").await?,
@@ -2013,7 +2011,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
                 blocks: 1,
                 ..Default::default()
             };
-            upsert(tx, &OrgId::default_org(), &network, &step).await?;
+            upsert(tx, &network, &step).await?;
             rows.push(
                 network_index::table
                     .select((
@@ -2061,7 +2059,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
                 reorgs,
                 ..Default::default()
             };
-            upsert(tx, &OrgId::default_org(), &network, &step).await?;
+            upsert(tx, &network, &step).await?;
             rows.push(
                 network_index::table
                     .select((
@@ -2089,26 +2087,26 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
 const FINALITY: u64 = 10;
 
 /// An indexer over `chain` into `storage`, with no line.
-pub(super) fn indexer(storage: &Stores, chain: Served) -> Indexer {
+pub(super) fn indexer(storage: &TestStores, chain: Served) -> Indexer {
     testing::indexer(chain, Arc::new(storage.clone()), None, None)
 }
 
 /// An indexer over `chain` into `storage` whose line is the final block,
 /// settling with `held`.
-fn settling(storage: &Stores, chain: Served, held: Arc<Held>) -> Indexer {
+fn settling(storage: &TestStores, chain: Served, held: Arc<Held>) -> Indexer {
     let chain = chain.with_line(Line::Final);
     testing::indexer(chain, Arc::new(storage.clone()), Some(held), None)
 }
 
 /// An indexer over `chain` into `storage` reading no more than 100
 /// positions below the tip.
-fn jumping(storage: &Stores, chain: Served) -> Indexer {
+fn jumping(storage: &TestStores, chain: Served) -> Indexer {
     let chain = chain.with_line(Line::Depth(100));
     testing::indexer(chain, Arc::new(storage.clone()), None, None)
 }
 
 /// Steps an indexer over `blocks` into `storage` until it is idle.
-async fn index(storage: &Stores, blocks: &[Block]) {
+async fn index(storage: &TestStores, blocks: &[Block]) {
     let chain = Served::new(blocks.to_vec(), FINALITY);
     idle(&indexer(storage, chain)).await;
 }
@@ -2156,7 +2154,7 @@ fn pruned_chain(network: &Network) -> Vec<Block> {
 /// dave from 0; dave paused at 1; branch 0 through 8 (7 pays alice "r"),
 /// carol's index forgotten (her transaction stays), then [`pruned_chain`],
 /// reorging 7 and 8. The network prunes below 16 - 4 = 12.
-async fn prunable(storage: &Stores, db: &Db) {
+async fn prunable(storage: &TestStores, db: &Db) {
     let network = network();
     let chain = pruned_chain(&network);
     for name in ["alice", "bob", "carol", "dave"] {
@@ -2249,9 +2247,8 @@ async fn reads(
 
 /// Prunes the test network as the prune job does.
 async fn prune(db: &Db) {
-    let container = Arc::new(base::Container::new(Stores::storage(
+    let container = Arc::new(base::Container::new(ServerStores::storage(
         db.clone(),
-        OrgId::default_org(),
         Default::default(),
     )));
     let containers = super::support::scripted::running(db, &container);
@@ -2302,14 +2299,9 @@ async fn pruning_deletes_empty_blocks_and_reads_the_same() {
         .await
         .unwrap();
     let mut conn = db.conn().await.unwrap();
-    let deleted = crate::models::block::db::delete_unused_below(
-        &mut conn,
-        &OrgId::default_org(),
-        &other(),
-        10,
-    )
-    .await
-    .unwrap();
+    let deleted = crate::models::block::db::delete_unused_below(&mut conn, &other(), 10)
+        .await
+        .unwrap();
     assert_eq!(deleted, 3);
     assert_eq!(
         storage.find_last(&other()).await.unwrap(),
@@ -2452,7 +2444,7 @@ async fn a_watched_address_opens_at_its_balance_and_a_new_one_at_zero() {
 
 /// `name`'s native index watched from `from` on `indexer`'s chain, kept in
 /// `storage`.
-pub(super) async fn watch_at(storage: &Stores, indexer: &Indexer, name: &str, from: u64) {
+pub(super) async fn watch_at(storage: &TestStores, indexer: &Indexer, name: &str, from: u64) {
     let network = network();
     keep_watched(storage, &address(&network, name)).await;
     let target = WalletIndexTarget::new(indexer.chain(), address(&network, name), native(&network));
@@ -2967,7 +2959,7 @@ async fn a_settle_keeps_no_block() {
             position,
             amount: Decimal::from(amount),
         };
-        WalletIndexStore::settle(&storage, index, &held).await
+        WalletIndexStore::settle(&storage, index, held.position + 1, &held).await
     };
 
     assert!(settle(&all[0], 10, 7).await.unwrap());
@@ -2997,7 +2989,7 @@ async fn a_settle_keeps_no_block() {
 
 /// Each index of the test network: its address, requested start, birthday
 /// and the block it is indexed through.
-async fn progress(storage: &Stores) -> Vec<(String, u64, u64, Option<u64>)> {
+async fn progress(storage: &TestStores) -> Vec<(String, u64, u64, Option<u64>)> {
     WalletIndexStore::find_all(storage, &network())
         .await
         .unwrap()
@@ -3014,16 +3006,17 @@ async fn progress(storage: &Stores) -> Vec<(String, u64, u64, Option<u64>)> {
 }
 
 /// Sets the state of `name`'s index, as pausing or resuming it does.
-async fn set_state(storage: &Stores, name: &str, state: IndexState) {
-    let index = WalletIndexStore::find_all(storage, &network())
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|index| index.address.value == name)
-        .unwrap();
-    WalletIndexStore::set_state(storage, &index, state, None)
-        .await
-        .unwrap();
+async fn set_state(storage: &TestStores, name: &str, state: IndexState) {
+    let id = format!("bitcoin.regtest.{name}.native");
+    dsql::with_conn(storage.db(), async |c| match state {
+        IndexState::Indexing => {
+            crate::models::wallet_index::db::resume(c, storage.org(), &id).await
+        }
+        IndexState::Paused => crate::models::wallet_index::db::pause(c, storage.org(), &id).await,
+        IndexState::NoData => unreachable!("tests only pause or resume through set_state"),
+    })
+    .await
+    .unwrap();
 }
 
 /// alice is indexed through 100; meanwhile the chain took back 99 and 100
@@ -3192,7 +3185,7 @@ fn archived_chain(network: &Network) -> Vec<Block> {
 /// watched from 860 (not started), steps an indexer with `max_depth` 100
 /// over it through 1,000 until idle: both jump to 900. The positions that
 /// read.
-pub(super) async fn jumped(storage: &Stores) -> BTreeSet<u64> {
+pub(super) async fn jumped(storage: &TestStores) -> BTreeSet<u64> {
     let network = network();
     let chain = archived_chain(&network);
     watch(storage, &address(&network, "alice"), 800).await;
@@ -3350,7 +3343,12 @@ async fn a_re_index_after_a_jump_starts_at_the_depth_line_without_the_old_coins(
         chain: Some(Served::new(chain, FINALITY)),
         ..Script::default()
     };
-    let container = limited(&db, &OrgId::default_org(), Arc::new(script), Some(100));
+    let container = super::support::scripted::limited_org(
+        &db,
+        &OrgId::default_org(),
+        Arc::new(script),
+        Some(100),
+    );
     let wallet = crate::models::wallet::WalletId::of(&address(&network, "alice")).unwrap();
     let create = async |start| {
         let start = Some(start);
@@ -3482,7 +3480,7 @@ async fn a_paused_index_resumed_behind_the_depth_line_jumps_on_its_own() {
 /// still sends 950's transaction s (coin a, change s:1), watched by its
 /// transaction index from 900. The indexer, through 1,000, keeps it mined
 /// at 950 with her legs, though she is paused.
-async fn paused_send(storage: &Stores, db: &Db) -> Vec<Block> {
+async fn paused_send(storage: &TestStores, db: &Db) -> Vec<Block> {
     use crate::models::wallet_index::IndexState::Paused;
     let network = network();
     let chain = archived_chain(&network);
@@ -3661,7 +3659,7 @@ async fn a_prune_after_a_jump_keeps_the_archived_coins_and_a_later_spend_of_one_
 
 /// `txid` of the test network looked for from `from` (design 085),
 /// expiring past height `expires` (none: never).
-pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: Option<u64>) {
+pub(super) async fn look_for(storage: &TestStores, txid: &str, from: u64, expires: Option<u64>) {
     let index = base::TransactionIndex {
         transaction: TransactionId::new(network(), txid),
         broadcasted_at: from,
@@ -3679,7 +3677,7 @@ pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: O
 /// Each transaction index of the test network: its txid, the position it
 /// found its transaction at, the one it is indexed through, its state.
 pub(super) async fn looked_for(
-    storage: &Stores,
+    storage: &TestStores,
 ) -> Vec<(String, Option<u64>, Option<u64>, IndexState)> {
     base::TransactionIndexStore::find_all(storage, &network())
         .await
@@ -3788,7 +3786,7 @@ async fn our_send_in_a_reorged_block_goes_back_to_pending_and_is_found_again() {
     let mut mined = spend.clone();
     mined.state = TransactionState::Succeeded;
     mined.order = Some(0);
-    let held = |storage: Stores, db: Db| {
+    let held = |storage: TestStores, db: Db| {
         let alice = alice.clone();
         async move {
             let unspent = storage
@@ -3924,9 +3922,9 @@ async fn a_transaction_index_is_found_or_reverted_by_its_outcome() {
     index(&storage, &chain).await;
     let read = async |confirmed: u64| {
         let set = format!(
-            "INSERT INTO network_index (org_id, chain, network, tip, confirmed) \
-             VALUES ('default', 'bitcoin', 'regtest', {confirmed}, {confirmed}) \
-             ON CONFLICT (org_id, chain, network) DO UPDATE SET confirmed = excluded.confirmed"
+            "INSERT INTO network_index (chain, network, tip, confirmed) \
+             VALUES ('bitcoin', 'regtest', {confirmed}, {confirmed}) \
+             ON CONFLICT (chain, network) DO UPDATE SET confirmed = excluded.confirmed"
         );
         {
             use dsql::prelude::SimpleAsyncConnection as _;
@@ -4004,19 +4002,8 @@ async fn the_indexer_reads_a_transaction_index_on_past_its_expiry() {
         confirm(&db, confirmed).await;
         let mut conn = db.conn().await.unwrap();
         let height = dsql::read(&mut conn, async |tx| {
-            let confirmed = crate::models::network_index::db::get_confirmed(
-                tx,
-                &OrgId::default_org(),
-                &network,
-            )
-            .await?;
-            crate::models::block::db::get_height_at_or_below(
-                tx,
-                &OrgId::default_org(),
-                &network,
-                confirmed,
-            )
-            .await
+            let confirmed = crate::models::network_index::db::get_confirmed(tx, &network).await?;
+            crate::models::block::db::get_height_at_or_below(tx, &network, confirmed).await
         })
         .await
         .expect("a tip and a kept block");
@@ -4056,7 +4043,6 @@ async fn pruning_deletes_the_blocks_a_settled_transaction_index_reached() {
     let mut conn = db.conn().await.unwrap();
     let pruned = crate::models::block::db::delete_unused_below(
         &mut conn,
-        &OrgId::default_org(),
         &super::support::scripted::network(),
         20,
     )
@@ -4150,7 +4136,7 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
         ],
     );
     async {
-        let span = crate::usecase::network_span(&OrgId::default_org(), &network);
+        let span = crate::usecase::server_network_span(&network);
         let kept = BlockStore::insert(&storage, &blocks).instrument(span.clone());
         let kept = kept.await.unwrap();
         assert_eq!((kept.matched, kept.legs), (1, 1));
@@ -4163,7 +4149,7 @@ async fn a_kept_leg_and_each_settle_are_logged_at_their_levels() {
                 position,
                 amount: Decimal::from(amount),
             };
-            let settled = WalletIndexStore::settle(&storage, &index[0], &held);
+            let settled = WalletIndexStore::settle(&storage, &index[0], held.position + 1, &held);
             assert!(settled.instrument(span.clone()).await.unwrap());
         }
     }
@@ -4235,6 +4221,14 @@ async fn plans(db: &Db, read: impl AsyncFnOnce(&mut dsql::Conn)) -> Vec<String> 
     let mut steps = Vec::new();
     for statement in statements {
         let sql = statement.split(" -- binds:").next().unwrap_or_default();
+        if matches!(sql, "BEGIN" | "COMMIT" | "ROLLBACK")
+            || sql.starts_with("BEGIN ")
+            || sql.starts_with("SAVEPOINT ")
+            || sql.starts_with("RELEASE SAVEPOINT ")
+            || sql.starts_with("ROLLBACK TO SAVEPOINT ")
+        {
+            continue;
+        }
         steps.extend(explain(&mut conn, sql).await);
     }
     steps
@@ -4300,9 +4294,7 @@ async fn paged_lists_are_served_by_an_index() {
         };
     }
     served!("blocks", async |c| {
-        block::db::find_page(c, &OrgId::default_org(), &network, after(5))
-            .await
-            .unwrap();
+        block::db::find_page(c, &network, after(5)).await.unwrap();
     });
     served!("an index's legs", async |c| {
         let index = "bitcoin.regtest.alice.native";
@@ -4380,5 +4372,143 @@ async fn paged_lists_are_served_by_an_index() {
     });
     served!("an organization", async |c| {
         drop(organization::db::get(c, &organization::OrgId::default_org()).await);
+    });
+
+    // Global block prune & cross-org indexer reads, plus per-org block/pending
+    // transaction queries, must all seek via indexes with zero full-table
+    // `Seq Scan` (secondary ordering `Sort` is expected on transactions).
+    macro_rules! indexed {
+        ($label:literal, $read:expr) => {
+            let steps = plans(&db, $read).await;
+            assert!(
+                !steps.is_empty() && !steps.iter().any(|step| step.contains("Seq Scan")),
+                "{}: {steps:#?}",
+                $label
+            );
+        };
+    }
+    indexed!("pruning unused global blocks", async |c| {
+        block::db::delete_unused_below(c, &network, 10)
+            .await
+            .unwrap();
+    });
+    indexed!("a block's transactions for an org", async |c| {
+        let org = organization::OrgId::default_org();
+        crate::models::transaction::db::find_by_block_page(
+            c,
+            &org,
+            "bitcoin.regtest.00",
+            Page {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    indexed!("pending transactions for an org", async |c| {
+        let org = organization::OrgId::default_org();
+        crate::models::transaction::db::find_pending_page(
+            c,
+            &org,
+            &network,
+            Page {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    indexed!("all-org wallet indexes of a network", async |c| {
+        crate::models::wallet_index::db::find_all_orgs(c, &network)
+            .await
+            .unwrap();
+    });
+    indexed!("all-org transaction indexes of a network", async |c| {
+        crate::models::transaction_index::db::find_all_orgs(c, &network)
+            .await
+            .unwrap();
+    });
+    indexed!("orgs with enabled triggers on a network", async |c| {
+        trigger::db::find_orgs_with_enabled(c, &network)
+            .await
+            .unwrap();
+    });
+    indexed!(
+        "reorg delete unbroadcast transactions across orgs",
+        async |c| {
+            crate::models::transaction::db::delete_unbroadcast_from_all(c, &network, 10)
+                .await
+                .unwrap();
+        }
+    );
+    indexed!("reorg set transactions pending across orgs", async |c| {
+        crate::models::transaction::db::update_pending_from_all(c, &network, 10)
+            .await
+            .unwrap();
+    });
+    indexed!("reorg delete adjustment legs across orgs", async |c| {
+        crate::models::leg::db::delete_adjustments_from_all(c, &network, 10)
+            .await
+            .unwrap();
+    });
+    indexed!(
+        "reorg set mined transaction legs pending across orgs",
+        async |c| {
+            crate::models::leg::db::update_pending_from_all(c, &network, 10)
+                .await
+                .unwrap();
+        }
+    );
+    indexed!(
+        "wallet indexes behind a line by id across orgs",
+        async |c| {
+            crate::models::wallet_index::db::find_behind_orgs(
+                c,
+                "bitcoin.regtest.alice.native",
+                10,
+            )
+            .await
+            .unwrap();
+        }
+    );
+    indexed!("transaction indexes by id across orgs", async |c| {
+        crate::models::transaction_index::db::find_orgs_by_id(c, "bitcoin.regtest.tx0")
+            .await
+            .unwrap();
+    });
+    indexed!(
+        "kept block matching transaction indexes across orgs",
+        async |c| {
+            let header = crate::models::Block::try_from(&block(&network, 10, 0, vec![])).unwrap();
+            crate::models::transaction_index::db::update_found_at_all(
+                c,
+                &header,
+                &["bitcoin.regtest.tx0"],
+            )
+            .await
+            .unwrap();
+        }
+    );
+    indexed!("network_state view across all networks", async |c| {
+        crate::models::network::db::find_all(c).await.unwrap();
+    });
+    indexed!("server endpoints of a network", async |c| {
+        crate::models::endpoint::db::find_of(c, None, &network)
+            .await
+            .unwrap();
+    });
+    indexed!("org custom endpoints of a network", async |c| {
+        let org = organization::OrgId::default_org();
+        crate::models::endpoint::db::find_of(c, Some(&org), &network)
+            .await
+            .unwrap();
+    });
+    indexed!("all org custom endpoints", async |c| {
+        let org = organization::OrgId::default_org();
+        crate::models::endpoint::db::find_all_of_org(c, &org)
+            .await
+            .unwrap();
     });
 }

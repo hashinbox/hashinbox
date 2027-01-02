@@ -10,6 +10,8 @@ import (
 
 // Depends is what holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
 var Depends = map[string][]string{
+	"com.hashinbox.networks.endpoints":        {"com.hashinbox.networks:read"},
+	"com.hashinbox.networks.routes":           {"com.hashinbox.networks.endpoints:read"},
 	"com.hashinbox.org.networks.endpoints":    {"com.hashinbox.org.networks:read"},
 	"com.hashinbox.org.networks.routes":       {"com.hashinbox.org.networks.endpoints:read"},
 	"com.hashinbox.org.networks.transactions": {"com.hashinbox.org.networks:read"},
@@ -443,7 +445,7 @@ type OwnUserUpdateResponse struct {
 
 // OwnUserUpdate changes the logged-in user's password.
 //
-// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+// Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
 func OwnUserUpdate(ctx context.Context, client Client, request OwnUserUpdateRequest) (OwnUserUpdateResponse, error) {
 	var response OwnUserUpdateResponse
 	err := client.Do(ctx, request, &response)
@@ -997,7 +999,7 @@ type HealthGetResponse struct {
 
 // HealthGet reads readiness and every indexed network's indexing.
 //
-// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
+// Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.
 func HealthGet(ctx context.Context, client Client, request HealthGetRequest) (HealthGetResponse, error) {
 	var response HealthGetResponse
 	err := client.Do(ctx, request, &response)
@@ -2036,6 +2038,564 @@ func MarketsList(ctx context.Context, client Client, request MarketsListRequest)
 	return response, err
 }
 
+// allEndpointsCreate is POST /api/networks/endpoints.
+var allEndpointsCreate = Operation{
+	ID:        "all_endpoints_create",
+	Method:    "POST",
+	Path:      "/api/networks/endpoints",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllEndpointsCreateRequest is AllEndpointsCreate's input: its path and query parameters, and its body.
+type AllEndpointsCreateRequest struct {
+	RpcAdditions
+}
+
+// Operation is allEndpointsCreate.
+func (r AllEndpointsCreateRequest) Operation() Operation {
+	return allEndpointsCreate
+}
+
+// Params are the path parameters by name.
+func (r AllEndpointsCreateRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllEndpointsCreateRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllEndpointsCreateRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RpcAdditions)
+}
+
+// AllEndpointsCreateResponse is AllEndpointsCreate's output.
+type AllEndpointsCreateResponse struct {
+	NetworkEndpointsChanged
+}
+
+// AllEndpointsCreate adds server RPC nodes to one or more networks.
+//
+// Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.
+func AllEndpointsCreate(ctx context.Context, client Client, request AllEndpointsCreateRequest) (AllEndpointsCreateResponse, error) {
+	var response AllEndpointsCreateResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointDelete is DELETE /api/networks/{chain}/{network}/endpoints/{id}.
+var allNetworkEndpointDelete = Operation{
+	ID:        "all_network_endpoint_delete",
+	Method:    "DELETE",
+	Path:      "/api/networks/{chain}/{network}/endpoints/{id}",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllNetworkEndpointDeleteRequest is AllNetworkEndpointDelete's input: its path and query parameters, and its body.
+type AllNetworkEndpointDeleteRequest struct {
+	Chain   string `json:"-"`
+	Network string `json:"-"`
+	// The node's `id`, as `endpoints` lists it.
+	ID int64 `json:"-"`
+}
+
+// Operation is allNetworkEndpointDelete.
+func (r AllNetworkEndpointDeleteRequest) Operation() Operation {
+	return allNetworkEndpointDelete
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointDeleteRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network, "id": text(r.ID)}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointDeleteRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointDeleteRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllNetworkEndpointDeleteResponse is AllNetworkEndpointDelete's output.
+type AllNetworkEndpointDeleteResponse struct {
+	NetworkEndpoints
+}
+
+// AllNetworkEndpointDelete removes one server RPC node of a network.
+//
+// Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.
+func AllNetworkEndpointDelete(ctx context.Context, client Client, request AllNetworkEndpointDeleteRequest) (AllNetworkEndpointDeleteResponse, error) {
+	var response AllNetworkEndpointDeleteResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointFailuresList is GET /api/networks/{chain}/{network}/endpoints/{id}/failures.
+var allNetworkEndpointFailuresList = Operation{
+	ID:        "all_network_endpoint_failures_list",
+	Method:    "GET",
+	Path:      "/api/networks/{chain}/{network}/endpoints/{id}/failures",
+	Templates: []string{"com.hashinbox.networks.endpoints:read"},
+}
+
+// AllNetworkEndpointFailuresListRequest is AllNetworkEndpointFailuresList's input: its path and query parameters, and its body.
+type AllNetworkEndpointFailuresListRequest struct {
+	Chain   string `json:"-"`
+	Network string `json:"-"`
+	// The node's `id`, as `endpoints` lists it.
+	ID int64 `json:"-"`
+	// `next_cursor` of the previous page; absent for the first page.
+	Cursor *string `json:"-"`
+	// Page size, 1 to 500.
+	Limit *int64 `json:"-"`
+}
+
+// Operation is allNetworkEndpointFailuresList.
+func (r AllNetworkEndpointFailuresListRequest) Operation() Operation {
+	return allNetworkEndpointFailuresList
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointFailuresListRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network, "id": text(r.ID)}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointFailuresListRequest) Query() url.Values {
+	query := url.Values{}
+	if r.Cursor != nil {
+		query.Set("cursor", *r.Cursor)
+	}
+	if r.Limit != nil {
+		query.Set("limit", text(*r.Limit))
+	}
+	return query
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointFailuresListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllNetworkEndpointFailuresListResponse is AllNetworkEndpointFailuresList's output.
+type AllNetworkEndpointFailuresListResponse struct {
+	RpcNodeFailureList
+}
+
+// AllNetworkEndpointFailuresList lists what disabled or enabled one server RPC node.
+//
+// Every unrecoverable failure and manual state change of a server RPC node, newest first.
+func AllNetworkEndpointFailuresList(ctx context.Context, client Client, request AllNetworkEndpointFailuresListRequest) (AllNetworkEndpointFailuresListResponse, error) {
+	var response AllNetworkEndpointFailuresListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointStateUpdate is PUT /api/networks/{chain}/{network}/endpoints/{id}/state.
+var allNetworkEndpointStateUpdate = Operation{
+	ID:        "all_network_endpoint_state_update",
+	Method:    "PUT",
+	Path:      "/api/networks/{chain}/{network}/endpoints/{id}/state",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllNetworkEndpointStateUpdateRequest is AllNetworkEndpointStateUpdate's input: its path and query parameters, and its body.
+type AllNetworkEndpointStateUpdateRequest struct {
+	Chain   string `json:"-"`
+	Network string `json:"-"`
+	// The node's `id`, as `endpoints` lists it.
+	ID int64 `json:"-"`
+	SetRpcNodeState
+}
+
+// Operation is allNetworkEndpointStateUpdate.
+func (r AllNetworkEndpointStateUpdateRequest) Operation() Operation {
+	return allNetworkEndpointStateUpdate
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointStateUpdateRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network, "id": text(r.ID)}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointStateUpdateRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointStateUpdateRequest) Body() ([]byte, error) {
+	return json.Marshal(r.SetRpcNodeState)
+}
+
+// AllNetworkEndpointStateUpdateResponse is AllNetworkEndpointStateUpdate's output.
+type AllNetworkEndpointStateUpdateResponse struct {
+	NetworkEndpoints
+}
+
+// AllNetworkEndpointStateUpdate enables or disable one server RPC node of a network.
+//
+// Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.
+func AllNetworkEndpointStateUpdate(ctx context.Context, client Client, request AllNetworkEndpointStateUpdateRequest) (AllNetworkEndpointStateUpdateResponse, error) {
+	var response AllNetworkEndpointStateUpdateResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointTest is POST /api/networks/{chain}/{network}/endpoints/test.
+var allNetworkEndpointTest = Operation{
+	ID:        "all_network_endpoint_test",
+	Method:    "POST",
+	Path:      "/api/networks/{chain}/{network}/endpoints/test",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllNetworkEndpointTestRequest is AllNetworkEndpointTest's input: its path and query parameters, and its body.
+type AllNetworkEndpointTestRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+	RpcNodeTest
+}
+
+// Operation is allNetworkEndpointTest.
+func (r AllNetworkEndpointTestRequest) Operation() Operation {
+	return allNetworkEndpointTest
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointTestRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointTestRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointTestRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RpcNodeTest)
+}
+
+// AllNetworkEndpointTestResponse is AllNetworkEndpointTest's output.
+type AllNetworkEndpointTestResponse struct {
+	RpcNodeInfo
+}
+
+// AllNetworkEndpointTest tests a server RPC node against a network, without adding it.
+//
+// Asks the node its chain and tip once, as adding a server node would; nothing is stored.
+func AllNetworkEndpointTest(ctx context.Context, client Client, request AllNetworkEndpointTestRequest) (AllNetworkEndpointTestResponse, error) {
+	var response AllNetworkEndpointTestResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointsCreate is POST /api/networks/{chain}/{network}/endpoints.
+var allNetworkEndpointsCreate = Operation{
+	ID:        "all_network_endpoints_create",
+	Method:    "POST",
+	Path:      "/api/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllNetworkEndpointsCreateRequest is AllNetworkEndpointsCreate's input: its path and query parameters, and its body.
+type AllNetworkEndpointsCreateRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+	RpcNodes
+}
+
+// Operation is allNetworkEndpointsCreate.
+func (r AllNetworkEndpointsCreateRequest) Operation() Operation {
+	return allNetworkEndpointsCreate
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointsCreateRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointsCreateRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointsCreateRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RpcNodes)
+}
+
+// AllNetworkEndpointsCreateResponse is AllNetworkEndpointsCreate's output.
+type AllNetworkEndpointsCreateResponse struct {
+	NetworkEndpoints
+}
+
+// AllNetworkEndpointsCreate adds server RPC nodes to a network.
+//
+// Appends nodes to the server's shared RPC list for the network and reloads its transport.
+func AllNetworkEndpointsCreate(ctx context.Context, client Client, request AllNetworkEndpointsCreateRequest) (AllNetworkEndpointsCreateResponse, error) {
+	var response AllNetworkEndpointsCreateResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointsList is GET /api/networks/{chain}/{network}/endpoints.
+var allNetworkEndpointsList = Operation{
+	ID:        "all_network_endpoints_list",
+	Method:    "GET",
+	Path:      "/api/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.networks.endpoints:read"},
+}
+
+// AllNetworkEndpointsListRequest is AllNetworkEndpointsList's input: its path and query parameters, and its body.
+type AllNetworkEndpointsListRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+}
+
+// Operation is allNetworkEndpointsList.
+func (r AllNetworkEndpointsListRequest) Operation() Operation {
+	return allNetworkEndpointsList
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointsListRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointsListRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointsListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllNetworkEndpointsListResponse is AllNetworkEndpointsList's output.
+type AllNetworkEndpointsListResponse struct {
+	NetworkEndpoints
+}
+
+// AllNetworkEndpointsList lists the server's RPC nodes of a network.
+//
+// The server's shared RPC nodes in failover order.
+func AllNetworkEndpointsList(ctx context.Context, client Client, request AllNetworkEndpointsListRequest) (AllNetworkEndpointsListResponse, error) {
+	var response AllNetworkEndpointsListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkEndpointsReplace is PUT /api/networks/{chain}/{network}/endpoints.
+var allNetworkEndpointsReplace = Operation{
+	ID:        "all_network_endpoints_replace",
+	Method:    "PUT",
+	Path:      "/api/networks/{chain}/{network}/endpoints",
+	Templates: []string{"com.hashinbox.networks.endpoints"},
+}
+
+// AllNetworkEndpointsReplaceRequest is AllNetworkEndpointsReplace's input: its path and query parameters, and its body.
+type AllNetworkEndpointsReplaceRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+	RpcNodes
+}
+
+// Operation is allNetworkEndpointsReplace.
+func (r AllNetworkEndpointsReplaceRequest) Operation() Operation {
+	return allNetworkEndpointsReplace
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkEndpointsReplaceRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkEndpointsReplaceRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkEndpointsReplaceRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RpcNodes)
+}
+
+// AllNetworkEndpointsReplaceResponse is AllNetworkEndpointsReplace's output.
+type AllNetworkEndpointsReplaceResponse struct {
+	NetworkEndpoints
+}
+
+// AllNetworkEndpointsReplace replaces the server's RPC nodes of a network.
+//
+// Replaces the server's shared RPC nodes for the network and reloads its transport.
+func AllNetworkEndpointsReplace(ctx context.Context, client Client, request AllNetworkEndpointsReplaceRequest) (AllNetworkEndpointsReplaceResponse, error) {
+	var response AllNetworkEndpointsReplaceResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkRoutesList is GET /api/networks/{chain}/{network}/routes.
+var allNetworkRoutesList = Operation{
+	ID:        "all_network_routes_list",
+	Method:    "GET",
+	Path:      "/api/networks/{chain}/{network}/routes",
+	Templates: []string{"com.hashinbox.networks.routes:read"},
+}
+
+// AllNetworkRoutesListRequest is AllNetworkRoutesList's input: its path and query parameters, and its body.
+type AllNetworkRoutesListRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+}
+
+// Operation is allNetworkRoutesList.
+func (r AllNetworkRoutesListRequest) Operation() Operation {
+	return allNetworkRoutesList
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkRoutesListRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkRoutesListRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkRoutesListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllNetworkRoutesListResponse is AllNetworkRoutesList's output.
+type AllNetworkRoutesListResponse struct {
+	NetworkRoutes
+}
+
+// AllNetworkRoutesList lists the server's routed methods of a network.
+//
+// Each routed method over the server's shared RPC nodes.
+func AllNetworkRoutesList(ctx context.Context, client Client, request AllNetworkRoutesListRequest) (AllNetworkRoutesListResponse, error) {
+	var response AllNetworkRoutesListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworkRoutesReplace is PUT /api/networks/{chain}/{network}/routes.
+var allNetworkRoutesReplace = Operation{
+	ID:        "all_network_routes_replace",
+	Method:    "PUT",
+	Path:      "/api/networks/{chain}/{network}/routes",
+	Templates: []string{"com.hashinbox.networks.routes"},
+}
+
+// AllNetworkRoutesReplaceRequest is AllNetworkRoutesReplace's input: its path and query parameters, and its body.
+type AllNetworkRoutesReplaceRequest struct {
+	// Chain name, as `GET /api/org/networks` lists it.
+	Chain string `json:"-"`
+	// Network name, as `GET /api/org/networks` lists it.
+	Network string `json:"-"`
+	RpcRoutes
+}
+
+// Operation is allNetworkRoutesReplace.
+func (r AllNetworkRoutesReplaceRequest) Operation() Operation {
+	return allNetworkRoutesReplace
+}
+
+// Params are the path parameters by name.
+func (r AllNetworkRoutesReplaceRequest) Params() map[string]string {
+	return map[string]string{"chain": r.Chain, "network": r.Network}
+}
+
+// Query is the query string.
+func (r AllNetworkRoutesReplaceRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworkRoutesReplaceRequest) Body() ([]byte, error) {
+	return json.Marshal(r.RpcRoutes)
+}
+
+// AllNetworkRoutesReplaceResponse is AllNetworkRoutesReplace's output.
+type AllNetworkRoutesReplaceResponse struct {
+	NetworkRoutes
+}
+
+// AllNetworkRoutesReplace replaces the server's routed methods of a network.
+//
+// Replaces the routed methods over the server's shared RPC nodes and reloads its transport.
+func AllNetworkRoutesReplace(ctx context.Context, client Client, request AllNetworkRoutesReplaceRequest) (AllNetworkRoutesReplaceResponse, error) {
+	var response AllNetworkRoutesReplaceResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
+// allNetworksList is GET /api/networks.
+var allNetworksList = Operation{
+	ID:        "all_networks_list",
+	Method:    "GET",
+	Path:      "/api/networks",
+	Templates: []string{"com.hashinbox.networks:read"},
+}
+
+// AllNetworksListRequest is AllNetworksList's input: its path and query parameters, and its body.
+type AllNetworksListRequest struct{}
+
+// Operation is allNetworksList.
+func (r AllNetworksListRequest) Operation() Operation {
+	return allNetworksList
+}
+
+// Params are the path parameters by name.
+func (r AllNetworksListRequest) Params() map[string]string {
+	return nil
+}
+
+// Query is the query string.
+func (r AllNetworksListRequest) Query() url.Values {
+	return nil
+}
+
+// Body is the JSON body; nil when none.
+func (r AllNetworksListRequest) Body() ([]byte, error) {
+	return nil, nil
+}
+
+// AllNetworksListResponse is AllNetworksList's output.
+type AllNetworksListResponse struct {
+	NetworkList
+}
+
+// AllNetworksList lists every network and the server's RPC nodes.
+//
+// Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.
+func AllNetworksList(ctx context.Context, client Client, request AllNetworksListRequest) (AllNetworksListResponse, error) {
+	var response AllNetworksListResponse
+	err := client.Do(ctx, request, &response)
+	return response, err
+}
+
 // endpointsCreate is POST /api/org/networks/endpoints.
 var endpointsCreate = Operation{
 	ID:        "endpoints_create",
@@ -2296,9 +2856,9 @@ type NetworkEndpointDeleteResponse struct {
 	NetworkEndpoints
 }
 
-// NetworkEndpointDelete removes one RPC node of a network.
+// NetworkEndpointDelete removes one RPC node of an organization.
 //
-// Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
+// Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.
 func NetworkEndpointDelete(ctx context.Context, client Client, request NetworkEndpointDeleteRequest) (NetworkEndpointDeleteResponse, error) {
 	var response NetworkEndpointDeleteResponse
 	err := client.Do(ctx, request, &response)
@@ -2408,9 +2968,9 @@ type NetworkEndpointStateUpdateResponse struct {
 	NetworkEndpoints
 }
 
-// NetworkEndpointStateUpdate enables or disable one RPC node of a network.
+// NetworkEndpointStateUpdate enables or disable one custom RPC node of an organization.
 //
-// Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
+// Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.
 func NetworkEndpointStateUpdate(ctx context.Context, client Client, request NetworkEndpointStateUpdateRequest) (NetworkEndpointStateUpdateResponse, error) {
 	var response NetworkEndpointStateUpdateResponse
 	err := client.Do(ctx, request, &response)
@@ -2611,9 +3171,9 @@ type NetworkEndpointsReplaceResponse struct {
 	NetworkEndpoints
 }
 
-// NetworkEndpointsReplace replaces a network's RPC nodes.
+// NetworkEndpointsReplace replaces an organization's custom RPC nodes.
 //
-// Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
+// Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
 func NetworkEndpointsReplace(ctx context.Context, client Client, request NetworkEndpointsReplaceRequest) (NetworkEndpointsReplaceResponse, error) {
 	var response NetworkEndpointsReplaceResponse
 	err := client.Do(ctx, request, &response)
@@ -2786,12 +3346,12 @@ func NetworkTransactionsList(ctx context.Context, client Client, request Network
 	return response, err
 }
 
-// networksCreate is POST /api/org/networks.
+// networksCreate is POST /api/networks.
 var networksCreate = Operation{
 	ID:        "networks_create",
 	Method:    "POST",
-	Path:      "/api/org/networks",
-	Templates: []string{"com.hashinbox.org.networks"},
+	Path:      "/api/networks",
+	Templates: []string{"com.hashinbox.networks"},
 }
 
 // NetworksCreateRequest is NetworksCreate's input: its path and query parameters, and its body.
@@ -2826,7 +3386,7 @@ type NetworksCreateResponse struct {
 
 // NetworksCreate adds a network.
 //
-// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.
 func NetworksCreate(ctx context.Context, client Client, request NetworksCreateRequest) (NetworksCreateResponse, error) {
 	var response NetworksCreateResponse
 	err := client.Do(ctx, request, &response)
@@ -2869,9 +3429,9 @@ type NetworksListResponse struct {
 	NetworkList
 }
 
-// NetworksList lists every network, its assets, its RPC nodes, its indexing and its tip.
+// NetworksList lists every network as seen by the organization.
 //
-// Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
+// Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).
 func NetworksList(ctx context.Context, client Client, request NetworksListRequest) (NetworksListResponse, error) {
 	var response NetworksListResponse
 	err := client.Do(ctx, request, &response)

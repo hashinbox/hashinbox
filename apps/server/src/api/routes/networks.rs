@@ -1,6 +1,10 @@
-//! `GET /api/org/networks`: every stored network (its row, assets, nodes and
-//! index), its tip as last told, and the chains this server runs;
-//! `POST /api/org/networks`: a new network, registered at once.
+//! `GET /api/org/networks`: every configured network as an organization sees it
+//! (metadata, assets, indexing, `served`, live tip, and only that
+//! organization's own RPC nodes and routes — never the server's URLs or keys);
+//! `GET /api/networks`: every configured network with the server's RPC nodes
+//! and routes (endpoints included only when the caller holds
+//! `com.hashinbox.networks.endpoints:read`);
+//! `POST /api/networks`: add a network, registered at once.
 
 use std::sync::Arc;
 
@@ -21,13 +25,16 @@ use crate::{
         group::{Router, org, session},
     },
     models::{Network, organization::OrgId},
-    usecase::networks,
+    usecase::networks::{self, Overview},
 };
 use error::Error;
 
 pub(super) fn routes(r: &mut Router) {
     r.group([org, session], |r| {
-        r.routes(routes!(list, create));
+        r.routes(routes!(list));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(list_all, create));
     });
 }
 
@@ -41,22 +48,29 @@ struct LiveTip {
     live: Option<u64>,
 }
 
-/// One stored network, and its tip as its nodes last told it.
+/// One stored network, whether an enabled node can serve it, and its live tip.
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = ConfiguredNetwork)]
 struct NetworkResponse {
     #[serde(flatten)]
     network: Network,
+    /// Whether the network currently has at least one enabled RPC node
+    /// serving it (the server's or the organization's own).
+    served: bool,
     tip: LiveTip,
 }
 
-impl From<(Network, Option<u64>)> for NetworkResponse {
-    fn from((network, known): (Network, Option<u64>)) -> Self {
-        let stored = network.index.as_ref().and_then(|index| index.tip);
+impl From<Overview> for NetworkResponse {
+    fn from(overview: Overview) -> Self {
+        let stored = overview.network.index.as_ref().and_then(|index| index.tip);
         let tip = LiveTip {
-            live: known.or(stored),
+            live: overview.tip.or(stored),
         };
-        Self { network, tip }
+        Self {
+            network: overview.network,
+            served: overview.served,
+            tip,
+        }
     }
 }
 
@@ -66,7 +80,7 @@ impl From<(Network, Option<u64>)> for NetworkResponse {
 struct ListResponse {
     /// Networks in chain, then name, order.
     networks: Vec<NetworkResponse>,
-    /// Every chain this server runs, which `POST /api/org/networks` takes.
+    /// Every chain this server runs, which `POST /api/networks` takes.
     chains: Vec<String>,
 }
 
@@ -74,12 +88,11 @@ struct ListResponse {
     get,
     path = "/api/org/networks",
     operation_id = "networks_list",
-    summary = "List every network, its assets, its RPC nodes, its indexing and its tip",
-    description = "Every stored network: its row, its assets, its routes, its nodes (each \
-        URL with its calls and, while disabled, the record that disabled it: `disabled`) \
-        and its `index` (its `network_index` row and why its index job last failed, \
-        `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, \
-        kept in memory: no node is asked.",
+    summary = "List every network as seen by the organization",
+    description = "Every configured network: its row, assets, indexing (`index`), whether an \
+        enabled node serves it (`served`), live tip (`tip.live`), and only this \
+        organization's own RPC nodes and routes (empty when using the server's shared nodes; \
+        the server's URLs and keys are never shown here).",
     responses(
         (status = 200, description = "Every network", body = ListResponse),
         (status = 401, description = "Missing or invalid bearer token", body = Error),
@@ -94,11 +107,35 @@ async fn list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks:read");
-    let container = state.containers.get(&org).await?;
-    let networks = dsql::with_conn(&state.db, async |c| {
-        networks::overview(&container, c, &org).await
-    })
-    .await?;
+    let networks = networks::overview_org(&state.containers, &org).await?;
+    let networks = networks.into_iter().map(Into::into).collect();
+    let chains = state.containers.chains();
+    Ok(Json(ListResponse { networks, chains }))
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/networks",
+    operation_id = "all_networks_list",
+    summary = "List every network and the server's RPC nodes",
+    description = "Every configured network: its row, assets, indexing (`index`), `served`, \
+        `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` \
+        covers `com.hashinbox.networks.endpoints:read`, callers with platform network read \
+        access receive the server's endpoints; tenants use `/api/org/networks` instead.",
+    responses(
+        (status = 200, description = "Every network", body = ListResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 503, description = "The networks could not be read", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn list_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ListResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks:read");
+    let networks = networks::overview_server(&state.containers).await?;
     let networks = networks.into_iter().map(Into::into).collect();
     let chains = state.containers.chains();
     Ok(Json(ListResponse { networks, chains }))
@@ -114,12 +151,12 @@ struct NativeAsset {
     decimals: u32,
 }
 
-/// `POST /api/org/networks` body.
+/// `POST /api/networks` body.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
 #[schema(as = NewNetwork)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
-    /// A chain of `GET /api/org/networks`' `chains`.
+    /// A chain of `GET /api/networks`' `chains`.
     chain: String,
     /// The network's name: 1 to 64 of `a-z`, `0-9` and `-` (`my-devnet`).
     /// Bitcoin's names its network (`mainnet`, `testnet`, `signet`,
@@ -171,12 +208,13 @@ impl From<CreateRequest> for Network {
 
 #[scope::utoipa(
     post,
-    path = "/api/org/networks",
+    path = "/api/networks",
     operation_id = "networks_create",
     summary = "Add a network",
-    description = "Stores a network and its native currency in one write, checked by its \
-        chain as a start reads it, then registers it at once, with no node: add its nodes \
-        with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.",
+    description = "Stores a network and its native currency in one write, checked by \
+        its chain as a start reads it, then registers it at once, with no node: add its \
+        RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes \
+        from then on.",
     request_body = CreateRequest,
     responses(
         (status = 201, description = "Stored and registered", body = NetworkResponse),
@@ -190,17 +228,23 @@ impl From<CreateRequest> for Network {
     tag = "networks"
 )]
 async fn create(
-    org: OrgId,
     session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<NetworkResponse>), Error> {
-    scope::require!(session, "com.hashinbox.org.networks");
+    scope::require!(session, "com.hashinbox.networks");
     let Json(request) = request?;
     let network = Network::from(request);
     network.validate()?;
-    let network = networks::create(&state.containers, &org, network).await?;
-    Ok((StatusCode::CREATED, Json((network, None).into())))
+    let network = networks::create(&state.containers, network).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(NetworkResponse {
+            network,
+            served: false,
+            tip: LiveTip { live: None },
+        }),
+    ))
 }
 
 /// The network a route acts on.

@@ -34,7 +34,7 @@ use crate::{
         organization::OrgId, task_job, transaction, transaction::TransactionId, wallet_index,
     },
     usecase::workers::broadcast::{Broadcast, SendIntent},
-    usecase::{sdk::Stores, tasks::Queue},
+    usecase::{sdk::ServerStores, tasks::Queue},
 };
 
 /// Broadcast jobs from `from` over the scripted network, one per amount,
@@ -145,16 +145,11 @@ impl Fixture {
 
     /// Pauses the sender's native index, as `PATCH …/indexes/native` does.
     async fn pause(&self) {
-        let sender = base::Address::new(network(), "sender");
         let mut conn = self.db.conn().await.expect("a connection");
-        let paused = base::IndexState::Paused;
-        wallet_index::db::update_state(
+        wallet_index::db::pause(
             &mut conn,
             &OrgId::default_org(),
-            &sender,
-            Some("native"),
-            paused,
-            None,
+            "bitcoin.regtest.sender.native",
         )
         .await
         .expect("a write");
@@ -202,7 +197,7 @@ async fn a_transient_failure_counts_as_sent_and_its_check_sends_the_same_bytes()
     assert_eq!(fixture.sent(), [vec![1]]);
     let network = network();
     let first = run(&network, vec![block(&network, 0, 0, Vec::new())]);
-    let stores = Stores::new(fixture.db.clone(), OrgId::default_org(), Default::default());
+    let stores = ServerStores::new(fixture.db.clone(), Default::default());
     base::BlockStore::insert(&stores, &first)
         .await
         .expect("kept");

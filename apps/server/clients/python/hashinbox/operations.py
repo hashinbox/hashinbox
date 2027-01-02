@@ -82,6 +82,8 @@ from .models import (
 
 # What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
 DEPENDS: dict[str, tuple[str, ...]] = {
+    "com.hashinbox.networks.endpoints": ("com.hashinbox.networks:read",),
+    "com.hashinbox.networks.routes": ("com.hashinbox.networks.endpoints:read",),
     "com.hashinbox.org.networks.endpoints": ("com.hashinbox.org.networks:read",),
     "com.hashinbox.org.networks.routes": ("com.hashinbox.org.networks.endpoints:read",),
     "com.hashinbox.org.networks.transactions": ("com.hashinbox.org.networks:read",),
@@ -412,7 +414,7 @@ async def own_user_update(
 ) -> OwnUserUpdateResponse:
     """Change the logged-in user's password: `PUT /api/user`.
 
-    Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+    Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
     """
     return IssuedSession.from_json(await client.send(request))
 
@@ -840,7 +842,7 @@ async def health_get(
 ) -> HealthGetResponse:
     """Read readiness and every indexed network's indexing: `GET /health`.
 
-    Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
+    Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.
     """
     return Report.from_json(await client.send(request))
 
@@ -1657,6 +1659,467 @@ async def markets_list(
     return MarketList.from_json(await client.send(request))
 
 
+# `POST /api/networks/endpoints`.
+ALL_ENDPOINTS_CREATE = Operation(
+    id="all_endpoints_create",
+    method="POST",
+    path="/api/networks/endpoints",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllEndpointsCreateRequest(Request):
+    """The input of `all_endpoints_create`."""
+
+    body: RpcAdditions
+
+    def operation(self) -> Operation:
+        return ALL_ENDPOINTS_CREATE
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_endpoints_create`.
+AllEndpointsCreateResponse: TypeAlias = NetworkEndpointsChanged
+
+
+async def all_endpoints_create(
+    client: Client,
+    request: AllEndpointsCreateRequest,
+) -> AllEndpointsCreateResponse:
+    """Add server RPC nodes to one or more networks: `POST /api/networks/endpoints`.
+
+    Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.
+    """
+    return NetworkEndpointsChanged.from_json(await client.send(request))
+
+
+# `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+ALL_NETWORK_ENDPOINT_DELETE = Operation(
+    id="all_network_endpoint_delete",
+    method="DELETE",
+    path="/api/networks/{chain}/{network}/endpoints/{id}",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointDeleteRequest(Request):
+    """The input of `all_network_endpoint_delete`."""
+
+    chain: str
+    network: str
+    # The node's `id`, as `endpoints` lists it.
+    id: int
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINT_DELETE
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network, "id": text(self.id)}
+
+
+# The output of `all_network_endpoint_delete`.
+AllNetworkEndpointDeleteResponse: TypeAlias = NetworkEndpoints
+
+
+async def all_network_endpoint_delete(
+    client: Client,
+    request: AllNetworkEndpointDeleteRequest,
+) -> AllNetworkEndpointDeleteResponse:
+    """Remove one server RPC node of a network: `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+
+    Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.
+    """
+    return NetworkEndpoints.from_json(await client.send(request))
+
+
+# `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+ALL_NETWORK_ENDPOINT_FAILURES_LIST = Operation(
+    id="all_network_endpoint_failures_list",
+    method="GET",
+    path="/api/networks/{chain}/{network}/endpoints/{id}/failures",
+    templates=("com.hashinbox.networks.endpoints:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointFailuresListRequest(Request):
+    """The input of `all_network_endpoint_failures_list`."""
+
+    chain: str
+    network: str
+    # The node's `id`, as `endpoints` lists it.
+    id: int
+    # `next_cursor` of the previous page; absent for the first page.
+    cursor: str | None = None
+    # Page size, 1 to 500.
+    limit: int | None = None
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINT_FAILURES_LIST
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network, "id": text(self.id)}
+
+    def query(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        if self.cursor is not None:
+            pairs.append(("cursor", self.cursor))
+        if self.limit is not None:
+            pairs.append(("limit", text(self.limit)))
+        return pairs
+
+
+# The output of `all_network_endpoint_failures_list`.
+AllNetworkEndpointFailuresListResponse: TypeAlias = RpcNodeFailureList
+
+
+async def all_network_endpoint_failures_list(
+    client: Client,
+    request: AllNetworkEndpointFailuresListRequest,
+) -> AllNetworkEndpointFailuresListResponse:
+    """List what disabled or enabled one server RPC node: `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+
+    Every unrecoverable failure and manual state change of a server RPC node, newest first.
+    """
+    return RpcNodeFailureList.from_json(await client.send(request))
+
+
+# `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+ALL_NETWORK_ENDPOINT_STATE_UPDATE = Operation(
+    id="all_network_endpoint_state_update",
+    method="PUT",
+    path="/api/networks/{chain}/{network}/endpoints/{id}/state",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointStateUpdateRequest(Request):
+    """The input of `all_network_endpoint_state_update`."""
+
+    chain: str
+    network: str
+    # The node's `id`, as `endpoints` lists it.
+    id: int
+    body: SetRpcNodeState
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINT_STATE_UPDATE
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network, "id": text(self.id)}
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_network_endpoint_state_update`.
+AllNetworkEndpointStateUpdateResponse: TypeAlias = NetworkEndpoints
+
+
+async def all_network_endpoint_state_update(
+    client: Client,
+    request: AllNetworkEndpointStateUpdateRequest,
+) -> AllNetworkEndpointStateUpdateResponse:
+    """Enable or disable one server RPC node of a network: `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+
+    Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.
+    """
+    return NetworkEndpoints.from_json(await client.send(request))
+
+
+# `POST /api/networks/{chain}/{network}/endpoints/test`.
+ALL_NETWORK_ENDPOINT_TEST = Operation(
+    id="all_network_endpoint_test",
+    method="POST",
+    path="/api/networks/{chain}/{network}/endpoints/test",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointTestRequest(Request):
+    """The input of `all_network_endpoint_test`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+    body: RpcNodeTest
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINT_TEST
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_network_endpoint_test`.
+AllNetworkEndpointTestResponse: TypeAlias = RpcNodeInfo
+
+
+async def all_network_endpoint_test(
+    client: Client,
+    request: AllNetworkEndpointTestRequest,
+) -> AllNetworkEndpointTestResponse:
+    """Test a server RPC node against a network, without adding it: `POST /api/networks/{chain}/{network}/endpoints/test`.
+
+    Asks the node its chain and tip once, as adding a server node would; nothing is stored.
+    """
+    return RpcNodeInfo.from_json(await client.send(request))
+
+
+# `POST /api/networks/{chain}/{network}/endpoints`.
+ALL_NETWORK_ENDPOINTS_CREATE = Operation(
+    id="all_network_endpoints_create",
+    method="POST",
+    path="/api/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointsCreateRequest(Request):
+    """The input of `all_network_endpoints_create`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+    body: RpcNodes
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINTS_CREATE
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_network_endpoints_create`.
+AllNetworkEndpointsCreateResponse: TypeAlias = NetworkEndpoints
+
+
+async def all_network_endpoints_create(
+    client: Client,
+    request: AllNetworkEndpointsCreateRequest,
+) -> AllNetworkEndpointsCreateResponse:
+    """Add server RPC nodes to a network: `POST /api/networks/{chain}/{network}/endpoints`.
+
+    Appends nodes to the server's shared RPC list for the network and reloads its transport.
+    """
+    return NetworkEndpoints.from_json(await client.send(request))
+
+
+# `GET /api/networks/{chain}/{network}/endpoints`.
+ALL_NETWORK_ENDPOINTS_LIST = Operation(
+    id="all_network_endpoints_list",
+    method="GET",
+    path="/api/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.networks.endpoints:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointsListRequest(Request):
+    """The input of `all_network_endpoints_list`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINTS_LIST
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+
+# The output of `all_network_endpoints_list`.
+AllNetworkEndpointsListResponse: TypeAlias = NetworkEndpoints
+
+
+async def all_network_endpoints_list(
+    client: Client,
+    request: AllNetworkEndpointsListRequest,
+) -> AllNetworkEndpointsListResponse:
+    """List the server's RPC nodes of a network: `GET /api/networks/{chain}/{network}/endpoints`.
+
+    The server's shared RPC nodes in failover order.
+    """
+    return NetworkEndpoints.from_json(await client.send(request))
+
+
+# `PUT /api/networks/{chain}/{network}/endpoints`.
+ALL_NETWORK_ENDPOINTS_REPLACE = Operation(
+    id="all_network_endpoints_replace",
+    method="PUT",
+    path="/api/networks/{chain}/{network}/endpoints",
+    templates=("com.hashinbox.networks.endpoints",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkEndpointsReplaceRequest(Request):
+    """The input of `all_network_endpoints_replace`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+    body: RpcNodes
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ENDPOINTS_REPLACE
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_network_endpoints_replace`.
+AllNetworkEndpointsReplaceResponse: TypeAlias = NetworkEndpoints
+
+
+async def all_network_endpoints_replace(
+    client: Client,
+    request: AllNetworkEndpointsReplaceRequest,
+) -> AllNetworkEndpointsReplaceResponse:
+    """Replace the server's RPC nodes of a network: `PUT /api/networks/{chain}/{network}/endpoints`.
+
+    Replaces the server's shared RPC nodes for the network and reloads its transport.
+    """
+    return NetworkEndpoints.from_json(await client.send(request))
+
+
+# `GET /api/networks/{chain}/{network}/routes`.
+ALL_NETWORK_ROUTES_LIST = Operation(
+    id="all_network_routes_list",
+    method="GET",
+    path="/api/networks/{chain}/{network}/routes",
+    templates=("com.hashinbox.networks.routes:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkRoutesListRequest(Request):
+    """The input of `all_network_routes_list`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ROUTES_LIST
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+
+# The output of `all_network_routes_list`.
+AllNetworkRoutesListResponse: TypeAlias = NetworkRoutes
+
+
+async def all_network_routes_list(
+    client: Client,
+    request: AllNetworkRoutesListRequest,
+) -> AllNetworkRoutesListResponse:
+    """List the server's routed methods of a network: `GET /api/networks/{chain}/{network}/routes`.
+
+    Each routed method over the server's shared RPC nodes.
+    """
+    return NetworkRoutes.from_json(await client.send(request))
+
+
+# `PUT /api/networks/{chain}/{network}/routes`.
+ALL_NETWORK_ROUTES_REPLACE = Operation(
+    id="all_network_routes_replace",
+    method="PUT",
+    path="/api/networks/{chain}/{network}/routes",
+    templates=("com.hashinbox.networks.routes",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworkRoutesReplaceRequest(Request):
+    """The input of `all_network_routes_replace`."""
+
+    # Chain name, as `GET /api/org/networks` lists it.
+    chain: str
+    # Network name, as `GET /api/org/networks` lists it.
+    network: str
+    body: RpcRoutes
+
+    def operation(self) -> Operation:
+        return ALL_NETWORK_ROUTES_REPLACE
+
+    def params(self) -> dict[str, str]:
+        return {"chain": self.chain, "network": self.network}
+
+    def content(self) -> str | None:
+        return dump(self.body)
+
+
+# The output of `all_network_routes_replace`.
+AllNetworkRoutesReplaceResponse: TypeAlias = NetworkRoutes
+
+
+async def all_network_routes_replace(
+    client: Client,
+    request: AllNetworkRoutesReplaceRequest,
+) -> AllNetworkRoutesReplaceResponse:
+    """Replace the server's routed methods of a network: `PUT /api/networks/{chain}/{network}/routes`.
+
+    Replaces the routed methods over the server's shared RPC nodes and reloads its transport.
+    """
+    return NetworkRoutes.from_json(await client.send(request))
+
+
+# `GET /api/networks`.
+ALL_NETWORKS_LIST = Operation(
+    id="all_networks_list",
+    method="GET",
+    path="/api/networks",
+    templates=("com.hashinbox.networks:read",),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AllNetworksListRequest(Request):
+    """The input of `all_networks_list`."""
+
+    def operation(self) -> Operation:
+        return ALL_NETWORKS_LIST
+
+
+# The output of `all_networks_list`.
+AllNetworksListResponse: TypeAlias = NetworkList
+
+
+async def all_networks_list(
+    client: Client,
+    request: AllNetworksListRequest = AllNetworksListRequest(),
+) -> AllNetworksListResponse:
+    """List every network and the server's RPC nodes: `GET /api/networks`.
+
+    Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.
+    """
+    return NetworkList.from_json(await client.send(request))
+
+
 # `POST /api/org/networks/endpoints`.
 ENDPOINTS_CREATE = Operation(
     id="endpoints_create",
@@ -1877,9 +2340,9 @@ async def network_endpoint_delete(
     client: Client,
     request: NetworkEndpointDeleteRequest,
 ) -> NetworkEndpointDeleteResponse:
-    """Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
+    """Remove one RPC node of an organization: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 
-    Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
+    Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
@@ -1973,9 +2436,9 @@ async def network_endpoint_state_update(
     client: Client,
     request: NetworkEndpointStateUpdateRequest,
 ) -> NetworkEndpointStateUpdateResponse:
-    """Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
+    """Enable or disable one custom RPC node of an organization: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 
-    Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
+    Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
@@ -2145,9 +2608,9 @@ async def network_endpoints_replace(
     client: Client,
     request: NetworkEndpointsReplaceRequest,
 ) -> NetworkEndpointsReplaceResponse:
-    """Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
+    """Replace an organization's custom RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
 
-    Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
+    Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
     """
     return NetworkEndpoints.from_json(await client.send(request))
 
@@ -2290,12 +2753,12 @@ async def network_transactions_list(
     return NetworkTransactions.from_json(await client.send(request))
 
 
-# `POST /api/org/networks`.
+# `POST /api/networks`.
 NETWORKS_CREATE = Operation(
     id="networks_create",
     method="POST",
-    path="/api/org/networks",
-    templates=("com.hashinbox.org.networks",),
+    path="/api/networks",
+    templates=("com.hashinbox.networks",),
 )
 
 
@@ -2320,9 +2783,9 @@ async def networks_create(
     client: Client,
     request: NetworksCreateRequest,
 ) -> NetworksCreateResponse:
-    """Add a network: `POST /api/org/networks`.
+    """Add a network: `POST /api/networks`.
 
-    Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+    Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.
     """
     return ConfiguredNetwork.from_json(await client.send(request))
 
@@ -2352,9 +2815,9 @@ async def networks_list(
     client: Client,
     request: NetworksListRequest = NetworksListRequest(),
 ) -> NetworksListResponse:
-    """List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
+    """List every network as seen by the organization: `GET /api/org/networks`.
 
-    Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
+    Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).
     """
     return NetworkList.from_json(await client.send(request))
 

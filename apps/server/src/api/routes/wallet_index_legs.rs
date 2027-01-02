@@ -81,7 +81,7 @@ async fn legs(
     let Query(index) = index?;
     let page = index.page("legs")?;
     let limit = page.limit;
-    let container = state.containers.get(&org).await?;
+    let container = state.containers.server().await?;
     let (_, index) = wallets::index_id(&container, &path.wallet()?, &path.asset)?;
     let legs = dsql::with_conn(&state.db, async |c| {
         leg::db::find_page(c, &org, &index, page).await

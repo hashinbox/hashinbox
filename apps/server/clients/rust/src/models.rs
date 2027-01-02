@@ -121,7 +121,7 @@ pub struct ChainHour {
     pub transactions: i64,
 }
 
-/// One stored network, and its tip as its nodes last told it.
+/// One stored network, whether an enabled node can serve it, and its live tip.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfiguredNetwork {
     /// Its native currency and tokens.
@@ -137,8 +137,10 @@ pub struct ConfiguredNetwork {
     pub confirmations: i64,
     /// Whether the server starts indexing it.
     pub enabled: bool,
-    /// Its nodes as stored, in failover order; none enabled: no call can go
-    /// out, its index job idles and its payments wait.
+    /// Its nodes as stored, in failover order: the server's shared nodes on
+    /// `/api/networks` (none enabled idles indexing) or the organization's
+    /// optional custom nodes on `/api/org/networks` (empty falls back to the
+    /// server's shared nodes).
     pub endpoints: Vec<RpcNode>,
     /// An address's explorer page, `{address}` filled in; always present,
     /// null: none.
@@ -156,6 +158,9 @@ pub struct ConfiguredNetwork {
     /// Its routed methods, each over its own nodes; every other method goes
     /// to all of them.
     pub routes: Vec<RpcRoute>,
+    /// Whether the network currently has at least one enabled RPC node
+    /// serving it (the server's or the organization's own).
+    pub served: bool,
     /// The chain's own knobs; an absent key is the chain's default.
     pub settings: serde_json::Value,
     /// Whether its coins are test coins.
@@ -998,7 +1003,7 @@ pub struct NetworkIndexing {
 /// Every stored network.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkList {
-    /// Every chain this server runs, which `POST /api/org/networks` takes.
+    /// Every chain this server runs, which `POST /api/networks` takes.
     pub chains: Vec<String>,
     /// Networks in chain, then name, order.
     pub networks: Vec<ConfiguredNetwork>,
@@ -1031,12 +1036,12 @@ pub struct NetworkTransactions {
     pub transactions: Vec<Transaction>,
 }
 
-/// `POST /api/org/networks` body.
+/// `POST /api/networks` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NewNetwork {
     /// The chain's block (slot) time, in milliseconds.
     pub block_time_ms: i64,
-    /// A chain of `GET /api/org/networks`' `chains`.
+    /// A chain of `GET /api/networks`' `chains`.
     pub chain: String,
     /// The chain's own id of the network, as its nodes report it: the EVM
     /// chain id, the Solana or Tron genesis hash; null or empty for
@@ -1458,8 +1463,10 @@ pub struct StoredNetwork {
     pub confirmations: i64,
     /// Whether the server starts indexing it.
     pub enabled: bool,
-    /// Its nodes as stored, in failover order; none enabled: no call can go
-    /// out, its index job idles and its payments wait.
+    /// Its nodes as stored, in failover order: the server's shared nodes on
+    /// `/api/networks` (none enabled idles indexing) or the organization's
+    /// optional custom nodes on `/api/org/networks` (empty falls back to the
+    /// server's shared nodes).
     pub endpoints: Vec<RpcNode>,
     /// An address's explorer page, `{address}` filled in; always present,
     /// null: none.
@@ -1663,8 +1670,11 @@ pub struct TwoFactorStarted {
 /// `PUT /api/user` body: what changes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateOwnUserRequest {
-    /// The new password, 8 characters at least; the current one is not
-    /// asked.
+    /// The current password; only a session opened with the recovery
+    /// passphrase may leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+    /// The new password, 8 characters at least.
     pub password: String,
 }
 

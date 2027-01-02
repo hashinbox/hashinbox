@@ -9,10 +9,11 @@ import DialogTitle from '@mui/material/DialogTitle';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useState, type SubmitEvent } from 'react';
+import { useEffect, useState, type SubmitEvent } from 'react';
 import {
   ownUserUpdate,
   keysListOperation,
+  sessionGet,
   userUpdate,
   userUpdateOperation,
   type OrgUser,
@@ -210,8 +211,9 @@ export function ChangeScopes({
 }
 
 /**
- * The logged-in user's new password (`PUT /api/user`); the server ends every
- * other session and renews this one.
+ * The logged-in user's new password (`PUT /api/user`), asking for the current
+ * one unless the session was opened with the recovery words (a forgotten
+ * password); the server ends every other session and renews this one.
  */
 function Password({
   open,
@@ -222,12 +224,22 @@ function Password({
   onClose: () => void;
   onChanged: () => void;
 }) {
+  const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
+  // Signed in with the recovery words: the server asks no current password.
+  const [recovered, setRecovered] = useState(false);
   const mismatch = repeat !== '' && repeat !== next;
 
+  useEffect(() => {
+    sessionGet(api)
+      .then((session) => setRecovered(session.amr.includes('passphrase')))
+      .catch(fail);
+  }, []);
+
   const close = () => {
+    setCurrent('');
     setNext('');
     setRepeat('');
     setProblem(null);
@@ -238,7 +250,8 @@ function Password({
     event.preventDefault();
     if (next !== repeat) return;
     setProblem(null);
-    ownUserUpdate(api, { body: { password: next } })
+    const body = recovered ? { password: next } : { password: next, current_password: current };
+    ownUserUpdate(api, { body })
       .then(() => {
         close();
         onChanged();
@@ -252,13 +265,24 @@ function Password({
         <DialogTitle variant="h3">Change password</DialogTitle>
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
+            {!recovered && (
+              <TextField
+                label="Current password"
+                type="password"
+                autoComplete="current-password"
+                value={current}
+                onChange={(e) => setCurrent(e.target.value)}
+                autoFocus
+                required
+              />
+            )}
             <TextField
               label="New password"
               type="password"
               autoComplete="new-password"
               value={next}
               onChange={(e) => setNext(e.target.value)}
-              autoFocus
+              autoFocus={recovered}
               helperText="8 characters at least"
               slotProps={{ htmlInput: { minLength: 8 } }}
               required

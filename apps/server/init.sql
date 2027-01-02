@@ -77,8 +77,7 @@ CREATE TABLE organization (
 
 -- id: "{chain}.{network}.{hash}". Kept again, it is not inserted twice.
 CREATE TABLE block (
-    org_id          TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
-    id              TEXT COLLATE "C" NOT NULL,
+    id              TEXT COLLATE "C" NOT NULL PRIMARY KEY,
     chain           TEXT COLLATE "C" NOT NULL,
     network         TEXT COLLATE "C" NOT NULL,
     position        BIGINT  NOT NULL, -- Native coordinate (height or slot).
@@ -87,14 +86,12 @@ CREATE TABLE block (
     -- The parent block's id once it is stored: NULL for the first stored
     -- block of a run, set in the write that later stores the parent; NULL
     -- again once the parent is pruned.
-    parent          TEXT COLLATE "C",
+    parent          TEXT COLLATE "C" REFERENCES block (id) ON DELETE SET NULL,
     -- The parent as reported; the position is kept because the header is
     -- read back whole while `parent` is still NULL.
     parent_position BIGINT,           -- NULL exactly for genesis.
     parent_hash     BYTEA,
     timestamp       BIGINT,           -- Unix seconds, when reported.
-    PRIMARY KEY (org_id, id),
-    FOREIGN KEY (org_id, parent) REFERENCES block (org_id, id) ON DELETE SET NULL (parent),
     CHECK (id = chain || '.' || network || '.' || encode(hash, 'hex')),
     CHECK ((parent_position IS NULL) = (parent_hash IS NULL)),
     -- A parent with no `parent_hash` is refused.
@@ -103,11 +100,11 @@ CREATE TABLE block (
             AND parent = chain || '.' || network || '.' || encode(parent_hash, 'hex')))
 );
 -- At most one block per position.
-CREATE UNIQUE INDEX block_position ON block (org_id, chain, network, position);
-CREATE INDEX block_parent_hash ON block (org_id, chain, network, parent_hash)
+CREATE UNIQUE INDEX block_position ON block (chain, network, position);
+CREATE INDEX block_parent_hash ON block (chain, network, parent_hash)
     WHERE parent IS NULL;
 -- A block's kept children: what deleting it unlinks.
-CREATE INDEX block_parent ON block (org_id, parent);
+CREATE INDEX block_parent ON block (parent);
 
 -- A transaction, once per txid of a network: pending (block NULL, kept by
 -- TransactionStore::insert, a no-op when the txid is kept) or mined. Mining
@@ -116,7 +113,7 @@ CREATE INDEX block_parent ON block (org_id, parent);
 -- `broadcasted_at` stays. This server's own sends are exactly the rows with
 -- `broadcasted_at`. A reorg (design 087) deletes the others mined at or
 -- above the position it takes back, their legs by cascade
--- (`transaction::db::delete_unbroadcast_from`), and sets ours there pending,
+-- (`transaction::db::delete_unbroadcast_from_all`), and sets ours there pending,
 -- their legs too (`leg::db::set_pending_from`,
 -- `transaction::db::set_pending_from`), before the blocks go: a reorg cannot
 -- make funds appear, nor free what a send holds; its broadcast job owns it
@@ -137,12 +134,15 @@ CREATE TABLE "transaction" (
     broadcasted_at BIGINT,             -- Unix ms this server recorded it, before its first broadcast; NULL: not ours.
     position BIGINT,                   -- Its block's; NULL while pending.
     PRIMARY KEY (org_id, id),
-    FOREIGN KEY (org_id, block) REFERENCES block (org_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (block) REFERENCES block (id) ON DELETE CASCADE,
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2)),
     CHECK (state = 2 OR reason IS NULL)
 );
-CREATE INDEX transaction_block ON "transaction" (org_id, block);
+CREATE INDEX transaction_block ON "transaction" (block, org_id);
+-- Every organization's mined transactions of a network from a position up (reorgs).
+CREATE INDEX transaction_network_position ON "transaction" (chain, network, position)
+    WHERE position IS NOT NULL;
 
 -- One kept leg of a transaction, a block reward (value a block moved
 -- with no transaction; signed), or an adjustment (design 083, signed, no
@@ -208,7 +208,7 @@ CREATE TABLE leg (
     total_received_usd monetary,
     total_sent_usd monetary,
     PRIMARY KEY (org_id, id),
-    FOREIGN KEY (org_id, block) REFERENCES block (org_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (block) REFERENCES block (id) ON DELETE CASCADE,
     FOREIGN KEY (org_id, "transaction") REFERENCES "transaction" (org_id, id) ON DELETE CASCADE,
     CHECK (kind BETWEEN 0 AND 6),
     CHECK (("transaction" IS NULL) = (kind IN (5, 6))),
@@ -225,8 +225,10 @@ CREATE INDEX leg_wallet_index ON leg (org_id, wallet_index_id, position, seq);
 CREATE UNIQUE INDEX leg_seq ON leg (org_id, wallet_index_id, seq);
 CREATE INDEX leg_transaction ON leg (org_id, "transaction");
 -- A block's legs: what deleting it deletes.
-CREATE INDEX leg_block ON leg (org_id, block);
+CREATE INDEX leg_block ON leg (block, org_id);
 CREATE INDEX leg_coin ON leg (org_id, coin_txid, coin_index) WHERE coin_txid IS NOT NULL;
+-- Adjustments across all organizations by network prefix and position (reorgs).
+CREATE INDEX leg_adjustment ON leg (wallet_index_id, position) WHERE kind = 6;
 
 -- A transaction with its legs (`legs`, JSON as the `Leg` model serializes them, by
 -- leg_index; an amount is its plain decimal text): what every transaction
@@ -291,8 +293,8 @@ CREATE TABLE wallet (
 -- A key is one organization's: two spending one address would take each
 -- other's nonces. Any number may watch it.
 CREATE UNIQUE INDEX wallet_key ON wallet (id) WHERE secret IS NOT NULL;
--- A network's wallets (a reorg's, a round of triggers').
-CREATE INDEX wallet_network ON wallet (org_id, chain, network);
+-- A network's wallets (the global indexer's, a reorg's, a round of triggers').
+CREATE INDEX wallet_network ON wallet (chain, network, org_id);
 -- No index on `tags`: a btree row holds
 -- at most 2704 bytes, so a wallet with many tags would be refused.
 
@@ -322,6 +324,8 @@ CREATE TABLE wallet_index (
 );
 CREATE INDEX wallet_index_wallet ON wallet_index (org_id, wallet_id);
 CREATE INDEX wallet_index_progress ON wallet_index (org_id, indexed_at);
+-- Cross-org lookups and updates for one address/asset index (settle, jump, no_data).
+CREATE INDEX wallet_index_id ON wallet_index (id, org_id);
 ALTER TABLE leg ADD FOREIGN KEY (org_id, wallet_index_id) REFERENCES wallet_index (org_id, id) ON DELETE CASCADE;
 
 -- One sent transaction being looked for (design 085): the blocks from
@@ -354,8 +358,10 @@ CREATE TABLE transaction_index (
     CHECK (id = chain || '.' || network || '.' || txid),
     CHECK (state IN (0, 1, 2))
 );
-CREATE INDEX transaction_index_network ON transaction_index (org_id, chain, network);
+CREATE INDEX transaction_index_network ON transaction_index (chain, network, org_id);
 CREATE INDEX transaction_index_progress ON transaction_index (org_id, indexed_at);
+-- Cross-org lookups and updates for one sent transaction (kept block match, settle, give_up).
+CREATE INDEX transaction_index_id ON transaction_index (id, org_id);
 
 
 -- The hashinbox server's own tables.
@@ -364,7 +370,7 @@ CREATE INDEX transaction_index_progress ON transaction_index (org_id, indexed_at
 -- no wallet table of its own. It may read the SDK's tables; it writes only
 -- its own, and a wallet's tags.
 
--- One row per network of an organization: what does not change while it
+-- One row per network of the server: what does not change while it
 -- runs. `chain_id`, the chain's own id of it (Ethereum chain id, Solana
 -- genesis hash; NULL where the name is enough). `block_time_ms`, the chain's
 -- block (slot) time. `confirmations`, positions below the tip before a block
@@ -376,7 +382,6 @@ CREATE INDEX transaction_index_progress ON transaction_index (org_id, indexed_at
 -- object (fee limits, poll interval, ...); an absent key is the chain's
 -- default. Seeded below.
 CREATE TABLE network (
-    org_id               TEXT COLLATE "C" NOT NULL REFERENCES organization (id),
     chain                TEXT COLLATE "C" NOT NULL,
     network              TEXT COLLATE "C" NOT NULL,
     chain_id             TEXT COLLATE "C",
@@ -388,7 +393,7 @@ CREATE TABLE network (
     explorer_address     TEXT COLLATE "C",
     explorer_transaction TEXT COLLATE "C",
     settings             TEXT COLLATE "C" NOT NULL DEFAULT '{}',
-    PRIMARY KEY (org_id, chain, network)
+    PRIMARY KEY (chain, network)
 );
 
 -- Every asset of a network: its native currency (`kind` 'native', `asset`
@@ -396,7 +401,6 @@ CREATE TABLE network (
 -- contract or mint). `display_decimals`: fractional digits a view shows
 -- (NULL: all).
 CREATE TABLE network_asset (
-    org_id           TEXT COLLATE "C" NOT NULL,
     chain            TEXT COLLATE "C" NOT NULL,
     network          TEXT COLLATE "C" NOT NULL,
     asset            TEXT COLLATE "C" NOT NULL,
@@ -405,8 +409,8 @@ CREATE TABLE network_asset (
     ticker           TEXT COLLATE "C" NOT NULL,
     decimals         BIGINT  NOT NULL,
     display_decimals BIGINT,
-    PRIMARY KEY (org_id, chain, network, asset),
-    FOREIGN KEY (org_id, chain, network) REFERENCES network (org_id, chain, network)
+    PRIMARY KEY (chain, network, asset),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
 
 -- A source of market data, and later of swaps: one row per implementation
@@ -450,7 +454,6 @@ CREATE INDEX market_candle_1h_start ON market_candle_1h (start, asset);
 -- (kept), `reorgs` and `failures` count since the row was made. Why a step
 -- failed is the index job's `q.reason`.
 CREATE TABLE network_index (
-    org_id     TEXT COLLATE "C" NOT NULL,
     chain      TEXT COLLATE "C" NOT NULL,
     network    TEXT COLLATE "C" NOT NULL,
     tip        BIGINT  NOT NULL,
@@ -460,8 +463,8 @@ CREATE TABLE network_index (
     blocks     BIGINT  NOT NULL DEFAULT 0,
     reorgs     BIGINT  NOT NULL DEFAULT 0,
     failures   BIGINT  NOT NULL DEFAULT 0,
-    PRIMARY KEY (org_id, chain, network),
-    FOREIGN KEY (org_id, chain, network) REFERENCES network (org_id, chain, network)
+    PRIMARY KEY (chain, network),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
 
 -- A wallet index with its wallet's network, address, tags and organization, whether its
@@ -537,8 +540,7 @@ SELECT
 FROM wallet_index wi
 JOIN wallet w ON w.org_id = wi.org_id
     AND w.id = wi.wallet_id
-LEFT JOIN network_index i ON i.org_id = w.org_id
-    AND i.chain = w.chain
+LEFT JOIN network_index i ON i.chain = w.chain
     AND i.network = w.network
 LEFT JOIN leg c ON c.org_id = wi.org_id AND c.id = (
     SELECT l.id
@@ -561,18 +563,25 @@ LEFT JOIN leg n ON n.org_id = wi.org_id AND n.id = (
 
 -- One RPC node of a network: its URL (keys, headers and `rpc.` settings
 -- written in it), failing over by `position`, lowest first. Seeded below,
--- changed by verified edits. `id` is an integer, unlike the
--- natural TEXT keys above: a URL holds dots and secrets.
+-- changed by verified edits. `org_id` NULL is a server/platform node (used
+-- by the shared indexer and as the default TX/read fallback, never exposed
+-- on `/api/org/networks`); non-NULL is an organization's own optional node
+-- override (used for that organization's TX/reads only). `id` is an integer,
+-- unlike the natural TEXT keys above: a URL holds dots and secrets.
 CREATE TABLE network_endpoint (
     id       BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    org_id   TEXT COLLATE "C" NOT NULL,
+    org_id   TEXT COLLATE "C" REFERENCES organization (id),
     chain    TEXT COLLATE "C" NOT NULL,
     network  TEXT COLLATE "C" NOT NULL,
     url      TEXT COLLATE "C" NOT NULL,
     position BIGINT  NOT NULL,
-    UNIQUE (org_id, chain, network, url),
-    FOREIGN KEY (org_id, chain, network) REFERENCES network (org_id, chain, network)
+    UNIQUE NULLS NOT DISTINCT (org_id, chain, network, url),
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network)
 );
+CREATE INDEX network_endpoint_owner ON network_endpoint (org_id, chain, network)
+    WHERE org_id IS NOT NULL;
+CREATE INDEX network_endpoint_server ON network_endpoint (chain, network)
+    WHERE org_id IS NULL;
 
 -- `rpc::Router` of a network: each method with rows here is spread round
 -- robin over those endpoints; every other method goes to the cluster of all
@@ -663,7 +672,7 @@ CREATE TABLE log (
     market         TEXT COLLATE "C",
     org_id         TEXT COLLATE "C",
     CHECK ((chain IS NULL) = (network IS NULL)),
-    FOREIGN KEY (org_id, chain, network) REFERENCES network (org_id, chain, network) ON DELETE CASCADE
+    FOREIGN KEY (chain, network) REFERENCES network (chain, network) ON DELETE CASCADE
 );
 -- A network's entries, newest first: one seek.
 CREATE INDEX log_network ON log (chain, network, id);
@@ -712,6 +721,8 @@ CREATE TABLE "trigger" (
     CHECK (length(id) BETWEEN 1 AND 64 AND id !~ '[^a-z0-9-]')
 );
 CREATE INDEX trigger_network ON "trigger" (org_id, chain, network);
+-- Organizations with at least one enabled trigger on a network (every indexer tip).
+CREATE INDEX trigger_enabled_network ON "trigger" (chain, network, org_id) WHERE enabled;
 CREATE INDEX trigger_group ON "trigger" (group_id);
 
 -- One run of a trigger: started when its action is decided, with the jobs
@@ -738,7 +749,7 @@ ALTER TABLE "trigger" ADD FOREIGN KEY (org_id, last_run) REFERENCES trigger_run 
 -- fields are the queue's; `input` and `state` are the job's worker's.
 CREATE TABLE q (
     id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, -- Identity and place in line.
-    org_id     TEXT COLLATE "C", -- The organization it works for, its input's; NULL: the server's own (market, prune).
+    org_id     TEXT COLLATE "C", -- The organization it works for, its input's; NULL: the server's own (index, market, prune).
     topic      TEXT COLLATE "C" NOT NULL, -- What it locks: `a.b.c`; a prefix conflicts.
     kind       TEXT COLLATE "C" NOT NULL, -- Worker selector.
     status     INTEGER NOT NULL, -- 0 pending, 1 running, 2 done, 3 failed, 4 skipped, 5 idle.
@@ -763,28 +774,25 @@ CREATE INDEX q_kind ON q (kind, topic) WHERE status IN (0, 1);
 CREATE INDEX q_org ON q (org_id, updated_at, id);
 -- A kind's due jobs.
 CREATE INDEX q_due ON q (kind, run_at) WHERE status IN (0, 1);
+-- Newest index job per network topic (`network_state` view).
+CREATE INDEX q_index_topic ON q (topic, id) WHERE kind = 'index';
 ALTER TABLE log ADD FOREIGN KEY (job_id) REFERENCES q (id) ON DELETE CASCADE;
 
 -- One network: its `network` row, and as JSON: `assets`, its
--- `network_asset` rows by asset; `routes`, its routed methods by method,
--- each one's endpoint ids in failover order; `index`, its `network_index`
--- row and `job_reason`, the reason of its newest index job (`q`, kind
--- `index`, topic `{org_id}.index:{chain}:{network}`), NULL when it has neither; and
--- `endpoints`, its nodes by position, each with its counts
--- (`network_endpoint_stats`) and `disabled`: its newest
--- `network_endpoint_failure` row unless that is an `enabled` one (NULL:
--- enabled). An empty list is `[]`.
+-- `network_asset` rows by asset; `routes`, its platform routed methods by
+-- method, each one's endpoint ids in failover order; `index`, its
+-- `network_index` row and `job_reason`, the reason of its newest index job
+-- (`q`, kind `index`, topic `index:{chain}:{network}`), NULL when it has
+-- neither; and `endpoints`, its platform nodes (`org_id IS NULL`) by
+-- position, each with its counts (`network_endpoint_stats`) and `disabled`:
+-- its newest `network_endpoint_failure` row unless that is an `enabled` one
+-- (NULL: enabled). An empty list is `[]`.
 -- Here, not above with `network_endpoint_failure`: it reads `q`, and a view's
 -- tables must exist when it is made.
 CREATE VIEW network_state AS
 WITH
-newest_failure AS (
-    SELECT * FROM network_endpoint_failure
-    WHERE id IN (SELECT MAX(id) FROM network_endpoint_failure GROUP BY endpoint_id)
-),
 endpoint AS (
     SELECT
-        e.org_id,
         e.chain,
         e.network,
         e.id,
@@ -802,11 +810,17 @@ endpoint AS (
         ) END AS disabled_by
     FROM network_endpoint e
     JOIN network_endpoint_stats s ON s.endpoint_id = e.id
-    LEFT JOIN newest_failure f ON f.endpoint_id = e.id
+    LEFT JOIN LATERAL (
+        SELECT id, endpoint_id, at, kind, message
+        FROM network_endpoint_failure
+        WHERE endpoint_id = e.id
+        ORDER BY id DESC
+        LIMIT 1
+    ) f ON TRUE
+    WHERE e.org_id IS NULL
 ),
 endpoints AS (
     SELECT
-        org_id,
         chain,
         network,
         json_agg(json_build_object(
@@ -819,11 +833,10 @@ endpoints AS (
             'disabled', disabled_by
         ) ORDER BY position, id) AS endpoints
     FROM endpoint
-    GROUP BY org_id, chain, network
+    GROUP BY chain, network
 ),
 assets AS (
     SELECT
-        org_id,
         chain,
         network,
         json_agg(json_build_object(
@@ -835,22 +848,20 @@ assets AS (
             'display_decimals', display_decimals
         ) ORDER BY asset) AS assets
     FROM network_asset
-    GROUP BY org_id, chain, network
+    GROUP BY chain, network
 ),
 route AS (
     SELECT
-        e.org_id,
         e.chain,
         e.network,
         r.method,
         json_agg(e.id ORDER BY e.position, e.id) AS endpoint_ids
     FROM network_endpoint_route r
-    JOIN network_endpoint e ON e.id = r.endpoint_id
-    GROUP BY e.org_id, e.chain, e.network, r.method
+    JOIN network_endpoint e ON e.id = r.endpoint_id AND e.org_id IS NULL
+    GROUP BY e.chain, e.network, r.method
 ),
 routes AS (
     SELECT
-        org_id,
         chain,
         network,
         json_agg(json_build_object(
@@ -858,14 +869,13 @@ routes AS (
             'endpoint_ids', endpoint_ids
         ) ORDER BY method) AS routes
     FROM route
-    GROUP BY org_id, chain, network
+    GROUP BY chain, network
 ),
 index_job AS (
     SELECT topic, reason FROM q
     WHERE id IN (SELECT MAX(id) FROM q WHERE kind = 'index' GROUP BY topic)
 )
 SELECT
-    n.org_id,
     n.chain,
     n.network,
     n.chain_id,
@@ -891,11 +901,11 @@ SELECT
     )::text END COLLATE "C" AS "index",
     COALESCE(e.endpoints::text, '[]') COLLATE "C" AS endpoints
 FROM network n
-LEFT JOIN network_index i ON i.org_id = n.org_id AND i.chain = n.chain AND i.network = n.network
-LEFT JOIN endpoints e ON e.org_id = n.org_id AND e.chain = n.chain AND e.network = n.network
-LEFT JOIN assets a ON a.org_id = n.org_id AND a.chain = n.chain AND a.network = n.network
-LEFT JOIN routes r ON r.org_id = n.org_id AND r.chain = n.chain AND r.network = n.network
-LEFT JOIN index_job j ON j.topic = n.org_id || '.index:' || n.chain || ':' || n.network;
+LEFT JOIN network_index i ON i.chain = n.chain AND i.network = n.network
+LEFT JOIN endpoints e ON e.chain = n.chain AND e.network = n.network
+LEFT JOIN assets a ON a.chain = n.chain AND a.network = n.network
+LEFT JOIN routes r ON r.chain = n.chain AND r.network = n.network
+LEFT JOIN index_job j ON j.topic = 'index:' || n.chain || ':' || n.network;
 
 -- Each trigger run, with what its round saw (`stats`), and each send job it
 -- queued, as the job is now: one row per job in the order queued
@@ -997,7 +1007,7 @@ CREATE VIEW organization_stats AS
 SELECT
     o.id AS org_id,
     (SELECT COUNT(*) FROM organization_user u WHERE u.org_id = o.id) AS users,
-    (SELECT COUNT(*) FROM network n WHERE n.org_id = o.id) AS networks,
+    (SELECT COUNT(*) FROM network n WHERE n.enabled) AS networks,
     (SELECT COUNT(*) FROM wallet w WHERE w.org_id = o.id) AS wallets,
     (SELECT COUNT(*) FROM "trigger" t WHERE t.org_id = o.id) AS triggers
 FROM organization o;
@@ -1015,96 +1025,102 @@ FROM organization o;
 -- finalizes within a few blocks), BEP-20 stablecoins at 18 decimals. Tron
 -- reads no balance: it reads every block from a watch's start (no
 -- `max_depth`: no limit), confirmed 19 below the tip (about its solidified
--- block), 10 blocks a step (two requests each).
+-- block), 10 blocks a step (two requests each). Bitcoin reads no balance:
+-- 10 min blocks, 5 confirmations (6 blocks deep), 1 block a step (`batch`: 1).
 
 -- The organization a new database starts with: a self-hosted install's only
 -- one.
 INSERT INTO organization (id, name, created_at)
 VALUES ('default', 'default', 0);
 
-INSERT INTO network (org_id, chain, network, chain_id, testnet, enabled, block_time_ms,
+INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms,
     confirmations, max_depth, explorer_address, explorer_transaction, settings)
 VALUES
-    ('default', 'ethereum', 'sepolia', '11155111', TRUE, TRUE, 12000, 64, NULL,
+    ('ethereum', 'sepolia', '11155111', TRUE, TRUE, 12000, 64, NULL,
         'https://sepolia.etherscan.io/address/{address}',
         'https://sepolia.etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('default', 'ethereum', 'mainnet', '1', FALSE, TRUE, 12000, 64, NULL,
+    ('ethereum', 'mainnet', '1', FALSE, TRUE, 12000, 64, NULL,
         'https://etherscan.io/address/{address}',
         'https://etherscan.io/tx/{tx}', '{"batch": 10}'),
-    ('default', 'bnb', 'testnet', '97', TRUE, TRUE, 450, 15, NULL,
+    ('bnb', 'testnet', '97', TRUE, TRUE, 450, 15, NULL,
         'https://testnet.bscscan.com/address/{address}',
         'https://testnet.bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('default', 'bnb', 'mainnet', '56', FALSE, TRUE, 450, 15, NULL,
+    ('bnb', 'mainnet', '56', FALSE, TRUE, 450, 15, NULL,
         'https://bscscan.com/address/{address}',
         'https://bscscan.com/tx/{tx}', '{"batch": 10}'),
-    ('default', 'solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', TRUE, TRUE, 400, 32, NULL,
+    ('solana', 'devnet', 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', TRUE, TRUE, 400, 32, NULL,
         'https://explorer.solana.com/address/{address}?cluster=devnet',
         'https://explorer.solana.com/tx/{tx}?cluster=devnet', '{"read_depth": 150}'),
-    ('default', 'solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', FALSE, TRUE, 400, 32, NULL,
+    ('solana', 'mainnet', '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', FALSE, TRUE, 400, 32, NULL,
         'https://explorer.solana.com/address/{address}',
         'https://explorer.solana.com/tx/{tx}', '{}'),
-    ('default', 'tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
+    ('tron', 'nile', '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
         TRUE, TRUE, 3000, 19, NULL,
         'https://nile.tronscan.org/#/address/{address}',
         'https://nile.tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
-    ('default', 'tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
+    ('tron', 'mainnet', '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
         FALSE, TRUE, 3000, 19, NULL,
         'https://tronscan.org/#/address/{address}',
-        'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}');
+        'https://tronscan.org/#/transaction/{tx}', '{"batch": 10}'),
+    ('bitcoin', 'mainnet', NULL, FALSE, TRUE, 600000, 5, NULL,
+        'https://mempool.space/address/{address}',
+        'https://mempool.space/tx/{tx}', '{"batch": 1}');
 
 -- Circle's USDC (test USDC on the test networks), Tether's USDT; on BNB
 -- testnet, the BNB Chain faucet's USDT and USDC; on Nile, its test USDT. No
 -- USDC on Tron: Circle stopped minting it there in 2024 and ended its support.
-INSERT INTO network_asset (org_id, chain, network, asset, kind, contract, ticker, decimals,
+INSERT INTO network_asset (chain, network, asset, kind, contract, ticker, decimals,
     display_decimals)
 VALUES
-    ('default', 'ethereum', 'sepolia', 'native', 'native', NULL, 'ETH', 18, 12),
-    ('default', 'ethereum', 'sepolia', '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'contract',
+    ('ethereum', 'sepolia', 'native', 'native', NULL, 'ETH', 18, 12),
+    ('ethereum', 'sepolia', '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'contract',
         '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', 'USDC', 6, 2),
-    ('default', 'ethereum', 'mainnet', 'native', 'native', NULL, 'ETH', 18, 12),
-    ('default', 'ethereum', 'mainnet', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'contract',
+    ('ethereum', 'mainnet', 'native', 'native', NULL, 'ETH', 18, 12),
+    ('ethereum', 'mainnet', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'contract',
         '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'USDC', 6, 2),
-    ('default', 'ethereum', 'mainnet', '0xdac17f958d2ee523a2206206994597c13d831ec7', 'contract',
+    ('ethereum', 'mainnet', '0xdac17f958d2ee523a2206206994597c13d831ec7', 'contract',
         '0xdac17f958d2ee523a2206206994597c13d831ec7', 'USDT', 6, 2),
-    ('default', 'bnb', 'testnet', 'native', 'native', NULL, 'BNB', 18, 8),
-    ('default', 'bnb', 'testnet', '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'contract',
+    ('bnb', 'testnet', 'native', 'native', NULL, 'BNB', 18, 8),
+    ('bnb', 'testnet', '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'contract',
         '0x337610d27c682e347c9cd60bd4b3b107c9d34ddd', 'USDT', 18, 2),
-    ('default', 'bnb', 'testnet', '0x64544969ed7ebf5f083679233325356ebe738930', 'contract',
+    ('bnb', 'testnet', '0x64544969ed7ebf5f083679233325356ebe738930', 'contract',
         '0x64544969ed7ebf5f083679233325356ebe738930', 'USDC', 18, 2),
-    ('default', 'bnb', 'mainnet', 'native', 'native', NULL, 'BNB', 18, 8),
-    ('default', 'bnb', 'mainnet', '0x55d398326f99059ff775485246999027b3197955', 'contract',
+    ('bnb', 'mainnet', 'native', 'native', NULL, 'BNB', 18, 8),
+    ('bnb', 'mainnet', '0x55d398326f99059ff775485246999027b3197955', 'contract',
         '0x55d398326f99059ff775485246999027b3197955', 'USDT', 18, 2),
-    ('default', 'bnb', 'mainnet', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'contract',
+    ('bnb', 'mainnet', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'contract',
         '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 'USDC', 18, 2),
-    ('default', 'solana', 'devnet', 'native', 'native', NULL, 'SOL', 9, 4),
-    ('default', 'solana', 'devnet', '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'contract',
+    ('solana', 'devnet', 'native', 'native', NULL, 'SOL', 9, 4),
+    ('solana', 'devnet', '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'contract',
         '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', 'USDC', 6, 2),
-    ('default', 'solana', 'mainnet', 'native', 'native', NULL, 'SOL', 9, 4),
-    ('default', 'solana', 'mainnet', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'contract',
+    ('solana', 'mainnet', 'native', 'native', NULL, 'SOL', 9, 4),
+    ('solana', 'mainnet', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'contract',
         'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'USDC', 6, 2),
-    ('default', 'solana', 'mainnet', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'contract',
+    ('solana', 'mainnet', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'contract',
         'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 'USDT', 6, 2),
-    ('default', 'tron', 'nile', 'native', 'native', NULL, 'TRX', 6, 4),
-    ('default', 'tron', 'nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'contract',
+    ('tron', 'nile', 'native', 'native', NULL, 'TRX', 6, 4),
+    ('tron', 'nile', 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'contract',
         'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', 'USDT', 6, 2),
-    ('default', 'tron', 'mainnet', 'native', 'native', NULL, 'TRX', 6, 4),
-    ('default', 'tron', 'mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'contract',
-        'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6, 2);
+    ('tron', 'mainnet', 'native', 'native', NULL, 'TRX', 6, 4),
+    ('tron', 'mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'contract',
+        'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 'USDT', 6, 2),
+    ('bitcoin', 'mainnet', 'native', 'native', NULL, 'BTC', 8, 8);
 
 INSERT INTO network_endpoint (org_id, chain, network, url, position)
 VALUES
-    ('default', 'ethereum', 'sepolia', 'https://ethereum-sepolia-rpc.publicnode.com', 0),
-    ('default', 'ethereum', 'mainnet', 'https://ethereum-rpc.publicnode.com', 0),
-    ('default', 'bnb', 'testnet', 'https://bsc-testnet-rpc.publicnode.com', 0),
-    ('default', 'bnb', 'mainnet', 'https://bsc-rpc.publicnode.com', 0),
-    ('default', 'solana', 'devnet', 'https://api.devnet.solana.com', 0),
-    ('default', 'solana', 'mainnet', 'https://api.mainnet-beta.solana.com', 0),
+    (NULL, 'ethereum', 'sepolia', 'https://ethereum-sepolia-rpc.publicnode.com', 0),
+    (NULL, 'ethereum', 'mainnet', 'https://ethereum-rpc.publicnode.com', 0),
+    (NULL, 'bnb', 'testnet', 'https://bsc-testnet-rpc.publicnode.com', 0),
+    (NULL, 'bnb', 'mainnet', 'https://bsc-rpc.publicnode.com', 0),
+    (NULL, 'solana', 'devnet', 'https://api.devnet.solana.com', 0),
+    (NULL, 'solana', 'mainnet', 'https://api.mainnet-beta.solana.com', 0),
     -- Tron's HTTP API. TronGrid without a key is rate-limited (HTTP 429
     -- past a few heavy calls a second): on mainnet it cannot keep up alone;
     -- add `?header.TRON-PRO-API-KEY=<key>` to its URL for real use.
-    ('default', 'tron', 'nile', 'https://nile.trongrid.io', 0),
-    ('default', 'tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
-    ('default', 'tron', 'mainnet', 'https://api.trongrid.io', 1);
+    (NULL, 'tron', 'nile', 'https://nile.trongrid.io', 0),
+    (NULL, 'tron', 'mainnet', 'https://tron-rpc.publicnode.com', 0),
+    (NULL, 'tron', 'mainnet', 'https://api.trongrid.io', 1),
+    (NULL, 'bitcoin', 'mainnet', 'https://api.zan.top/public/btc-mainnet', 0);
 
 -- Every market implementation, its price feed on.
 INSERT INTO market (name, feed, updated_at)

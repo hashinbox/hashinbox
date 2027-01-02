@@ -2,7 +2,7 @@
 //! after its broadcast (design 085), with the position it is indexed
 //! through and the one it is found at (design 087).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base::{Confirmed, IndexState, Network, Progress};
 use diesel::prelude::*;
@@ -87,6 +87,7 @@ impl TryFrom<TransactionIndex> for base::TransactionIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use diesel::PgExpressionMethods;
     use dsql::{Conn, prelude::RunQueryDsl};
 
     /// Every `transaction_index` row with its transaction row's state and
@@ -101,9 +102,8 @@ pub(crate) mod db {
                         .and(transactions::id.eq(transaction_index::id))),
                 )
                 .left_join(
-                    network_index::table.on(network_index::org_id
-                        .eq(transaction_index::org_id)
-                        .and(network_index::chain.eq(transaction_index::chain))
+                    network_index::table.on(network_index::chain
+                        .eq(transaction_index::chain)
                         .and(network_index::network.eq(transaction_index::network))),
                 )
                 .select((
@@ -121,11 +121,10 @@ pub(crate) mod db {
         };
     }
 
-    /// The rows of `$org` on `$network`.
+    /// The rows of `$network` across all organizations.
     macro_rules! of {
-        ($org:expr, $network:expr) => {
+        ($network:expr) => {
             transaction_index::table
-                .filter(transaction_index::org_id.eq($org))
                 .filter(transaction_index::chain.eq($network.chain.as_str()))
                 .filter(transaction_index::network.eq($network.name.as_str()))
         };
@@ -163,21 +162,19 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// Every index of `network`.
+    /// Every index of `network` across all organizations.
     ///
     /// # Errors
     ///
     /// When a read fails or a stored value does not decode.
-    pub(crate) async fn find_all(
+    pub(crate) async fn find_all_orgs(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
     ) -> error::Result<Vec<base::TransactionIndex>> {
         read!()
-            .filter(transaction_index::org_id.eq(org))
             .filter(transaction_index::chain.eq(network.chain.as_str()))
             .filter(transaction_index::network.eq(&network.name))
-            .order(transaction_index::id)
+            .order((transaction_index::id, transaction_index::org_id))
             .load::<TransactionIndex>(conn)
             .await?
             .into_iter()
@@ -185,37 +182,17 @@ pub(crate) mod db {
             .collect()
     }
 
-    /// Index `id` (its transaction's id).
-    ///
-    /// # Errors
-    ///
-    /// Not found unless kept; when a read fails or a stored value does not decode.
-    pub(crate) async fn get(
-        conn: &mut Conn,
-        org: &OrgId,
-        id: impl AsRef<str>,
-    ) -> error::Result<base::TransactionIndex> {
-        read!()
-            .filter(transaction_index::org_id.eq(org))
-            .filter(transaction_index::id.eq(id.as_ref()))
-            .first::<TransactionIndex>(conn)
-            .await?
-            .try_into()
-    }
-
-    /// Moves every index `block` (kept) applies to onto its position, in
-    /// one statement: indexing and not found, broadcast at or below it, and
-    /// indexed through its parent's position (any position from the
-    /// parent's up to the block's), or unstarted with that parent below
+    /// Moves every index of any organization `block` (kept) applies to onto
+    /// its position, in one statement: indexing and not found, broadcast at or
+    /// below it, and indexed through its parent's position (any position from
+    /// the parent's up to the block's), or unstarted with that parent below
     /// their start (none: the chain's first). How many.
-    pub(crate) async fn update_indexed_at(
+    pub(crate) async fn update_indexed_at_all(
         conn: &mut Conn,
-        org: &OrgId,
         block: &Block,
     ) -> QueryResult<usize> {
         diesel::update(
             transaction_index::table
-                .filter(transaction_index::org_id.eq(org))
                 .filter(transaction_index::chain.eq(&block.chain))
                 .filter(transaction_index::network.eq(&block.network))
                 .filter(transaction_index::state.eq(code(IndexState::Indexing)))
@@ -236,40 +213,39 @@ pub(crate) mod db {
         .await
     }
 
-    /// Sets found at `block`'s position the indexes moved onto it
-    /// ([`update_indexed_at`], first) whose transaction is in it (`ids`), in
-    /// one statement; their ids, the answer. Expiry is not judged here: one
-    /// not found reads on.
-    pub(crate) async fn update_found_at(
+    /// Sets found at `block`'s position the indexes moved onto it across all
+    /// organizations whose transaction is in `ids`; returns their ids grouped
+    /// by organization. Expiry is not judged here: one not found reads on.
+    pub(crate) async fn update_found_at_all(
         conn: &mut Conn,
-        org: &OrgId,
         block: &Block,
         ids: &[&str],
-    ) -> QueryResult<BTreeSet<String>> {
-        let found: Vec<String> = diesel::update(
+    ) -> QueryResult<BTreeMap<OrgId, BTreeSet<String>>> {
+        let rows: Vec<(OrgId, String)> = diesel::update(
             transaction_index::table
-                .filter(transaction_index::org_id.eq(org))
                 .filter(transaction_index::id.eq_any(ids))
                 .filter(transaction_index::indexed_at.eq(block.position))
                 .filter(transaction_index::found_at.is_null()),
         )
         .set(transaction_index::found_at.eq(block.position))
-        .returning(transaction_index::id)
+        .returning((transaction_index::org_id, transaction_index::id))
         .get_results(conn)
         .await?;
-        Ok(found.into_iter().collect())
+        let mut by_org: BTreeMap<OrgId, BTreeSet<String>> = BTreeMap::new();
+        for (org, id) in rows {
+            by_org.entry(org).or_default().insert(id);
+        }
+        Ok(by_org)
     }
 
-    /// Caps every index of `network` at `to` (a reorg's): one indexed
-    /// through a position above it is indexed through `to`
-    /// (`MIN(indexed_at, to)`), or unset when `to` is below its start.
-    pub(crate) async fn cap_indexed_at(
+    /// Caps every index of `network` across all organizations at `to` (a
+    /// reorg's).
+    pub(crate) async fn cap_indexed_at_all(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
         to: i64,
     ) -> QueryResult<()> {
-        let above = of!(org, network).filter(transaction_index::indexed_at.gt(to));
+        let above = of!(network).filter(transaction_index::indexed_at.gt(to));
         diesel::update(above.filter(transaction_index::broadcasted_at.le(to)))
             .set(transaction_index::indexed_at.eq(to))
             .execute(conn)
@@ -281,57 +257,97 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// Clears every index of `network` found at or above `from` (a
-    /// reorg's): it reads on. How many.
-    pub(crate) async fn update_unfound_from(
+    /// Clears every index of `network` across all organizations found at or
+    /// above `from` (a reorg's). How many.
+    pub(crate) async fn update_unfound_from_all(
         conn: &mut Conn,
-        org: &OrgId,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::update(of!(org, network).filter(transaction_index::found_at.ge(from)))
+        diesel::update(of!(network).filter(transaction_index::found_at.ge(from)))
             .set(transaction_index::found_at.eq(None::<i64>))
             .execute(conn)
             .await
     }
 
-    /// Moves the start of `index` to `start` while it has not started.
+    /// Moves the start of every unstarted index `id` across all organizations
+    /// that is currently indexing (`state = Indexing`) and whose start is
+    /// below `start` to `start`.
     ///
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) async fn move_start(
+    pub(crate) async fn move_start_all(
         conn: &mut Conn,
-        org: &OrgId,
         id: impl AsRef<str>,
         start: u64,
     ) -> error::Result<()> {
+        let start = i64::try_from(start)?;
         diesel::update(
             transaction_index::table
-                .find((org, id.as_ref()))
-                .filter(transaction_index::indexed_at.is_null()),
+                .filter(transaction_index::id.eq(id.as_ref()))
+                .filter(transaction_index::state.eq(code(IndexState::Indexing)))
+                .filter(transaction_index::indexed_at.is_null())
+                .filter(transaction_index::broadcasted_at.lt(start)),
         )
-        .set(transaction_index::broadcasted_at.eq(i64::try_from(start)?))
+        .set(transaction_index::broadcasted_at.eq(start))
         .execute(conn)
         .await?;
         Ok(())
     }
 
-    /// Sets the state and reason of index `id`.
-    pub(crate) async fn update_state(
+    /// Sets the state and reason of every indexing row `id` matching
+    /// `indexed_at` across all organizations.
+    pub(crate) async fn update_state_all(
         conn: &mut Conn,
-        org: &OrgId,
         id: impl AsRef<str>,
+        indexed_at: Option<i64>,
         state: IndexState,
         reason: Option<&str>,
     ) -> QueryResult<usize> {
-        diesel::update(transaction_index::table.find((org, id.as_ref())))
-            .set((
-                transaction_index::state.eq(code(state)),
-                transaction_index::reason.eq(reason),
-            ))
-            .execute(conn)
+        diesel::update(
+            transaction_index::table
+                .filter(transaction_index::id.eq(id.as_ref()))
+                .filter(transaction_index::state.eq(code(IndexState::Indexing)))
+                .filter(transaction_index::indexed_at.is_not_distinct_from(indexed_at)),
+        )
+        .set((
+            transaction_index::state.eq(code(state)),
+            transaction_index::reason.eq(reason),
+        ))
+        .execute(conn)
+        .await
+    }
+
+    /// Every organization holding index `id`, in deterministic `org_id` order.
+    pub(crate) async fn find_orgs_by_id(
+        conn: &mut Conn,
+        id: impl AsRef<str>,
+    ) -> QueryResult<Vec<OrgId>> {
+        transaction_index::table
+            .filter(transaction_index::id.eq(id.as_ref()))
+            .select(transaction_index::org_id)
+            .order(transaction_index::org_id)
+            .load(conn)
             .await
+    }
+
+    /// Index `id` (its transaction's id).
+    ///
+    /// # Errors
+    ///
+    /// Not found unless kept; when a read fails or a stored value does not decode.
+    pub(crate) async fn get(
+        conn: &mut Conn,
+        org: &OrgId,
+        id: impl AsRef<str>,
+    ) -> error::Result<base::TransactionIndex> {
+        read!()
+            .filter(transaction_index::org_id.eq(org))
+            .filter(transaction_index::id.eq(id.as_ref()))
+            .first::<TransactionIndex>(conn)
+            .await?
+            .try_into()
     }
 
     /// Settles index `id` as `confirmed` tells: indexed through its

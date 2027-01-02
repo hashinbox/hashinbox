@@ -285,7 +285,7 @@ final readonly class ChainHour
 }
 
 /**
- * One stored network, and its tip as its nodes last told it.
+ * One stored network, whether an enabled node can serve it, and its live tip.
  */
 final readonly class ConfiguredNetwork
 {
@@ -297,8 +297,10 @@ final readonly class ConfiguredNetwork
      *     hash); always present, null where the name is enough.
      * @param int $confirmations Positions below the tip before a block counts as confirmed.
      * @param bool $enabled Whether the server starts indexing it.
-     * @param list<RpcNode> $endpoints Its nodes as stored, in failover order; none enabled: no call can go
-     *     out, its index job idles and its payments wait.
+     * @param list<RpcNode> $endpoints Its nodes as stored, in failover order: the server's shared nodes on
+     *     `/api/networks` (none enabled idles indexing) or the organization's
+     *     optional custom nodes on `/api/org/networks` (empty falls back to the
+     *     server's shared nodes).
      * @param ?string $explorerAddress An address's explorer page, `{address}` filled in; always present,
      *     null: none.
      * @param ?string $explorerTransaction A transaction's explorer page, `{tx}` filled in; always present,
@@ -309,6 +311,8 @@ final readonly class ConfiguredNetwork
      * @param string $network Network name.
      * @param list<RpcRoute> $routes Its routed methods, each over its own nodes; every other method goes
      *     to all of them.
+     * @param bool $served Whether the network currently has at least one enabled RPC node
+     *     serving it (the server's or the organization's own).
      * @param mixed $settings The chain's own knobs; an absent key is the chain's default.
      * @param bool $testnet Whether its coins are test coins.
      */
@@ -326,6 +330,7 @@ final readonly class ConfiguredNetwork
         public ?int $maxDepth,
         public string $network,
         public array $routes,
+        public bool $served,
         public mixed $settings,
         public bool $testnet,
         public LiveTip $tip,
@@ -361,6 +366,7 @@ final readonly class ConfiguredNetwork
                 Json::field($data, 'routes'),
                 static fn(mixed $v): RpcRoute => RpcRoute::fromJson(Json::object($v)),
             ),
+            served: Json::bool(Json::field($data, 'served')),
             settings: Json::field($data, 'settings'),
             testnet: Json::bool(Json::field($data, 'testnet')),
             tip: LiveTip::fromJson(Json::object(Json::field($data, 'tip'))),
@@ -386,6 +392,7 @@ final readonly class ConfiguredNetwork
             'max_depth' => $this->maxDepth,
             'network' => $this->network,
             'routes' => array_map(static fn(RpcRoute $v): mixed => (object) $v->toJson(), $this->routes),
+            'served' => $this->served,
             'settings' => $this->settings,
             'testnet' => $this->testnet,
             'tip' => (object) $this->tip->toJson(),
@@ -2255,7 +2262,7 @@ final readonly class NetworkIndexing
 final readonly class NetworkList
 {
     /**
-     * @param list<string> $chains Every chain this server runs, which `POST /api/org/networks` takes.
+     * @param list<string> $chains Every chain this server runs, which `POST /api/networks` takes.
      * @param list<ConfiguredNetwork> $networks Networks in chain, then name, order.
      */
     public function __construct(public array $chains, public array $networks) {}
@@ -2392,13 +2399,13 @@ final readonly class NetworkTransactions
 }
 
 /**
- * `POST /api/org/networks` body.
+ * `POST /api/networks` body.
  */
 final readonly class NewNetwork
 {
     /**
      * @param int $blockTimeMs The chain's block (slot) time, in milliseconds.
-     * @param string $chain A chain of `GET /api/org/networks`' `chains`.
+     * @param string $chain A chain of `GET /api/networks`' `chains`.
      * @param int $confirmations Positions below the tip before a block counts as confirmed.
      * @param string $network The network's name: 1 to 64 of `a-z`, `0-9` and `-` (`my-devnet`).
      *     Bitcoin's names its network (`mainnet`, `testnet`, `signet`,
@@ -3517,8 +3524,10 @@ final readonly class StoredNetwork
      *     hash); always present, null where the name is enough.
      * @param int $confirmations Positions below the tip before a block counts as confirmed.
      * @param bool $enabled Whether the server starts indexing it.
-     * @param list<RpcNode> $endpoints Its nodes as stored, in failover order; none enabled: no call can go
-     *     out, its index job idles and its payments wait.
+     * @param list<RpcNode> $endpoints Its nodes as stored, in failover order: the server's shared nodes on
+     *     `/api/networks` (none enabled idles indexing) or the organization's
+     *     optional custom nodes on `/api/org/networks` (empty falls back to the
+     *     server's shared nodes).
      * @param ?string $explorerAddress An address's explorer page, `{address}` filled in; always present,
      *     null: none.
      * @param ?string $explorerTransaction A transaction's explorer page, `{tx}` filled in; always present,
@@ -4173,17 +4182,21 @@ final readonly class TwoFactorStarted
 final readonly class UpdateOwnUserRequest
 {
     /**
-     * @param string $password The new password, 8 characters at least; the current one is not
-     *     asked.
+     * @param string $password The new password, 8 characters at least.
+     * @param ?string $currentPassword The current password; only a session opened with the recovery
+     *     passphrase may leave it out.
      */
-    public function __construct(public string $password) {}
+    public function __construct(public string $password, public ?string $currentPassword = null) {}
 
     /**
      * @param array<string, mixed> $data
      */
     public static function fromJson(array $data): self
     {
-        return new self(password: Json::string(Json::field($data, 'password')));
+        return new self(
+            currentPassword: isset($data['current_password']) ? Json::string($data['current_password']) : null,
+            password: Json::string(Json::field($data, 'password')),
+        );
     }
 
     /**
@@ -4191,7 +4204,11 @@ final readonly class UpdateOwnUserRequest
      */
     public function toJson(): array
     {
-        return ['password' => $this->password];
+        $data = ['password' => $this->password];
+        if ($this->currentPassword !== null) {
+            $data['current_password'] = $this->currentPassword;
+        }
+        return $data;
     }
 }
 

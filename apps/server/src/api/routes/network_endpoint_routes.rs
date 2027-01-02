@@ -20,7 +20,7 @@ use crate::{
         AppState,
         group::{Router, org, session},
     },
-    models::{NetworkName, Route, Routes, network, organization::OrgId},
+    models::{NetworkName, Route, Routes, organization::OrgId},
     usecase::networks,
 };
 use error::Error;
@@ -28,6 +28,9 @@ use error::Error;
 pub(super) fn routes(r: &mut Router) {
     r.group([org, session], |r| {
         r.routes(routes!(list, replace));
+    });
+    r.group([session], |r| {
+        r.routes(routes!(list_all, replace_all));
     });
 }
 
@@ -64,12 +67,44 @@ async fn list(
     Path(path): Path<NetworkPath>,
 ) -> Result<Json<RoutesResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.routes:read");
+    do_list(&state, Some(&org), path).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/networks/{chain}/{network}/routes",
+    operation_id = "all_network_routes_list",
+    summary = "List the server's routed methods of a network",
+    description = "Each routed method over the server's shared RPC nodes.",
+    params(NetworkPath),
+    responses(
+        (status = 200, description = "The server's routes", body = RoutesResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error),
+        (status = 503, description = "The routes could not be read", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn list_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+) -> Result<Json<RoutesResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.routes:read");
+    do_list(&state, None, path).await
+}
+
+async fn do_list(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+) -> Result<Json<RoutesResponse>, Error> {
     let network = path.network();
-    // Each over its nodes in failover order.
-    let stored = dsql::with_conn(&state.db, async |c| {
-        network::db::get(c, &org, &network).await
-    });
-    let routes = stored.await?.routes;
+    let routes = dsql::with_conn(&state.db, async |c| {
+        networks::routes(c, owner, &network).await
+    })
+    .await?;
     Ok(Json(RoutesResponse {
         routes,
         network: network.into(),
@@ -116,11 +151,50 @@ async fn replace(
     request: Result<Json<RoutesRequest>, JsonRejection>,
 ) -> Result<Json<RoutesResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.routes");
+    do_replace(&state, Some(&org), path, request).await
+}
+
+#[scope::utoipa(
+    put,
+    path = "/api/networks/{chain}/{network}/routes",
+    operation_id = "all_network_routes_replace",
+    summary = "Replace the server's routed methods of a network",
+    description = "Replaces the routed methods over the server's shared RPC nodes and \
+        reloads its transport.",
+    params(NetworkPath),
+    request_body = RoutesRequest,
+    responses(
+        (status = 200, description = "Routes stored and in use", body = RoutesResponse),
+        (status = 400, description = "An empty method, a method routed twice, or a node that \
+            is missing, repeated or of another network", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error),
+        (status = 503, description = "The routes could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn replace_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+    request: Result<Json<RoutesRequest>, JsonRejection>,
+) -> Result<Json<RoutesResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.routes");
+    do_replace(&state, None, path, request).await
+}
+
+async fn do_replace(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+    request: Result<Json<RoutesRequest>, JsonRejection>,
+) -> Result<Json<RoutesResponse>, Error> {
     let Json(request) = request?;
     let routes = Routes::new(request.routes);
     routes.validate()?;
     let network = path.network();
-    let routes = networks::replace_routes(&state.containers, &org, &network, routes);
+    let routes = networks::replace_routes(&state.containers, owner, &network, routes);
     Ok(Json(RoutesResponse {
         routes: routes.await?,
         network: network.into(),

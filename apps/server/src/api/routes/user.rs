@@ -27,6 +27,7 @@ use crate::{
     models::{
         Session, User, User2fa,
         organization_user::{self, UserOrganization},
+        session::Amr,
         user, user_2fa,
     },
     usecase::{
@@ -113,10 +114,14 @@ async fn read(
 #[schema(as = UpdateOwnUserRequest)]
 #[serde(deny_unknown_fields)]
 struct UpdateRequest {
-    /// The new password, 8 characters at least; the current one is not
-    /// asked.
+    /// The new password, 8 characters at least.
     #[schema(min_length = 8)]
     password: String,
+    /// The current password; only a session opened with the recovery
+    /// passphrase may leave it out.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    current_password: Option<String>,
 }
 
 impl UpdateRequest {
@@ -131,16 +136,20 @@ impl UpdateRequest {
     path = "/api/user",
     operation_id = "own_user_update",
     summary = "Change the logged-in user's password",
-    description = "Sets a new password, checked as at signup; the current one is not asked, so \
-        any session of the user (a passphrase login too) may. Every other session it and its \
-        keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, \
-        the cookie too.",
+    description = "Sets a new password, checked as at signup. Asks for the current password, \
+        so a stolen session cannot set a new one. The exception is a session opened with the \
+        recovery passphrase (its `amr` has `passphrase`): it may leave the current password \
+        out, because the words are for a forgotten password, so a stolen session of that kind \
+        still can. Every other session the user and their keys issued ends (401); the answer \
+        is a fresh session, the caller's scopes and `amr`, the cookie too.",
     request_body = UpdateRequest,
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Changed: a fresh session", body = IssuedSession),
-        (status = 400, description = "Malformed body, or a password too short", body = Error),
-        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 400, description = "Malformed body, a password too short, or the current \
+            password missing", body = Error),
+        (status = 401, description = "Missing or invalid bearer token; the current password \
+            wrong (`wrong_credentials`)", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
     tag = "auth"
@@ -152,6 +161,20 @@ async fn update(
 ) -> Result<impl IntoResponse, Error> {
     let Json(request) = request?;
     request.validate()?;
+    match request.current_password {
+        Some(current) => ensure!(
+            sessions::proves(Some(&session.user), Credential::Password(current)).await?,
+            Unauthenticated,
+            reason = reason::WRONG_CREDENTIALS,
+            "the current password is wrong"
+        ),
+        None => ensure!(
+            session.claims.amr.contains(&Amr::Passphrase),
+            InvalidArgument,
+            field = "current_password",
+            "a new password needs the current password"
+        ),
+    }
     let hash = users::hashed(request.password).await?;
     let at = users::save(&state.db, &session, Change::Password(&hash)).await?;
     issued(&state, session, at)

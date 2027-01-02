@@ -370,6 +370,23 @@ pub(crate) mod db {
             .await
     }
 
+    /// Every organization that has at least one enabled trigger on `network`,
+    /// in deterministic `org_id` order.
+    pub(crate) async fn find_orgs_with_enabled(
+        conn: &mut Conn,
+        network: &Network,
+    ) -> QueryResult<Vec<OrgId>> {
+        triggers::table
+            .filter(triggers::chain.eq(network.chain.as_str()))
+            .filter(triggers::network.eq(&network.name))
+            .filter(triggers::enabled)
+            .select(triggers::org_id)
+            .distinct()
+            .order(triggers::org_id)
+            .load(conn)
+            .await
+    }
+
     /// Removes trigger `id` of `org` and its runs; how many triggers went
     /// (0 or 1).
     pub(crate) async fn delete(conn: &mut Conn, org: &OrgId, id: &str) -> QueryResult<usize> {

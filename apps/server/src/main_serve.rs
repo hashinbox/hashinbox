@@ -78,16 +78,25 @@ async fn run(input: &Serve, db: Db) -> Result<(), AnyError> {
     // The markets' newest candles, in memory: the market job adds to them,
     // the kept legs are valued by them, the markets route shows them.
     let candles = models::market_candle_1h::MarketCandles1hExchangeAssetMapCached::default();
-    // Every chain this server runs; `POST /api/org/networks` registers a new
+    // Every chain this server runs; `POST /api/networks` registers a new
     // network through the same.
+    let policy = if input.multitenant.is_some() {
+        rpc::Policy::Public
+    } else {
+        rpc::Policy::Any
+    };
     let chains = usecase::Chains::default()
+        .with_multitenant(input.multitenant.is_some())
+        .with_policy(policy)
         .with::<chain_bitcoin::Info, chain_bitcoin::Factory>()
         .with::<chain_bnb::Info, chain_bnb::Factory>()
         .with::<chain_ethereum::Info, chain_ethereum::Factory>()
         .with::<chain_solana::Info, chain_solana::Factory>()
         // Tron's HTTP API is REST: its own transport.
-        .over::<chain_tron::Info, chain_tron::Factory>(|url, endpoint| {
-            Ok(Arc::new(chain_tron::Rest::new(url, endpoint)?))
+        .over::<chain_tron::Info, chain_tron::Factory>(|url, endpoint, policy| {
+            Ok(Arc::new(chain_tron::Rest::with_policy(
+                url, endpoint, policy,
+            )?))
         });
     // Each organization's `enabled` networks, each over its stored nodes and
     // built by its chain; a node that cannot recover disabled in the database,

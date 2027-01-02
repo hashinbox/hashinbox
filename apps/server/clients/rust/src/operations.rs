@@ -86,6 +86,14 @@ use crate::models::WriteSettingRequest;
 /// source → targets.
 pub const DEPENDS: &[(&str, &[&str])] = &[
     (
+        "com.hashinbox.networks.endpoints",
+        &["com.hashinbox.networks:read"],
+    ),
+    (
+        "com.hashinbox.networks.routes",
+        &["com.hashinbox.networks.endpoints:read"],
+    ),
+    (
         "com.hashinbox.org.networks.endpoints",
         &["com.hashinbox.org.networks:read"],
     ),
@@ -450,7 +458,7 @@ impl Request for OwnUserUpdateRequest {
 
 /// Change the logged-in user's password: `PUT /api/user`.
 ///
-/// Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+/// Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
 pub async fn own_user_update<C: Client>(
     client: &C,
     request: OwnUserUpdateRequest,
@@ -908,7 +916,7 @@ impl Request for HealthGetRequest {
 
 /// Read readiness and every indexed network's indexing: `GET /health`.
 ///
-/// Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
+/// Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.
 pub async fn health_get<C: Client>(
     client: &C,
     request: HealthGetRequest,
@@ -1828,6 +1836,533 @@ pub async fn markets_list<C: Client>(
     call(client, &request).await
 }
 
+/// `POST /api/networks/endpoints`.
+pub const ALL_ENDPOINTS_CREATE: Operation = Operation {
+    id: "all_endpoints_create",
+    method: Method::Post,
+    path: "/api/networks/endpoints",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_endpoints_create`].
+#[derive(Clone, Debug)]
+pub struct AllEndpointsCreateRequest {
+    pub body: RpcAdditions,
+}
+
+/// The output of [`all_endpoints_create`].
+pub type AllEndpointsCreateResponse = NetworkEndpointsChanged;
+
+impl Request for AllEndpointsCreateRequest {
+    type Response = AllEndpointsCreateResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_ENDPOINTS_CREATE
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Add server RPC nodes to one or more networks: `POST /api/networks/endpoints`.
+///
+/// Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.
+pub async fn all_endpoints_create<C: Client>(
+    client: &C,
+    request: AllEndpointsCreateRequest,
+) -> Result<AllEndpointsCreateResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+pub const ALL_NETWORK_ENDPOINT_DELETE: Operation = Operation {
+    id: "all_network_endpoint_delete",
+    method: Method::Delete,
+    path: "/api/networks/{chain}/{network}/endpoints/{id}",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_network_endpoint_delete`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointDeleteRequest {
+    pub chain: String,
+    pub network: String,
+    /// The node's `id`, as `endpoints` lists it.
+    pub id: i64,
+}
+
+/// The output of [`all_network_endpoint_delete`].
+pub type AllNetworkEndpointDeleteResponse = NetworkEndpoints;
+
+impl Request for AllNetworkEndpointDeleteRequest {
+    type Response = AllNetworkEndpointDeleteResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINT_DELETE
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            "id" => Some(self.id.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Remove one server RPC node of a network: `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+///
+/// Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.
+pub async fn all_network_endpoint_delete<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointDeleteRequest,
+) -> Result<AllNetworkEndpointDeleteResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+pub const ALL_NETWORK_ENDPOINT_FAILURES_LIST: Operation = Operation {
+    id: "all_network_endpoint_failures_list",
+    method: Method::Get,
+    path: "/api/networks/{chain}/{network}/endpoints/{id}/failures",
+    templates: &["com.hashinbox.networks.endpoints:read"],
+};
+
+/// The input of [`all_network_endpoint_failures_list`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointFailuresListRequest {
+    pub chain: String,
+    pub network: String,
+    /// The node's `id`, as `endpoints` lists it.
+    pub id: i64,
+    /// `next_cursor` of the previous page; absent for the first page.
+    pub cursor: Option<String>,
+    /// Page size, 1 to 500.
+    pub limit: Option<i64>,
+}
+
+/// The output of [`all_network_endpoint_failures_list`].
+pub type AllNetworkEndpointFailuresListResponse = RpcNodeFailureList;
+
+impl Request for AllNetworkEndpointFailuresListRequest {
+    type Response = AllNetworkEndpointFailuresListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINT_FAILURES_LIST
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            "id" => Some(self.id.to_string()),
+            _ => None,
+        }
+    }
+
+    fn query(&self, query: &mut Vec<(&'static str, String)>) {
+        if let Some(cursor) = &self.cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = &self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+    }
+}
+
+/// List what disabled or enabled one server RPC node: `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+///
+/// Every unrecoverable failure and manual state change of a server RPC node, newest first.
+pub async fn all_network_endpoint_failures_list<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointFailuresListRequest,
+) -> Result<AllNetworkEndpointFailuresListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+pub const ALL_NETWORK_ENDPOINT_STATE_UPDATE: Operation = Operation {
+    id: "all_network_endpoint_state_update",
+    method: Method::Put,
+    path: "/api/networks/{chain}/{network}/endpoints/{id}/state",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_network_endpoint_state_update`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointStateUpdateRequest {
+    pub chain: String,
+    pub network: String,
+    /// The node's `id`, as `endpoints` lists it.
+    pub id: i64,
+    pub body: SetRpcNodeState,
+}
+
+/// The output of [`all_network_endpoint_state_update`].
+pub type AllNetworkEndpointStateUpdateResponse = NetworkEndpoints;
+
+impl Request for AllNetworkEndpointStateUpdateRequest {
+    type Response = AllNetworkEndpointStateUpdateResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINT_STATE_UPDATE
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            "id" => Some(self.id.to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Enable or disable one server RPC node of a network: `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+///
+/// Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.
+pub async fn all_network_endpoint_state_update<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointStateUpdateRequest,
+) -> Result<AllNetworkEndpointStateUpdateResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `POST /api/networks/{chain}/{network}/endpoints/test`.
+pub const ALL_NETWORK_ENDPOINT_TEST: Operation = Operation {
+    id: "all_network_endpoint_test",
+    method: Method::Post,
+    path: "/api/networks/{chain}/{network}/endpoints/test",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_network_endpoint_test`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointTestRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+    pub body: RpcNodeTest,
+}
+
+/// The output of [`all_network_endpoint_test`].
+pub type AllNetworkEndpointTestResponse = RpcNodeInfo;
+
+impl Request for AllNetworkEndpointTestRequest {
+    type Response = AllNetworkEndpointTestResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINT_TEST
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Test a server RPC node against a network, without adding it: `POST /api/networks/{chain}/{network}/endpoints/test`.
+///
+/// Asks the node its chain and tip once, as adding a server node would; nothing is stored.
+pub async fn all_network_endpoint_test<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointTestRequest,
+) -> Result<AllNetworkEndpointTestResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `POST /api/networks/{chain}/{network}/endpoints`.
+pub const ALL_NETWORK_ENDPOINTS_CREATE: Operation = Operation {
+    id: "all_network_endpoints_create",
+    method: Method::Post,
+    path: "/api/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_network_endpoints_create`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointsCreateRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+    pub body: RpcNodes,
+}
+
+/// The output of [`all_network_endpoints_create`].
+pub type AllNetworkEndpointsCreateResponse = NetworkEndpoints;
+
+impl Request for AllNetworkEndpointsCreateRequest {
+    type Response = AllNetworkEndpointsCreateResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINTS_CREATE
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Add server RPC nodes to a network: `POST /api/networks/{chain}/{network}/endpoints`.
+///
+/// Appends nodes to the server's shared RPC list for the network and reloads its transport.
+pub async fn all_network_endpoints_create<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointsCreateRequest,
+) -> Result<AllNetworkEndpointsCreateResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/networks/{chain}/{network}/endpoints`.
+pub const ALL_NETWORK_ENDPOINTS_LIST: Operation = Operation {
+    id: "all_network_endpoints_list",
+    method: Method::Get,
+    path: "/api/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.networks.endpoints:read"],
+};
+
+/// The input of [`all_network_endpoints_list`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointsListRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+}
+
+/// The output of [`all_network_endpoints_list`].
+pub type AllNetworkEndpointsListResponse = NetworkEndpoints;
+
+impl Request for AllNetworkEndpointsListRequest {
+    type Response = AllNetworkEndpointsListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINTS_LIST
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// List the server's RPC nodes of a network: `GET /api/networks/{chain}/{network}/endpoints`.
+///
+/// The server's shared RPC nodes in failover order.
+pub async fn all_network_endpoints_list<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointsListRequest,
+) -> Result<AllNetworkEndpointsListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `PUT /api/networks/{chain}/{network}/endpoints`.
+pub const ALL_NETWORK_ENDPOINTS_REPLACE: Operation = Operation {
+    id: "all_network_endpoints_replace",
+    method: Method::Put,
+    path: "/api/networks/{chain}/{network}/endpoints",
+    templates: &["com.hashinbox.networks.endpoints"],
+};
+
+/// The input of [`all_network_endpoints_replace`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkEndpointsReplaceRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+    pub body: RpcNodes,
+}
+
+/// The output of [`all_network_endpoints_replace`].
+pub type AllNetworkEndpointsReplaceResponse = NetworkEndpoints;
+
+impl Request for AllNetworkEndpointsReplaceRequest {
+    type Response = AllNetworkEndpointsReplaceResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ENDPOINTS_REPLACE
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Replace the server's RPC nodes of a network: `PUT /api/networks/{chain}/{network}/endpoints`.
+///
+/// Replaces the server's shared RPC nodes for the network and reloads its transport.
+pub async fn all_network_endpoints_replace<C: Client>(
+    client: &C,
+    request: AllNetworkEndpointsReplaceRequest,
+) -> Result<AllNetworkEndpointsReplaceResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/networks/{chain}/{network}/routes`.
+pub const ALL_NETWORK_ROUTES_LIST: Operation = Operation {
+    id: "all_network_routes_list",
+    method: Method::Get,
+    path: "/api/networks/{chain}/{network}/routes",
+    templates: &["com.hashinbox.networks.routes:read"],
+};
+
+/// The input of [`all_network_routes_list`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkRoutesListRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+}
+
+/// The output of [`all_network_routes_list`].
+pub type AllNetworkRoutesListResponse = NetworkRoutes;
+
+impl Request for AllNetworkRoutesListRequest {
+    type Response = AllNetworkRoutesListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ROUTES_LIST
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// List the server's routed methods of a network: `GET /api/networks/{chain}/{network}/routes`.
+///
+/// Each routed method over the server's shared RPC nodes.
+pub async fn all_network_routes_list<C: Client>(
+    client: &C,
+    request: AllNetworkRoutesListRequest,
+) -> Result<AllNetworkRoutesListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `PUT /api/networks/{chain}/{network}/routes`.
+pub const ALL_NETWORK_ROUTES_REPLACE: Operation = Operation {
+    id: "all_network_routes_replace",
+    method: Method::Put,
+    path: "/api/networks/{chain}/{network}/routes",
+    templates: &["com.hashinbox.networks.routes"],
+};
+
+/// The input of [`all_network_routes_replace`].
+#[derive(Clone, Debug)]
+pub struct AllNetworkRoutesReplaceRequest {
+    /// Chain name, as `GET /api/org/networks` lists it.
+    pub chain: String,
+    /// Network name, as `GET /api/org/networks` lists it.
+    pub network: String,
+    pub body: RpcRoutes,
+}
+
+/// The output of [`all_network_routes_replace`].
+pub type AllNetworkRoutesReplaceResponse = NetworkRoutes;
+
+impl Request for AllNetworkRoutesReplaceRequest {
+    type Response = AllNetworkRoutesReplaceResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORK_ROUTES_REPLACE
+    }
+
+    fn param(&self, name: &str) -> Option<String> {
+        match name {
+            "chain" => Some(self.chain.to_string()),
+            "network" => Some(self.network.to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Option<String> {
+        Some(json(&self.body))
+    }
+}
+
+/// Replace the server's routed methods of a network: `PUT /api/networks/{chain}/{network}/routes`.
+///
+/// Replaces the routed methods over the server's shared RPC nodes and reloads its transport.
+pub async fn all_network_routes_replace<C: Client>(
+    client: &C,
+    request: AllNetworkRoutesReplaceRequest,
+) -> Result<AllNetworkRoutesReplaceResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
+/// `GET /api/networks`.
+pub const ALL_NETWORKS_LIST: Operation = Operation {
+    id: "all_networks_list",
+    method: Method::Get,
+    path: "/api/networks",
+    templates: &["com.hashinbox.networks:read"],
+};
+
+/// The input of [`all_networks_list`].
+#[derive(Clone, Debug, Default)]
+pub struct AllNetworksListRequest;
+
+/// The output of [`all_networks_list`].
+pub type AllNetworksListResponse = NetworkList;
+
+impl Request for AllNetworksListRequest {
+    type Response = AllNetworksListResponse;
+
+    fn operation(&self) -> &'static Operation {
+        &ALL_NETWORKS_LIST
+    }
+}
+
+/// List every network and the server's RPC nodes: `GET /api/networks`.
+///
+/// Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.
+pub async fn all_networks_list<C: Client>(
+    client: &C,
+    request: AllNetworksListRequest,
+) -> Result<AllNetworksListResponse, Error<C::Error>> {
+    call(client, &request).await
+}
+
 /// `POST /api/org/networks/endpoints`.
 pub const ENDPOINTS_CREATE: Operation = Operation {
     id: "endpoints_create",
@@ -2070,9 +2605,9 @@ impl Request for NetworkEndpointDeleteRequest {
     }
 }
 
-/// Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
+/// Remove one RPC node of an organization: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
 ///
-/// Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
+/// Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.
 pub async fn network_endpoint_delete<C: Client>(
     client: &C,
     request: NetworkEndpointDeleteRequest,
@@ -2182,9 +2717,9 @@ impl Request for NetworkEndpointStateUpdateRequest {
     }
 }
 
-/// Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
+/// Enable or disable one custom RPC node of an organization: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
 ///
-/// Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
+/// Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.
 pub async fn network_endpoint_state_update<C: Client>(
     client: &C,
     request: NetworkEndpointStateUpdateRequest,
@@ -2381,9 +2916,9 @@ impl Request for NetworkEndpointsReplaceRequest {
     }
 }
 
-/// Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
+/// Replace an organization's custom RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
 ///
-/// Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
+/// Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
 pub async fn network_endpoints_replace<C: Client>(
     client: &C,
     request: NetworkEndpointsReplaceRequest,
@@ -2551,12 +3086,12 @@ pub async fn network_transactions_list<C: Client>(
     call(client, &request).await
 }
 
-/// `POST /api/org/networks`.
+/// `POST /api/networks`.
 pub const NETWORKS_CREATE: Operation = Operation {
     id: "networks_create",
     method: Method::Post,
-    path: "/api/org/networks",
-    templates: &["com.hashinbox.org.networks"],
+    path: "/api/networks",
+    templates: &["com.hashinbox.networks"],
 };
 
 /// The input of [`networks_create`].
@@ -2580,9 +3115,9 @@ impl Request for NetworksCreateRequest {
     }
 }
 
-/// Add a network: `POST /api/org/networks`.
+/// Add a network: `POST /api/networks`.
 ///
-/// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+/// Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.
 pub async fn networks_create<C: Client>(
     client: &C,
     request: NetworksCreateRequest,
@@ -2613,9 +3148,9 @@ impl Request for NetworksListRequest {
     }
 }
 
-/// List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
+/// List every network as seen by the organization: `GET /api/org/networks`.
 ///
-/// Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
+/// Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).
 pub async fn networks_list<C: Client>(
     client: &C,
     request: NetworksListRequest,

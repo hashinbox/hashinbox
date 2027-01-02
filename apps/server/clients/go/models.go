@@ -85,7 +85,7 @@ type ChainHour struct {
 	Transactions int64 `json:"transactions"`
 }
 
-// ConfiguredNetwork is one stored network, and its tip as its nodes last told it.
+// ConfiguredNetwork is one stored network, whether an enabled node can serve it, and its live tip.
 type ConfiguredNetwork struct {
 	// Its native currency and tokens.
 	Assets []NetworkAsset `json:"assets"`
@@ -100,8 +100,10 @@ type ConfiguredNetwork struct {
 	Confirmations int64 `json:"confirmations"`
 	// Whether the server starts indexing it.
 	Enabled bool `json:"enabled"`
-	// Its nodes as stored, in failover order; none enabled: no call can go
-	// out, its index job idles and its payments wait.
+	// Its nodes as stored, in failover order: the server's shared nodes on
+	// `/api/networks` (none enabled idles indexing) or the organization's
+	// optional custom nodes on `/api/org/networks` (empty falls back to the
+	// server's shared nodes).
 	Endpoints []RpcNode `json:"endpoints"`
 	// An address's explorer page, `{address}` filled in; always present,
 	// null: none.
@@ -119,6 +121,9 @@ type ConfiguredNetwork struct {
 	// Its routed methods, each over its own nodes; every other method goes
 	// to all of them.
 	Routes []RpcRoute `json:"routes"`
+	// Whether the network currently has at least one enabled RPC node
+	// serving it (the server's or the organization's own).
+	Served bool `json:"served"`
 	// The chain's own knobs; an absent key is the chain's default.
 	Settings jsonValue `json:"settings"`
 	// Whether its coins are test coins.
@@ -737,7 +742,7 @@ type NetworkIndexing struct {
 
 // NetworkList is every stored network.
 type NetworkList struct {
-	// Every chain this server runs, which `POST /api/org/networks` takes.
+	// Every chain this server runs, which `POST /api/networks` takes.
 	Chains []string `json:"chains"`
 	// Networks in chain, then name, order.
 	Networks []ConfiguredNetwork `json:"networks"`
@@ -767,11 +772,11 @@ type NetworkTransactions struct {
 	Transactions []Transaction `json:"transactions"`
 }
 
-// NewNetwork is `POST /api/org/networks` body.
+// NewNetwork is `POST /api/networks` body.
 type NewNetwork struct {
 	// The chain's block (slot) time, in milliseconds.
 	BlockTimeMs int64 `json:"block_time_ms"`
-	// A chain of `GET /api/org/networks`' `chains`.
+	// A chain of `GET /api/networks`' `chains`.
 	Chain string `json:"chain"`
 	// The chain's own id of the network, as its nodes report it: the EVM
 	// chain id, the Solana or Tron genesis hash; null or empty for
@@ -1137,8 +1142,10 @@ type StoredNetwork struct {
 	Confirmations int64 `json:"confirmations"`
 	// Whether the server starts indexing it.
 	Enabled bool `json:"enabled"`
-	// Its nodes as stored, in failover order; none enabled: no call can go
-	// out, its index job idles and its payments wait.
+	// Its nodes as stored, in failover order: the server's shared nodes on
+	// `/api/networks` (none enabled idles indexing) or the organization's
+	// optional custom nodes on `/api/org/networks` (empty falls back to the
+	// server's shared nodes).
 	Endpoints []RpcNode `json:"endpoints"`
 	// An address's explorer page, `{address}` filled in; always present,
 	// null: none.
@@ -1320,8 +1327,10 @@ type TwoFactorStarted struct {
 
 // UpdateOwnUserRequest is `PUT /api/user` body: what changes.
 type UpdateOwnUserRequest struct {
-	// The new password, 8 characters at least; the current one is not
-	// asked.
+	// The current password; only a session opened with the recovery
+	// passphrase may leave it out.
+	CurrentPassword *string `json:"current_password,omitempty"`
+	// The new password, 8 characters at least.
 	Password string `json:"password"`
 }
 

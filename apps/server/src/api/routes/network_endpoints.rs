@@ -49,6 +49,14 @@ pub(super) fn routes(r: &mut Router) {
         r.routes(routes!(set_state));
         r.routes(routes!(list_failures));
     });
+    r.group([session], |r| {
+        r.routes(routes!(list_all, add_all, replace_all));
+        r.routes(routes!(add_many_all));
+        r.routes(routes!(test_all));
+        r.routes(routes!(remove_all));
+        r.routes(routes!(set_state_all));
+        r.routes(routes!(list_failures_all));
+    });
 }
 
 /// A network's nodes.
@@ -95,8 +103,41 @@ async fn list(
     Path(path): Path<NetworkPath>,
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints:read");
+    do_list(&state, Some(&org), path).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/networks/{chain}/{network}/endpoints",
+    operation_id = "all_network_endpoints_list",
+    summary = "List the server's RPC nodes of a network",
+    description = "The server's shared RPC nodes in failover order.",
+    params(NetworkPath),
+    responses(
+        (status = 200, description = "The server's RPC nodes", body = EndpointsResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error),
+        (status = 503, description = "The nodes could not be read", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn list_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+) -> Result<Json<EndpointsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints:read");
+    do_list(&state, None, path).await
+}
+
+async fn do_list(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+) -> Result<Json<EndpointsResponse>, Error> {
     let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::endpoints(c, &org, &path.network()).await
+        networks::endpoints(c, owner, &path.network()).await
     })
     .await?;
     Ok(Json(nodes.into()))
@@ -163,10 +204,49 @@ async fn add(
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_add(&state, Some(&org), path, request).await
+}
+
+#[scope::utoipa(
+    post,
+    path = "/api/networks/{chain}/{network}/endpoints",
+    operation_id = "all_network_endpoints_create",
+    summary = "Add server RPC nodes to a network",
+    description = "Appends nodes to the server's shared RPC list for the network and \
+        reloads its transport.",
+    params(NetworkPath),
+    request_body = NodesRequest,
+    responses(
+        (status = 200, description = "Nodes stored and in use", body = EndpointsResponse),
+        (status = 400, description = "Malformed node, a list above 16 nodes, or a node that \
+            fails or serves another chain", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error),
+        (status = 503, description = "The nodes could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn add_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+    request: Result<Json<NodesRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_add(&state, None, path, request).await
+}
+
+async fn do_add(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+    request: Result<Json<NodesRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
     let Json(request) = request?;
     request.validate()?;
     let (containers, network) = (&state.containers, path.network());
-    let nodes = networks::add_endpoints(containers, &org, &network, request.nodes()).await?;
+    let nodes = networks::add_endpoints(containers, owner, &network, request.nodes()).await?;
     Ok(Json(nodes.into()))
 }
 
@@ -174,12 +254,12 @@ async fn add(
     put,
     path = "/api/org/networks/{chain}/{network}/endpoints",
     operation_id = "network_endpoints_replace",
-    summary = "Replace a network's RPC nodes",
-    description = "Stores the nodes, then sends every later call of the network (indexing, \
-        wallets, broadcast) to them: the healthy node with the highest tip first, then the \
-        others in order; calls already sent finish on the node they reached. Each node is asked \
-        its chain and tip once, before storing. A URL already stored keeps its id, \
-        routes and state; one left out is removed with its routes.",
+    summary = "Replace an organization's custom RPC nodes",
+    description = "Stores the organization's custom RPC nodes for this network, then sends \
+        this organization's later wallet reads and broadcasts to them (the healthy node with \
+        the highest tip first, then the others in order); shared indexing always runs on the \
+        server's nodes. Each node is asked its chain and tip once before storing. A URL \
+        already stored keeps its id, routes and state; one left out is removed with its routes.",
     params(NetworkPath),
     request_body = NodesRequest,
     responses(
@@ -201,11 +281,50 @@ async fn replace(
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_replace(&state, Some(&org), path, request).await
+}
+
+#[scope::utoipa(
+    put,
+    path = "/api/networks/{chain}/{network}/endpoints",
+    operation_id = "all_network_endpoints_replace",
+    summary = "Replace the server's RPC nodes of a network",
+    description = "Replaces the server's shared RPC nodes for the network and reloads its \
+        transport.",
+    params(NetworkPath),
+    request_body = NodesRequest,
+    responses(
+        (status = 200, description = "Nodes stored and in use", body = EndpointsResponse),
+        (status = 400, description = "Malformed node list, or a node that fails or serves \
+            another chain", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error),
+        (status = 503, description = "The nodes could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn replace_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+    request: Result<Json<NodesRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_replace(&state, None, path, request).await
+}
+
+async fn do_replace(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+    request: Result<Json<NodesRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
     let Json(request) = request?;
     let nodes = RpcEndpoints::new(request.nodes());
     nodes.validate()?;
     let (containers, network) = (&state.containers, path.network());
-    let nodes = networks::replace_endpoints(containers, &org, &network, nodes).await?;
+    let nodes = networks::replace_endpoints(containers, owner, &network, nodes).await?;
     Ok(Json(nodes.into()))
 }
 
@@ -258,14 +377,48 @@ async fn test(
     request: Result<Json<TestRequest>, JsonRejection>,
 ) -> Result<Json<TestResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_test(&state, Some(&org), path, request).await
+}
+
+#[scope::utoipa(
+    post,
+    path = "/api/networks/{chain}/{network}/endpoints/test",
+    operation_id = "all_network_endpoint_test",
+    summary = "Test a server RPC node against a network, without adding it",
+    description = "Asks the node its chain and tip once, as adding a server node would; \
+        nothing is stored.",
+    params(NetworkPath),
+    request_body = TestRequest,
+    responses(
+        (status = 200, description = "The node serves this network", body = TestResponse),
+        (status = 400, description = "Malformed URL, or a node that fails or serves another \
+            chain", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "Network is not configured", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn test_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NetworkPath>,
+    request: Result<Json<TestRequest>, JsonRejection>,
+) -> Result<Json<TestResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_test(&state, None, path, request).await
+}
+
+async fn do_test(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NetworkPath,
+    request: Result<Json<TestRequest>, JsonRejection>,
+) -> Result<Json<TestResponse>, Error> {
     let Json(request) = request?;
     let endpoint = rpc::Endpoint::new(request.url);
-    let info = networks::test_endpoint(
-        &*state.containers.get(&org).await?,
-        &path.network(),
-        &endpoint,
-    )
-    .await?;
+    let info =
+        networks::test_endpoint(&state.containers, owner, &path.network(), &endpoint).await?;
     Ok(Json(TestResponse {
         chain_id: info.chain_id,
         tip: info.tip,
@@ -349,10 +502,46 @@ async fn add_many(
     request: Result<Json<AddManyRequest>, JsonRejection>,
 ) -> Result<Json<AddManyResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_add_many(&state, Some(&org), request).await
+}
+
+#[scope::utoipa(
+    post,
+    path = "/api/networks/endpoints",
+    operation_id = "all_endpoints_create",
+    summary = "Add server RPC nodes to one or more networks",
+    description = "Appends each node to the server's shared RPC list for its network in one \
+        write (all or none) and reloads the transports.",
+    request_body = AddManyRequest,
+    responses(
+        (status = 200, description = "Nodes stored and in use", body = AddManyResponse),
+        (status = 400, description = "Malformed node, a list above 16 nodes, or a node that \
+            fails or serves another chain", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "A network is not configured", body = Error),
+        (status = 503, description = "The nodes could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn add_many_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<AddManyRequest>, JsonRejection>,
+) -> Result<Json<AddManyResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_add_many(&state, None, request).await
+}
+
+async fn do_add_many(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    request: Result<Json<AddManyRequest>, JsonRejection>,
+) -> Result<Json<AddManyResponse>, Error> {
     let Json(request) = request?;
     request.validate()?;
     let nodes = request.nodes();
-    let changed = networks::add_endpoints_each(&state.containers, &org, nodes).await?;
+    let changed = networks::add_endpoints_each(&state.containers, owner, nodes).await?;
     let networks = changed.into_iter().map(Into::into).collect();
     Ok(Json(AddManyResponse { networks }))
 }
@@ -371,9 +560,37 @@ struct NodePath {
     delete,
     path = "/api/org/networks/{chain}/{network}/endpoints/{id}",
     operation_id = "network_endpoint_delete",
-    summary = "Remove one RPC node of a network",
-    description = "Removes the node `id` and its routes, stores the rest and uses them from \
-        now on. A network's last node cannot be removed.",
+    summary = "Remove one RPC node of an organization",
+    description = "Removes the organization's own node `id` and its routes. Removing the \
+        last one falls back to the server's shared nodes.",
+    params(NodePath),
+    responses(
+        (status = 200, description = "Node removed", body = EndpointsResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "No such node, or network not configured",
+            body = Error),
+        (status = 503, description = "The nodes could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn remove(
+    org: OrgId,
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NodePath>,
+) -> Result<Json<EndpointsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_remove(&state, Some(&org), path).await
+}
+
+#[scope::utoipa(
+    delete,
+    path = "/api/networks/{chain}/{network}/endpoints/{id}",
+    operation_id = "all_network_endpoint_delete",
+    summary = "Remove one server RPC node of a network",
+    description = "Removes the server's node `id` and its routes, stores the rest and uses \
+        them from now on. A network's last server node cannot be removed.",
     params(NodePath),
     responses(
         (status = 200, description = "Node removed", body = EndpointsResponse),
@@ -386,15 +603,22 @@ struct NodePath {
     ),
     tag = "networks"
 )]
-async fn remove(
-    org: OrgId,
+async fn remove_all(
     session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_remove(&state, None, path).await
+}
+
+async fn do_remove(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NodePath,
+) -> Result<Json<EndpointsResponse>, Error> {
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
-    let nodes = networks::remove_endpoint(&state.containers, &org, &network, path.id);
+    let nodes = networks::remove_endpoint(&state.containers, owner, &network, path.id);
     Ok(Json(nodes.await?.into()))
 }
 
@@ -426,11 +650,11 @@ struct StateRequest {
     put,
     path = "/api/org/networks/{chain}/{network}/endpoints/{id}/state",
     operation_id = "network_endpoint_state_update",
-    summary = "Enable or disable one RPC node of a network",
-    description = "Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call \
-        of the network to its enabled nodes only; a route skips a disabled node. Disabling the last \
-        enabled node is allowed: the network's index job idles and its payments wait until \
-        one is enabled again. Asks no node.",
+    summary = "Enable or disable one custom RPC node of an organization",
+    description = "Stores why (a `manual` record disables, an `enabled` one enables), then \
+        sends this organization's later calls to its enabled custom nodes only; a route skips \
+        a disabled node. Disabling the organization's last enabled custom node falls back to \
+        the server's shared nodes without idling indexing or blocking sends. Asks no node.",
     params(NodePath),
     request_body = StateRequest,
     responses(
@@ -452,11 +676,51 @@ async fn set_state(
     request: Result<Json<StateRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints");
+    do_set_state(&state, Some(&org), path, request).await
+}
+
+#[scope::utoipa(
+    put,
+    path = "/api/networks/{chain}/{network}/endpoints/{id}/state",
+    operation_id = "all_network_endpoint_state_update",
+    summary = "Enable or disable one server RPC node of a network",
+    description = "Stores why (a `manual` record disables, an `enabled` one enables), then \
+        reloads the server's transport. Disabling the last enabled server node idles the \
+        network's index job until one is enabled again.",
+    params(NodePath),
+    request_body = StateRequest,
+    responses(
+        (status = 200, description = "Stored and in use", body = EndpointsResponse),
+        (status = 400, description = "Malformed body", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "No such node, or network not configured",
+            body = Error),
+        (status = 503, description = "The state could not be stored", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn set_state_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NodePath>,
+    request: Result<Json<StateRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints");
+    do_set_state(&state, None, path, request).await
+}
+
+async fn do_set_state(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NodePath,
+    request: Result<Json<StateRequest>, JsonRejection>,
+) -> Result<Json<EndpointsResponse>, Error> {
     let Json(request) = request?;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
     let nodes = networks::set_endpoint_state(
         &state.containers,
-        &org,
+        owner,
         &network,
         path.id,
         request.state == NodeState::Enabled,
@@ -508,13 +772,51 @@ async fn list_failures(
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<FailuresResponse>, Error> {
     scope::require!(session, "com.hashinbox.org.networks.endpoints:read");
+    do_list_failures(&state, Some(&org), path, index).await
+}
+
+#[scope::utoipa(
+    get,
+    path = "/api/networks/{chain}/{network}/endpoints/{id}/failures",
+    operation_id = "all_network_endpoint_failures_list",
+    summary = "List what disabled or enabled one server RPC node",
+    description = "Every unrecoverable failure and manual state change of a server RPC \
+        node, newest first.",
+    params(NodePath, IndexParams),
+    responses(
+        (status = 200, description = "The node's records", body = FailuresResponse),
+        (status = 400, description = "Malformed query, cursor, or limit", body = Error),
+        (status = 401, description = "Missing or invalid bearer token", body = Error),
+        (status = 403, description = "Missing scope", body = Error),
+        (status = 404, description = "No such node, or network not configured",
+            body = Error),
+        (status = 503, description = "The store is unavailable", body = Error)
+    ),
+    tag = "networks"
+)]
+async fn list_failures_all(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<NodePath>,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<Json<FailuresResponse>, Error> {
+    scope::require!(session, "com.hashinbox.networks.endpoints:read");
+    do_list_failures(&state, None, path, index).await
+}
+
+async fn do_list_failures(
+    state: &AppState,
+    owner: Option<&OrgId>,
+    path: NodePath,
+    index: Result<Query<IndexParams>, QueryRejection>,
+) -> Result<Json<FailuresResponse>, Error> {
     let Query(index) = index?;
     let page = index.page("failures")?;
     let limit = page.limit;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
     // Newest first.
     let failures = dsql::with_conn(&state.db, async |c| {
-        let nodes = networks::stored(c, &org, &network).await?;
+        let nodes = networks::stored(c, owner, &network).await?;
         ensure!(
             nodes.iter().any(|node| node.id == path.id),
             NotFound,

@@ -14,6 +14,12 @@ import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
 import {
+  allNetworkEndpointDelete,
+  allNetworkEndpointDeleteOperation,
+  allNetworkEndpointFailuresList,
+  allNetworkEndpointsCreateOperation,
+  allNetworkEndpointStateUpdate,
+  allNetworkEndpointStateUpdateOperation,
   networkEndpointDelete,
   networkEndpointDeleteOperation,
   networkEndpointsCreateOperation,
@@ -53,9 +59,11 @@ function summary(node: RpcNode): string {
 /** A network's nodes in failover order, and the one picked, parsed. */
 export function Nodes({
   network,
+  global,
   onChanged,
 }: {
   network: ConfiguredNetwork;
+  global: boolean;
   onChanged: () => void;
 }) {
   const [picked, setPicked] = useState(0);
@@ -70,12 +78,15 @@ export function Nodes({
   }));
   const node = nodes[picked] ?? nodes[0] ?? null;
   const name = `${network.chain}/${network.network}`;
-  const adds = useCan(networkEndpointsCreateOperation, network);
+  const adds = useCan(
+    global ? allNetworkEndpointsCreateOperation : networkEndpointsCreateOperation,
+    network,
+  );
 
   const remove = (target: Node) => {
     setRemoving(null);
     const params = { chain: network.chain, network: network.network, id: target.stored.id };
-    networkEndpointDelete(api, params)
+    (global ? allNetworkEndpointDelete : networkEndpointDelete)(api, params)
       .then(() => {
         notify(`${target.url.origin} removed from ${name}.`);
         setPicked(0);
@@ -87,7 +98,7 @@ export function Nodes({
   const toggle = (target: Node) => {
     const params = { chain: network.chain, network: network.network, id: target.stored.id };
     const body = { state: target.enabled ? ('disabled' as const) : ('enabled' as const) };
-    networkEndpointStateUpdate(api, { ...params, body })
+    (global ? allNetworkEndpointStateUpdate : networkEndpointStateUpdate)(api, { ...params, body })
       .then(() => {
         notify(`${target.url.origin} ${target.enabled ? 'disabled' : 'enabled'}.`);
         onChanged();
@@ -112,10 +123,16 @@ export function Nodes({
         failing 3 times in a row, or rate-limited, goes last. A change is stored and used at once.
         {network.index?.job_reason && ` Index job's last run failed: ${network.index.job_reason}`}
       </Typography>
-      {nodes.every((n) => !n.enabled) && (
+      {!network.served && (
         <Alert severity="error" sx={{ mb: 3 }}>
           No enabled RPC endpoint: no call goes out, indexing idles and payments wait. Enable a
           node.
+        </Alert>
+      )}
+      {!global && network.served && nodes.length === 0 && (
+        <Alert severity="info" sx={{ mb: 3 }}>
+          Using managed RPC nodes. Add your own node to route your organization&apos;s outgoing
+          calls through it.
         </Alert>
       )}
       <Box
@@ -164,7 +181,7 @@ export function Nodes({
           ))}
           {nodes.length === 0 && (
             <Typography color="text.secondary" sx={{ p: 2, fontSize: 13 }}>
-              No stored nodes.
+              {!global && network.served ? 'Using managed RPC nodes.' : 'No stored nodes.'}
             </Typography>
           )}
         </List>
@@ -173,15 +190,17 @@ export function Nodes({
             key={node.stored.id}
             node={node}
             network={network}
+            global={global}
             onRemove={() => setRemoving(node)}
             onToggle={() => toggle(node)}
-            last={nodes.length === 1}
+            last={global && nodes.length === 1}
           />
         )}
       </Box>
-      <Routes network={network} onChanged={onChanged} />
+      <Routes network={network} global={global} onChanged={onChanged} />
       <AddNode
         network={network}
+        global={global}
         open={adding}
         onClose={() => setAdding(false)}
         onAdded={() => {
@@ -210,19 +229,27 @@ export function Nodes({
 function Detail({
   node,
   network,
+  global,
   onRemove,
   onToggle,
   last,
 }: {
   node: Node;
   network: ConfiguredNetwork;
+  global: boolean;
   onRemove: () => void;
   onToggle: () => void;
   last: boolean;
 }) {
   const own = { chain: network.chain, network: network.network, id: node.stored.id };
-  const changes = useCan(networkEndpointStateUpdateOperation, own);
-  const removes = useCan(networkEndpointDeleteOperation, own);
+  const changes = useCan(
+    global ? allNetworkEndpointStateUpdateOperation : networkEndpointStateUpdateOperation,
+    own,
+  );
+  const removes = useCan(
+    global ? allNetworkEndpointDeleteOperation : networkEndpointDeleteOperation,
+    own,
+  );
   const row = (label: string, value: string) => (
     <TableRow>
       <TableCell sx={{ color: 'text.secondary', width: 150 }}>{label}</TableCell>
@@ -289,17 +316,25 @@ function Detail({
         )}
       </Stack>
       {/* Read again whenever the node is disabled or enabled. */}
-      <Failures key={stored.disabled?.id ?? 0} network={network} id={stored.id} />
+      <Failures key={stored.disabled?.id ?? 0} network={network} global={global} id={stored.id} />
     </Box>
   );
 }
 
 /** What last disabled or enabled a node, and why, newest first. */
-function Failures({ network, id }: { network: ConfiguredNetwork; id: number }) {
+function Failures({
+  network,
+  global,
+  id,
+}: {
+  network: ConfiguredNetwork;
+  global: boolean;
+  id: number;
+}) {
   const [failures, setFailures] = useState<RpcNodeFailure[] | null>(null);
   useEffect(() => {
     let live = true;
-    networkEndpointFailuresList(api, {
+    (global ? allNetworkEndpointFailuresList : networkEndpointFailuresList)(api, {
       chain: network.chain,
       network: network.network,
       id,
@@ -314,7 +349,7 @@ function Failures({ network, id }: { network: ConfiguredNetwork; id: number }) {
     return () => {
       live = false;
     };
-  }, [network.chain, network.network, id]);
+  }, [network.chain, network.network, global, id]);
   return (
     <Box sx={{ mt: 2 }}>
       <Typography variant="subtitle2">Disables and enables</Typography>

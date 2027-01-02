@@ -4,7 +4,7 @@
 //! from one, a queued job. A wallet is named by its id; its
 //! address is taken in its chain's canonical form.
 
-use base::{Address, Birthday, Decimal, WalletIndexTarget};
+use base::{Address, Birthday, Decimal, Transport as BaseTransport, WalletIndexTarget};
 use dsql::Conn;
 use tasks::Worker as _;
 
@@ -152,8 +152,8 @@ pub(crate) async fn set_tag(
 /// for an unknown wallet or an unconfigured network or asset; unavailable
 /// when the node or the store is. Holds no connection while the node is
 /// asked.
-pub(crate) async fn create_index(
-    container: &Container,
+pub(crate) async fn create_index<T: BaseTransport>(
+    container: &base::Container<T>,
     db: &Db,
     org: &OrgId,
     id: &WalletId,
@@ -358,8 +358,8 @@ pub(crate) fn index_id(
 /// # Errors
 ///
 /// Not found when the network does not configure it.
-fn asset_info(
-    container: &Container,
+fn asset_info<T: BaseTransport>(
+    container: &base::Container<T>,
     network: &base::Network,
     id: &str,
 ) -> Result<base::AssetInfo, Error> {

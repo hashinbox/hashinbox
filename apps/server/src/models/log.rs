@@ -122,8 +122,11 @@ impl Log {
         level: tracing::Level,
         target: String,
         message: Option<String>,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Self {
+        if fields.get("org").is_some_and(String::is_empty) {
+            fields.remove("org");
+        }
         let named = fields
             .get("network")
             .and_then(|label| label.split_once('/'))
@@ -357,24 +360,24 @@ pub(crate) mod db {
             .await
     }
 
-    /// Deletes each job's entries but its newest `keep`; how many. Per job
-    /// one seek for its `keep`th newest id, then one range of `log_job`
-    /// below it.
+    /// Deletes each `(job_id, org_id)` group's entries beyond its newest
+    /// `keep`; how many. Partitioning by `org_id` as well as `job_id` ensures
+    /// server-level or noisy-tenant logs on the shared `index` job never
+    /// evict another organization's `index.leg`/`index.found`/`index.settle.*`
+    /// history.
     pub(crate) async fn delete_beyond_per_job(conn: &mut Conn, keep: i64) -> QueryResult<usize> {
         diesel::sql_query(
-            "WITH cut AS MATERIALIZED (
-                SELECT j.job_id, (
-                    SELECT c.id FROM log c WHERE c.job_id = j.job_id
-                    ORDER BY c.id DESC LIMIT 1 OFFSET $1
-                ) AS below
-                FROM (SELECT DISTINCT job_id FROM log WHERE job_id IS NOT NULL) j
-            )
-            DELETE FROM log WHERE id IN (
-                SELECT l.id FROM cut JOIN log l
-                ON l.job_id = cut.job_id AND l.id < cut.below
+            "DELETE FROM log WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY job_id, org_id ORDER BY id DESC
+                    ) AS place
+                    FROM log WHERE job_id IS NOT NULL
+                ) l
+                WHERE place > $1
             )",
         )
-        .bind::<BigInt, _>(keep.saturating_sub(1))
+        .bind::<BigInt, _>(keep)
         .execute(conn)
         .await
     }

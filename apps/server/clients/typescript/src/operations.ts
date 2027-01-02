@@ -81,6 +81,8 @@ import type {
 
 /** What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets. */
 export const DEPENDS: Readonly<Record<string, readonly string[]>> = {
+  "com.hashinbox.networks.endpoints": ["com.hashinbox.networks:read"],
+  "com.hashinbox.networks.routes": ["com.hashinbox.networks.endpoints:read"],
   "com.hashinbox.org.networks.endpoints": ["com.hashinbox.org.networks:read"],
   "com.hashinbox.org.networks.routes": [
     "com.hashinbox.org.networks.endpoints:read",
@@ -355,7 +357,7 @@ export type OwnUserUpdateResponse = IssuedSession;
 /**
  * Change the logged-in user's password. `PUT /api/user`
  *
- * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+ * Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
  */
 export function ownUserUpdate(
   client: Client,
@@ -737,7 +739,7 @@ export type HealthGetResponse = Report;
 /**
  * Read readiness and every indexed network's indexing. `GET /health`
  *
- * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
+ * Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.
  */
 export function healthGet(
   client: Client,
@@ -1427,6 +1429,404 @@ export function marketsList(
   );
 }
 
+/** `POST /api/networks/endpoints`. */
+export const allEndpointsCreateOperation: Operation = {
+  id: "all_endpoints_create",
+  method: "POST",
+  path: "/api/networks/endpoints",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allEndpointsCreate`. */
+export interface AllEndpointsCreateRequest {
+  body: RpcAdditions;
+}
+
+/** The output of `allEndpointsCreate`. */
+export type AllEndpointsCreateResponse = NetworkEndpointsChanged;
+
+/**
+ * Add server RPC nodes to one or more networks. `POST /api/networks/endpoints`
+ *
+ * Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.
+ */
+export function allEndpointsCreate(
+  client: Client,
+  request: AllEndpointsCreateRequest,
+  signal?: AbortSignal,
+): Promise<AllEndpointsCreateResponse> {
+  return client.send<AllEndpointsCreateResponse>(
+    allEndpointsCreateOperation,
+    request,
+    signal,
+  );
+}
+
+/** `DELETE /api/networks/{chain}/{network}/endpoints/{id}`. */
+export const allNetworkEndpointDeleteOperation: Operation = {
+  id: "all_network_endpoint_delete",
+  method: "DELETE",
+  path: "/api/networks/{chain}/{network}/endpoints/{id}",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allNetworkEndpointDelete`. */
+export interface AllNetworkEndpointDeleteRequest {
+  chain: string;
+  network: string;
+  /** The node's `id`, as `endpoints` lists it. */
+  id: number;
+}
+
+/** The output of `allNetworkEndpointDelete`. */
+export type AllNetworkEndpointDeleteResponse = NetworkEndpoints;
+
+/**
+ * Remove one server RPC node of a network. `DELETE /api/networks/{chain}/{network}/endpoints/{id}`
+ *
+ * Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.
+ */
+export function allNetworkEndpointDelete(
+  client: Client,
+  request: AllNetworkEndpointDeleteRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointDeleteResponse> {
+  return client.send<AllNetworkEndpointDeleteResponse>(
+    allNetworkEndpointDeleteOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`. */
+export const allNetworkEndpointFailuresListOperation: Operation = {
+  id: "all_network_endpoint_failures_list",
+  method: "GET",
+  path: "/api/networks/{chain}/{network}/endpoints/{id}/failures",
+  query: ["cursor", "limit"],
+  templates: ["com.hashinbox.networks.endpoints:read"],
+};
+
+/** The input of `allNetworkEndpointFailuresList`. */
+export interface AllNetworkEndpointFailuresListRequest {
+  chain: string;
+  network: string;
+  /** The node's `id`, as `endpoints` lists it. */
+  id: number;
+  /** `next_cursor` of the previous page; absent for the first page. */
+  cursor?: string;
+  /** Page size, 1 to 500. */
+  limit?: number;
+}
+
+/** The output of `allNetworkEndpointFailuresList`. */
+export type AllNetworkEndpointFailuresListResponse = RpcNodeFailureList;
+
+/**
+ * List what disabled or enabled one server RPC node. `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`
+ *
+ * Every unrecoverable failure and manual state change of a server RPC node, newest first.
+ */
+export function allNetworkEndpointFailuresList(
+  client: Client,
+  request: AllNetworkEndpointFailuresListRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointFailuresListResponse> {
+  return client.send<AllNetworkEndpointFailuresListResponse>(
+    allNetworkEndpointFailuresListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`. */
+export const allNetworkEndpointStateUpdateOperation: Operation = {
+  id: "all_network_endpoint_state_update",
+  method: "PUT",
+  path: "/api/networks/{chain}/{network}/endpoints/{id}/state",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allNetworkEndpointStateUpdate`. */
+export interface AllNetworkEndpointStateUpdateRequest {
+  chain: string;
+  network: string;
+  /** The node's `id`, as `endpoints` lists it. */
+  id: number;
+  body: SetRpcNodeState;
+}
+
+/** The output of `allNetworkEndpointStateUpdate`. */
+export type AllNetworkEndpointStateUpdateResponse = NetworkEndpoints;
+
+/**
+ * Enable or disable one server RPC node of a network. `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`
+ *
+ * Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.
+ */
+export function allNetworkEndpointStateUpdate(
+  client: Client,
+  request: AllNetworkEndpointStateUpdateRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointStateUpdateResponse> {
+  return client.send<AllNetworkEndpointStateUpdateResponse>(
+    allNetworkEndpointStateUpdateOperation,
+    request,
+    signal,
+  );
+}
+
+/** `POST /api/networks/{chain}/{network}/endpoints/test`. */
+export const allNetworkEndpointTestOperation: Operation = {
+  id: "all_network_endpoint_test",
+  method: "POST",
+  path: "/api/networks/{chain}/{network}/endpoints/test",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allNetworkEndpointTest`. */
+export interface AllNetworkEndpointTestRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+  body: RpcNodeTest;
+}
+
+/** The output of `allNetworkEndpointTest`. */
+export type AllNetworkEndpointTestResponse = RpcNodeInfo;
+
+/**
+ * Test a server RPC node against a network, without adding it. `POST /api/networks/{chain}/{network}/endpoints/test`
+ *
+ * Asks the node its chain and tip once, as adding a server node would; nothing is stored.
+ */
+export function allNetworkEndpointTest(
+  client: Client,
+  request: AllNetworkEndpointTestRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointTestResponse> {
+  return client.send<AllNetworkEndpointTestResponse>(
+    allNetworkEndpointTestOperation,
+    request,
+    signal,
+  );
+}
+
+/** `POST /api/networks/{chain}/{network}/endpoints`. */
+export const allNetworkEndpointsCreateOperation: Operation = {
+  id: "all_network_endpoints_create",
+  method: "POST",
+  path: "/api/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allNetworkEndpointsCreate`. */
+export interface AllNetworkEndpointsCreateRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+  body: RpcNodes;
+}
+
+/** The output of `allNetworkEndpointsCreate`. */
+export type AllNetworkEndpointsCreateResponse = NetworkEndpoints;
+
+/**
+ * Add server RPC nodes to a network. `POST /api/networks/{chain}/{network}/endpoints`
+ *
+ * Appends nodes to the server's shared RPC list for the network and reloads its transport.
+ */
+export function allNetworkEndpointsCreate(
+  client: Client,
+  request: AllNetworkEndpointsCreateRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointsCreateResponse> {
+  return client.send<AllNetworkEndpointsCreateResponse>(
+    allNetworkEndpointsCreateOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/networks/{chain}/{network}/endpoints`. */
+export const allNetworkEndpointsListOperation: Operation = {
+  id: "all_network_endpoints_list",
+  method: "GET",
+  path: "/api/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.networks.endpoints:read"],
+};
+
+/** The input of `allNetworkEndpointsList`. */
+export interface AllNetworkEndpointsListRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+}
+
+/** The output of `allNetworkEndpointsList`. */
+export type AllNetworkEndpointsListResponse = NetworkEndpoints;
+
+/**
+ * List the server's RPC nodes of a network. `GET /api/networks/{chain}/{network}/endpoints`
+ *
+ * The server's shared RPC nodes in failover order.
+ */
+export function allNetworkEndpointsList(
+  client: Client,
+  request: AllNetworkEndpointsListRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointsListResponse> {
+  return client.send<AllNetworkEndpointsListResponse>(
+    allNetworkEndpointsListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `PUT /api/networks/{chain}/{network}/endpoints`. */
+export const allNetworkEndpointsReplaceOperation: Operation = {
+  id: "all_network_endpoints_replace",
+  method: "PUT",
+  path: "/api/networks/{chain}/{network}/endpoints",
+  templates: ["com.hashinbox.networks.endpoints"],
+};
+
+/** The input of `allNetworkEndpointsReplace`. */
+export interface AllNetworkEndpointsReplaceRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+  body: RpcNodes;
+}
+
+/** The output of `allNetworkEndpointsReplace`. */
+export type AllNetworkEndpointsReplaceResponse = NetworkEndpoints;
+
+/**
+ * Replace the server's RPC nodes of a network. `PUT /api/networks/{chain}/{network}/endpoints`
+ *
+ * Replaces the server's shared RPC nodes for the network and reloads its transport.
+ */
+export function allNetworkEndpointsReplace(
+  client: Client,
+  request: AllNetworkEndpointsReplaceRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkEndpointsReplaceResponse> {
+  return client.send<AllNetworkEndpointsReplaceResponse>(
+    allNetworkEndpointsReplaceOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/networks/{chain}/{network}/routes`. */
+export const allNetworkRoutesListOperation: Operation = {
+  id: "all_network_routes_list",
+  method: "GET",
+  path: "/api/networks/{chain}/{network}/routes",
+  templates: ["com.hashinbox.networks.routes:read"],
+};
+
+/** The input of `allNetworkRoutesList`. */
+export interface AllNetworkRoutesListRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+}
+
+/** The output of `allNetworkRoutesList`. */
+export type AllNetworkRoutesListResponse = NetworkRoutes;
+
+/**
+ * List the server's routed methods of a network. `GET /api/networks/{chain}/{network}/routes`
+ *
+ * Each routed method over the server's shared RPC nodes.
+ */
+export function allNetworkRoutesList(
+  client: Client,
+  request: AllNetworkRoutesListRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkRoutesListResponse> {
+  return client.send<AllNetworkRoutesListResponse>(
+    allNetworkRoutesListOperation,
+    request,
+    signal,
+  );
+}
+
+/** `PUT /api/networks/{chain}/{network}/routes`. */
+export const allNetworkRoutesReplaceOperation: Operation = {
+  id: "all_network_routes_replace",
+  method: "PUT",
+  path: "/api/networks/{chain}/{network}/routes",
+  templates: ["com.hashinbox.networks.routes"],
+};
+
+/** The input of `allNetworkRoutesReplace`. */
+export interface AllNetworkRoutesReplaceRequest {
+  /** Chain name, as `GET /api/org/networks` lists it. */
+  chain: string;
+  /** Network name, as `GET /api/org/networks` lists it. */
+  network: string;
+  body: RpcRoutes;
+}
+
+/** The output of `allNetworkRoutesReplace`. */
+export type AllNetworkRoutesReplaceResponse = NetworkRoutes;
+
+/**
+ * Replace the server's routed methods of a network. `PUT /api/networks/{chain}/{network}/routes`
+ *
+ * Replaces the routed methods over the server's shared RPC nodes and reloads its transport.
+ */
+export function allNetworkRoutesReplace(
+  client: Client,
+  request: AllNetworkRoutesReplaceRequest,
+  signal?: AbortSignal,
+): Promise<AllNetworkRoutesReplaceResponse> {
+  return client.send<AllNetworkRoutesReplaceResponse>(
+    allNetworkRoutesReplaceOperation,
+    request,
+    signal,
+  );
+}
+
+/** `GET /api/networks`. */
+export const allNetworksListOperation: Operation = {
+  id: "all_networks_list",
+  method: "GET",
+  path: "/api/networks",
+  templates: ["com.hashinbox.networks:read"],
+};
+
+/** The input of `allNetworksList`. */
+export type AllNetworksListRequest = Record<string, never>;
+
+/** The output of `allNetworksList`. */
+export type AllNetworksListResponse = NetworkList;
+
+/**
+ * List every network and the server's RPC nodes. `GET /api/networks`
+ *
+ * Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.
+ */
+export function allNetworksList(
+  client: Client,
+  request: AllNetworksListRequest = {},
+  signal?: AbortSignal,
+): Promise<AllNetworksListResponse> {
+  return client.send<AllNetworksListResponse>(
+    allNetworksListOperation,
+    request,
+    signal,
+  );
+}
+
 /** `POST /api/org/networks/endpoints`. */
 export const endpointsCreateOperation: Operation = {
   id: "endpoints_create",
@@ -1594,9 +1994,9 @@ export interface NetworkEndpointDeleteRequest {
 export type NetworkEndpointDeleteResponse = NetworkEndpoints;
 
 /**
- * Remove one RPC node of a network. `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`
+ * Remove one RPC node of an organization. `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`
  *
- * Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
+ * Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.
  */
 export function networkEndpointDelete(
   client: Client,
@@ -1672,9 +2072,9 @@ export interface NetworkEndpointStateUpdateRequest {
 export type NetworkEndpointStateUpdateResponse = NetworkEndpoints;
 
 /**
- * Enable or disable one RPC node of a network. `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`
+ * Enable or disable one custom RPC node of an organization. `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`
  *
- * Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
+ * Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.
  */
 export function networkEndpointStateUpdate(
   client: Client,
@@ -1819,9 +2219,9 @@ export interface NetworkEndpointsReplaceRequest {
 export type NetworkEndpointsReplaceResponse = NetworkEndpoints;
 
 /**
- * Replace a network's RPC nodes. `PUT /api/org/networks/{chain}/{network}/endpoints`
+ * Replace an organization's custom RPC nodes. `PUT /api/org/networks/{chain}/{network}/endpoints`
  *
- * Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
+ * Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
  */
 export function networkEndpointsReplace(
   client: Client,
@@ -1950,12 +2350,12 @@ export function networkTransactionsList(
   );
 }
 
-/** `POST /api/org/networks`. */
+/** `POST /api/networks`. */
 export const networksCreateOperation: Operation = {
   id: "networks_create",
   method: "POST",
-  path: "/api/org/networks",
-  templates: ["com.hashinbox.org.networks"],
+  path: "/api/networks",
+  templates: ["com.hashinbox.networks"],
 };
 
 /** The input of `networksCreate`. */
@@ -1967,9 +2367,9 @@ export interface NetworksCreateRequest {
 export type NetworksCreateResponse = ConfiguredNetwork;
 
 /**
- * Add a network. `POST /api/org/networks`
+ * Add a network. `POST /api/networks`
  *
- * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+ * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.
  */
 export function networksCreate(
   client: Client,
@@ -1998,9 +2398,9 @@ export type NetworksListRequest = Record<string, never>;
 export type NetworksListResponse = NetworkList;
 
 /**
- * List every network, its assets, its RPC nodes, its indexing and its tip. `GET /api/org/networks`
+ * List every network as seen by the organization. `GET /api/org/networks`
  *
- * Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
+ * Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).
  */
 export function networksList(
   client: Client,

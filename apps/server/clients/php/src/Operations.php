@@ -10,6 +10,8 @@ namespace Hashinbox;
  * What holding a scope needs beyond its subtree (`x-hashinbox-depends`): source → targets.
  */
 const DEPENDS = [
+    'com.hashinbox.networks.endpoints' => ['com.hashinbox.networks:read'],
+    'com.hashinbox.networks.routes' => ['com.hashinbox.networks.endpoints:read'],
     'com.hashinbox.org.networks.endpoints' => ['com.hashinbox.org.networks:read'],
     'com.hashinbox.org.networks.routes' => ['com.hashinbox.org.networks.endpoints:read'],
     'com.hashinbox.org.networks.transactions' => ['com.hashinbox.org.networks:read'],
@@ -446,7 +448,7 @@ final readonly class OwnUserUpdateRequest implements Request
 /**
  * Change the logged-in user's password: `PUT /api/user`.
  *
- * Sets a new password, checked as at signup; the current one is not asked, so any session of the user (a passphrase login too) may. Every other session it and its keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
+ * Sets a new password, checked as at signup. Asks for the current password, so a stolen session cannot set a new one. The exception is a session opened with the recovery passphrase (its `amr` has `passphrase`): it may leave the current password out, because the words are for a forgotten password, so a stolen session of that kind still can. Every other session the user and their keys issued ends (401); the answer is a fresh session, the caller's scopes and `amr`, the cookie too.
  */
 function ownUserUpdate(Client $client, OwnUserUpdateRequest $request): IssuedSession
 {
@@ -998,7 +1000,7 @@ final readonly class HealthGetRequest implements Request
 /**
  * Read readiness and every indexed network's indexing: `GET /health`.
  *
- * Public readiness: ready when at least one network has an index, every indexed network has an enabled RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the stored networks of organization `default`; no RPC.
+ * Public readiness: ready when at least one network has an index, every indexed network has an enabled server RPC node, and no network's index job has a reason (`job_reason`: it failed, or goes again because of it). Reads the server's networks; no RPC.
  */
 function healthGet(Client $client, HealthGetRequest $request = new HealthGetRequest()): Report
 {
@@ -2098,6 +2100,587 @@ function marketsList(Client $client, MarketsListRequest $request = new MarketsLi
 }
 
 /**
+ * `POST /api/networks/endpoints`.
+ */
+const ALL_ENDPOINTS_CREATE = new Operation(
+    id: 'all_endpoints_create',
+    method: 'POST',
+    path: '/api/networks/endpoints',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allEndpointsCreate`.
+ */
+final readonly class AllEndpointsCreateRequest implements Request
+{
+    public function __construct(public RpcAdditions $body) {}
+
+    public function operation(): Operation
+    {
+        return ALL_ENDPOINTS_CREATE;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Add server RPC nodes to one or more networks: `POST /api/networks/endpoints`.
+ *
+ * Appends each node to the server's shared RPC list for its network in one write (all or none) and reloads the transports.
+ */
+function allEndpointsCreate(Client $client, AllEndpointsCreateRequest $request): NetworkEndpointsChanged
+{
+    return NetworkEndpointsChanged::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+ */
+const ALL_NETWORK_ENDPOINT_DELETE = new Operation(
+    id: 'all_network_endpoint_delete',
+    method: 'DELETE',
+    path: '/api/networks/{chain}/{network}/endpoints/{id}',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allNetworkEndpointDelete`.
+ */
+final readonly class AllNetworkEndpointDeleteRequest implements Request
+{
+    /**
+     * @param int $id The node's `id`, as `endpoints` lists it.
+     */
+    public function __construct(public string $chain, public string $network, public int $id) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINT_DELETE;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network, 'id' => (string) $this->id];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * Remove one server RPC node of a network: `DELETE /api/networks/{chain}/{network}/endpoints/{id}`.
+ *
+ * Removes the server's node `id` and its routes, stores the rest and uses them from now on. A network's last server node cannot be removed.
+ */
+function allNetworkEndpointDelete(Client $client, AllNetworkEndpointDeleteRequest $request): NetworkEndpoints
+{
+    return NetworkEndpoints::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+ */
+const ALL_NETWORK_ENDPOINT_FAILURES_LIST = new Operation(
+    id: 'all_network_endpoint_failures_list',
+    method: 'GET',
+    path: '/api/networks/{chain}/{network}/endpoints/{id}/failures',
+    templates: ['com.hashinbox.networks.endpoints:read'],
+);
+
+/**
+ * The input of `allNetworkEndpointFailuresList`.
+ */
+final readonly class AllNetworkEndpointFailuresListRequest implements Request
+{
+    /**
+     * @param int $id The node's `id`, as `endpoints` lists it.
+     * @param ?string $cursor `next_cursor` of the previous page; absent for the first page.
+     * @param ?int $limit Page size, 1 to 500.
+     */
+    public function __construct(
+        public string $chain,
+        public string $network,
+        public int $id,
+        public ?string $cursor = null,
+        public ?int $limit = null,
+    ) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINT_FAILURES_LIST;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network, 'id' => (string) $this->id];
+    }
+
+    public function query(): array
+    {
+        $pairs = [];
+        if ($this->cursor !== null) {
+            $pairs[] = ['cursor', $this->cursor];
+        }
+        if ($this->limit !== null) {
+            $pairs[] = ['limit', (string) $this->limit];
+        }
+        return $pairs;
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List what disabled or enabled one server RPC node: `GET /api/networks/{chain}/{network}/endpoints/{id}/failures`.
+ *
+ * Every unrecoverable failure and manual state change of a server RPC node, newest first.
+ */
+function allNetworkEndpointFailuresList(
+    Client $client,
+    AllNetworkEndpointFailuresListRequest $request,
+): RpcNodeFailureList {
+    return RpcNodeFailureList::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+ */
+const ALL_NETWORK_ENDPOINT_STATE_UPDATE = new Operation(
+    id: 'all_network_endpoint_state_update',
+    method: 'PUT',
+    path: '/api/networks/{chain}/{network}/endpoints/{id}/state',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allNetworkEndpointStateUpdate`.
+ */
+final readonly class AllNetworkEndpointStateUpdateRequest implements Request
+{
+    /**
+     * @param int $id The node's `id`, as `endpoints` lists it.
+     */
+    public function __construct(
+        public string $chain,
+        public string $network,
+        public int $id,
+        public SetRpcNodeState $body,
+    ) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINT_STATE_UPDATE;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network, 'id' => (string) $this->id];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Enable or disable one server RPC node of a network: `PUT /api/networks/{chain}/{network}/endpoints/{id}/state`.
+ *
+ * Stores why (a `manual` record disables, an `enabled` one enables), then reloads the server's transport. Disabling the last enabled server node idles the network's index job until one is enabled again.
+ */
+function allNetworkEndpointStateUpdate(Client $client, AllNetworkEndpointStateUpdateRequest $request): NetworkEndpoints
+{
+    return NetworkEndpoints::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `POST /api/networks/{chain}/{network}/endpoints/test`.
+ */
+const ALL_NETWORK_ENDPOINT_TEST = new Operation(
+    id: 'all_network_endpoint_test',
+    method: 'POST',
+    path: '/api/networks/{chain}/{network}/endpoints/test',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allNetworkEndpointTest`.
+ */
+final readonly class AllNetworkEndpointTestRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network, public RpcNodeTest $body) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINT_TEST;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Test a server RPC node against a network, without adding it: `POST /api/networks/{chain}/{network}/endpoints/test`.
+ *
+ * Asks the node its chain and tip once, as adding a server node would; nothing is stored.
+ */
+function allNetworkEndpointTest(Client $client, AllNetworkEndpointTestRequest $request): RpcNodeInfo
+{
+    return RpcNodeInfo::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `POST /api/networks/{chain}/{network}/endpoints`.
+ */
+const ALL_NETWORK_ENDPOINTS_CREATE = new Operation(
+    id: 'all_network_endpoints_create',
+    method: 'POST',
+    path: '/api/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allNetworkEndpointsCreate`.
+ */
+final readonly class AllNetworkEndpointsCreateRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network, public RpcNodes $body) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINTS_CREATE;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Add server RPC nodes to a network: `POST /api/networks/{chain}/{network}/endpoints`.
+ *
+ * Appends nodes to the server's shared RPC list for the network and reloads its transport.
+ */
+function allNetworkEndpointsCreate(Client $client, AllNetworkEndpointsCreateRequest $request): NetworkEndpoints
+{
+    return NetworkEndpoints::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/networks/{chain}/{network}/endpoints`.
+ */
+const ALL_NETWORK_ENDPOINTS_LIST = new Operation(
+    id: 'all_network_endpoints_list',
+    method: 'GET',
+    path: '/api/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.networks.endpoints:read'],
+);
+
+/**
+ * The input of `allNetworkEndpointsList`.
+ */
+final readonly class AllNetworkEndpointsListRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINTS_LIST;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List the server's RPC nodes of a network: `GET /api/networks/{chain}/{network}/endpoints`.
+ *
+ * The server's shared RPC nodes in failover order.
+ */
+function allNetworkEndpointsList(Client $client, AllNetworkEndpointsListRequest $request): NetworkEndpoints
+{
+    return NetworkEndpoints::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `PUT /api/networks/{chain}/{network}/endpoints`.
+ */
+const ALL_NETWORK_ENDPOINTS_REPLACE = new Operation(
+    id: 'all_network_endpoints_replace',
+    method: 'PUT',
+    path: '/api/networks/{chain}/{network}/endpoints',
+    templates: ['com.hashinbox.networks.endpoints'],
+);
+
+/**
+ * The input of `allNetworkEndpointsReplace`.
+ */
+final readonly class AllNetworkEndpointsReplaceRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network, public RpcNodes $body) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ENDPOINTS_REPLACE;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Replace the server's RPC nodes of a network: `PUT /api/networks/{chain}/{network}/endpoints`.
+ *
+ * Replaces the server's shared RPC nodes for the network and reloads its transport.
+ */
+function allNetworkEndpointsReplace(Client $client, AllNetworkEndpointsReplaceRequest $request): NetworkEndpoints
+{
+    return NetworkEndpoints::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/networks/{chain}/{network}/routes`.
+ */
+const ALL_NETWORK_ROUTES_LIST = new Operation(
+    id: 'all_network_routes_list',
+    method: 'GET',
+    path: '/api/networks/{chain}/{network}/routes',
+    templates: ['com.hashinbox.networks.routes:read'],
+);
+
+/**
+ * The input of `allNetworkRoutesList`.
+ */
+final readonly class AllNetworkRoutesListRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ROUTES_LIST;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List the server's routed methods of a network: `GET /api/networks/{chain}/{network}/routes`.
+ *
+ * Each routed method over the server's shared RPC nodes.
+ */
+function allNetworkRoutesList(Client $client, AllNetworkRoutesListRequest $request): NetworkRoutes
+{
+    return NetworkRoutes::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `PUT /api/networks/{chain}/{network}/routes`.
+ */
+const ALL_NETWORK_ROUTES_REPLACE = new Operation(
+    id: 'all_network_routes_replace',
+    method: 'PUT',
+    path: '/api/networks/{chain}/{network}/routes',
+    templates: ['com.hashinbox.networks.routes'],
+);
+
+/**
+ * The input of `allNetworkRoutesReplace`.
+ */
+final readonly class AllNetworkRoutesReplaceRequest implements Request
+{
+    /**
+     * @param string $chain Chain name, as `GET /api/org/networks` lists it.
+     * @param string $network Network name, as `GET /api/org/networks` lists it.
+     */
+    public function __construct(public string $chain, public string $network, public RpcRoutes $body) {}
+
+    public function operation(): Operation
+    {
+        return ALL_NETWORK_ROUTES_REPLACE;
+    }
+
+    public function params(): array
+    {
+        return ['chain' => $this->chain, 'network' => $this->network];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): string
+    {
+        return Json::dump((object) $this->body->toJson());
+    }
+}
+
+/**
+ * Replace the server's routed methods of a network: `PUT /api/networks/{chain}/{network}/routes`.
+ *
+ * Replaces the routed methods over the server's shared RPC nodes and reloads its transport.
+ */
+function allNetworkRoutesReplace(Client $client, AllNetworkRoutesReplaceRequest $request): NetworkRoutes
+{
+    return NetworkRoutes::fromJson(Json::object($client->send($request)));
+}
+
+/**
+ * `GET /api/networks`.
+ */
+const ALL_NETWORKS_LIST = new Operation(
+    id: 'all_networks_list',
+    method: 'GET',
+    path: '/api/networks',
+    templates: ['com.hashinbox.networks:read'],
+);
+
+/**
+ * The input of `allNetworksList`.
+ */
+final readonly class AllNetworksListRequest implements Request
+{
+    public function operation(): Operation
+    {
+        return ALL_NETWORKS_LIST;
+    }
+
+    public function params(): array
+    {
+        return [];
+    }
+
+    public function query(): array
+    {
+        return [];
+    }
+
+    public function content(): ?string
+    {
+        return null;
+    }
+}
+
+/**
+ * List every network and the server's RPC nodes: `GET /api/networks`.
+ *
+ * Every configured network: its row, assets, indexing (`index`), `served`, `tip.live`, and the server's RPC nodes and routes. Because `com.hashinbox.networks:read` covers `com.hashinbox.networks.endpoints:read`, callers with platform network read access receive the server's endpoints; tenants use `/api/org/networks` instead.
+ */
+function allNetworksList(Client $client, AllNetworksListRequest $request = new AllNetworksListRequest()): NetworkList
+{
+    return NetworkList::fromJson(Json::object($client->send($request)));
+}
+
+/**
  * `POST /api/org/networks/endpoints`.
  */
 const ENDPOINTS_CREATE = new Operation(
@@ -2370,9 +2953,9 @@ final readonly class NetworkEndpointDeleteRequest implements Request
 }
 
 /**
- * Remove one RPC node of a network: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
+ * Remove one RPC node of an organization: `DELETE /api/org/networks/{chain}/{network}/endpoints/{id}`.
  *
- * Removes the node `id` and its routes, stores the rest and uses them from now on. A network's last node cannot be removed.
+ * Removes the organization's own node `id` and its routes. Removing the last one falls back to the server's shared nodes.
  */
 function networkEndpointDelete(Client $client, NetworkEndpointDeleteRequest $request): NetworkEndpoints
 {
@@ -2492,9 +3075,9 @@ final readonly class NetworkEndpointStateUpdateRequest implements Request
 }
 
 /**
- * Enable or disable one RPC node of a network: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
+ * Enable or disable one custom RPC node of an organization: `PUT /api/org/networks/{chain}/{network}/endpoints/{id}/state`.
  *
- * Stores why (a `manual` record disables, an `enabled` one enables), then sends every later call of the network to its enabled nodes only; a route skips a disabled node. Disabling the last enabled node is allowed: the network's index job idles and its payments wait until one is enabled again. Asks no node.
+ * Stores why (a `manual` record disables, an `enabled` one enables), then sends this organization's later calls to its enabled custom nodes only; a route skips a disabled node. Disabling the organization's last enabled custom node falls back to the server's shared nodes without idling indexing or blocking sends. Asks no node.
  */
 function networkEndpointStateUpdate(Client $client, NetworkEndpointStateUpdateRequest $request): NetworkEndpoints
 {
@@ -2700,9 +3283,9 @@ final readonly class NetworkEndpointsReplaceRequest implements Request
 }
 
 /**
- * Replace a network's RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
+ * Replace an organization's custom RPC nodes: `PUT /api/org/networks/{chain}/{network}/endpoints`.
  *
- * Stores the nodes, then sends every later call of the network (indexing, wallets, broadcast) to them: the healthy node with the highest tip first, then the others in order; calls already sent finish on the node they reached. Each node is asked its chain and tip once, before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
+ * Stores the organization's custom RPC nodes for this network, then sends this organization's later wallet reads and broadcasts to them (the healthy node with the highest tip first, then the others in order); shared indexing always runs on the server's nodes. Each node is asked its chain and tip once before storing. A URL already stored keeps its id, routes and state; one left out is removed with its routes.
  */
 function networkEndpointsReplace(Client $client, NetworkEndpointsReplaceRequest $request): NetworkEndpoints
 {
@@ -2884,13 +3467,13 @@ function networkTransactionsList(Client $client, NetworkTransactionsListRequest 
 }
 
 /**
- * `POST /api/org/networks`.
+ * `POST /api/networks`.
  */
 const NETWORKS_CREATE = new Operation(
     id: 'networks_create',
     method: 'POST',
-    path: '/api/org/networks',
-    templates: ['com.hashinbox.org.networks'],
+    path: '/api/networks',
+    templates: ['com.hashinbox.networks'],
 );
 
 /**
@@ -2922,9 +3505,9 @@ final readonly class NetworksCreateRequest implements Request
 }
 
 /**
- * Add a network: `POST /api/org/networks`.
+ * Add a network: `POST /api/networks`.
  *
- * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its nodes with `POST /api/org/networks/{chain}/{network}/endpoints`, and it indexes from then on.
+ * Stores a network and its native currency in one write, checked by its chain as a start reads it, then registers it at once, with no node: add its RPC nodes with `POST /api/networks/{chain}/{network}/endpoints`, and it indexes from then on.
  */
 function networksCreate(Client $client, NetworksCreateRequest $request): ConfiguredNetwork
 {
@@ -2968,9 +3551,9 @@ final readonly class NetworksListRequest implements Request
 }
 
 /**
- * List every network, its assets, its RPC nodes, its indexing and its tip: `GET /api/org/networks`.
+ * List every network as seen by the organization: `GET /api/org/networks`.
  *
- * Every stored network: its row, its assets, its routes, its nodes (each URL with its calls and, while disabled, the record that disabled it: `disabled`) and its `index` (its `network_index` row and why its index job last failed, `job_reason`; null: neither). `tip.live` is the highest tip its nodes last told, kept in memory: no node is asked.
+ * Every configured network: its row, assets, indexing (`index`), whether an enabled node serves it (`served`), live tip (`tip.live`), and only this organization's own RPC nodes and routes (empty when using the server's shared nodes; the server's URLs and keys are never shown here).
  */
 function networksList(Client $client, NetworksListRequest $request = new NetworksListRequest()): NetworkList
 {

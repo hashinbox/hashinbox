@@ -668,8 +668,6 @@ fn a_selector_picks_among_its_organizations_wallets_only() {
         .sql(
             "INSERT INTO organization (id, name, created_at)
                VALUES ('acme','Acme',0);
-             INSERT INTO network (org_id, chain, network, testnet, enabled, block_time_ms,
-               confirmations) VALUES ('acme','bitcoin','regtest',TRUE,TRUE,600000,0);
              INSERT INTO wallet (id, org_id, chain, network, address, tags) VALUES
               ('bitcoin.regtest.x','acme','bitcoin','regtest','x','[\"hot\"]'),
               ('bitcoin.regtest.y','acme','bitcoin','regtest','y','[]');

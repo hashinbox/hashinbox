@@ -7,6 +7,10 @@ import Stack from '@mui/material/Stack';
 import Tooltip from '@mui/material/Tooltip';
 import { useCallback, useEffect, useState } from 'react';
 import {
+  allEndpointsCreateOperation,
+  allNetworkEndpointsListOperation,
+  allNetworksList,
+  allNetworksListOperation,
   endpointsCreateOperation,
   networkEndpointsListOperation,
   networksList,
@@ -15,6 +19,7 @@ import {
 import { api } from '@/api/client';
 import { Empty } from '@/_components/empty';
 import { go, useSegments } from '@/route';
+import { settings as appSettings } from '@/settings';
 import { Nodes } from './_components/nodes';
 import { Chain } from './_components/chain';
 import { AddNodes } from './_components/add';
@@ -48,7 +53,7 @@ function syncOf(n: ConfiguredNetwork): { label: string; color: string; live: boo
   const { live: tip } = n.tip;
   const reason = n.index?.job_reason;
   const last = n.index?.indexed;
-  if (n.enabled && enabledOf(n) === 0)
+  if (n.enabled && !n.served)
     return { label: 'No enabled RPC endpoint', color: 'error.main', live: false };
   if (reason) return { label: 'Retrying after an error', color: 'error.main', live: false };
   if (n.index?.tip == null)
@@ -78,17 +83,22 @@ export function Networks() {
   const [, chain, network, page, position] = useSegments();
   const selected = chain && network ? `${chain}/${network}` : null;
   const settings = page === 'settings';
-  const adds = useCan(endpointsCreateOperation);
-  const configures = useCan(networkEndpointsListOperation, { chain, network });
+  const canGlobal = useCan(allNetworksListOperation);
+  const global = !appSettings.multitenant && canGlobal;
+  const adds = useCan(global ? allEndpointsCreateOperation : endpointsCreateOperation);
+  const configures = useCan(
+    global ? allNetworkEndpointsListOperation : networkEndpointsListOperation,
+    { chain, network },
+  );
 
   const refresh = useCallback(() => {
-    networksList(api)
+    (global ? allNetworksList : networksList)(api)
       .then((list) => {
         setNetworks(list.networks);
         setChains(list.chains);
       })
       .catch(fail);
-  }, []);
+  }, [global]);
 
   useEffect(() => {
     refresh();
@@ -132,7 +142,11 @@ export function Networks() {
                 dot={syncOf(n)}
                 selected={current !== null && nameOf(n) === nameOf(current)}
                 onClick={() => go(['networks', n.chain, n.network])}
-                detail={`${String(enabledOf(n))}/${String(n.endpoints.length)} node${n.endpoints.length === 1 ? '' : 's'} enabled · indexed #${String(n.index?.indexed ?? '—')} · tip #${String(n.tip.live ?? '—')}`}
+                detail={
+                  n.endpoints.length === 0 && n.served
+                    ? `Managed RPC · indexed #${String(n.index?.indexed ?? '—')} · tip #${String(n.tip.live ?? '—')}`
+                    : `${String(enabledOf(n))}/${String(n.endpoints.length)} node${n.endpoints.length === 1 ? '' : 's'} enabled · indexed #${String(n.index?.indexed ?? '—')} · tip #${String(n.tip.live ?? '—')}`
+                }
                 extra={
                   configures && (
                     <Tooltip title="Settings">
@@ -170,7 +184,7 @@ export function Networks() {
               </Stack>
             )}
             {current && settings && configures ? (
-              <Nodes key={nameOf(current)} network={current} onChanged={refresh} />
+              <Nodes key={nameOf(current)} network={current} global={global} onChanged={refresh} />
             ) : current ? (
               <Chain
                 key={nameOf(current)}
@@ -193,6 +207,7 @@ export function Networks() {
       <AddNodes
         networks={networks}
         chains={chains}
+        global={global}
         open={adding}
         onClose={() => setAdding(false)}
         onAdded={(changed) => {

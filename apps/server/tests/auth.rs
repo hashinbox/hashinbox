@@ -858,7 +858,7 @@ async fn a_network_is_created_with_the_full_networks_scope_only() {
     let (router, _db, _directory) = app().await;
     root(&router).await;
     let scoped = |scopes: &str| login(json!({ "scopes": packed(scopes) }));
-    let body = scoped("com.hashinbox.org.networks:read com.hashinbox.org.networks.endpoints");
+    let body = scoped("com.hashinbox.networks:read com.hashinbox.networks.endpoints");
     let (status, read) = call(&router, Method::POST, "/api/session", None, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{read}");
     let read = read["token"].as_str().expect("a token").to_owned();
@@ -870,7 +870,7 @@ async fn a_network_is_created_with_the_full_networks_scope_only() {
     let (status, body) = call(
         &router,
         Method::POST,
-        "/api/org/networks",
+        "/api/networks",
         Some(&read),
         Some(new),
     )
@@ -879,7 +879,7 @@ async fn a_network_is_created_with_the_full_networks_scope_only() {
     assert_eq!(body["reason"], "missing_scope", "{body}");
     assert_eq!(
         body["details"]["metadata"]["scope"],
-        "com.hashinbox.org.networks"
+        "com.hashinbox.networks"
     );
 }
 

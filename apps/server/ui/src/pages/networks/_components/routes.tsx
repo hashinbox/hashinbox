@@ -7,6 +7,8 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useState } from 'react';
 import {
+  allNetworkRoutesReplace,
+  allNetworkRoutesReplaceOperation,
   networkRoutesReplace,
   networkRoutesReplaceOperation,
   type ConfiguredNetwork,
@@ -23,15 +25,20 @@ import { useCan } from '@/store/session';
  */
 export function Routes({
   network,
+  global,
   onChanged,
 }: {
   network: ConfiguredNetwork;
+  global: boolean;
   onChanged: () => void;
 }) {
   const [method, setMethod] = useState('');
   const [picked, setPicked] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
-  const edits = useCan(networkRoutesReplaceOperation, network);
+  const edits = useCan(
+    global ? allNetworkRoutesReplaceOperation : networkRoutesReplaceOperation,
+    network,
+  );
   const label = (id: number) => {
     const index = network.endpoints.findIndex((e) => e.id === id);
     const node = network.endpoints[index];
@@ -40,7 +47,11 @@ export function Routes({
 
   const save = (routes: Route[], done: string) => {
     setBusy(true);
-    networkRoutesReplace(api, { chain: network.chain, network: network.network, body: { routes } })
+    (global ? allNetworkRoutesReplace : networkRoutesReplace)(api, {
+      chain: network.chain,
+      network: network.network,
+      body: { routes },
+    })
       .then(() => {
         notify(done);
         setMethod('');

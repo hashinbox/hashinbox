@@ -241,7 +241,7 @@ impl WalletIndexStore for Memory {
     }
 
     /// Continues `index` from the position after `holding`'s.
-    async fn settle(&self, index: &WalletIndex, holding: &Holding) -> Result<bool> {
+    async fn settle(&self, index: &WalletIndex, _below: u64, holding: &Holding) -> Result<bool> {
         self.wallet(index, |kept| {
             kept.progress.indexed_at = Some(holding.position)
         });
@@ -432,7 +432,7 @@ mod tests {
             amount: crate::Decimal::from(1_u64),
         };
         assert!(
-            WalletIndexStore::settle(&memory, &index, &holding)
+            WalletIndexStore::settle(&memory, &index, 7, &holding)
                 .await
                 .unwrap()
         );
